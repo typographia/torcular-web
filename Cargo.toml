@@ -1,0 +1,28 @@
+[package]
+name = "torcular-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+torcular-syntax = { path = "../torcular-syntax" }
+torcular-content = { path = "../torcular-content" }
+torcular-render = { path = "../torcular-render" }
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "CanvasRenderingContext2d",
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "ImageData",
+    "Window",
+] }
+
+[lints]
+workspace = true
