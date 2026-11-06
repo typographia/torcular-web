@@ -50,7 +50,10 @@ wasm-bindgen --target web --out-dir pkg \
 ```
 
 `tools/check-wasm.sh --bundle` runs the same two steps into
-`target/wasm-bindgen-check/` as a smoke check.
+`target/wasm-bindgen-check/` as a smoke check.  `tools/serve-web-demo.sh
+[port]` bundles and serves the demo at
+`http://127.0.0.1:<port>/` — pick a PDF and the worker renders it tile by
+tile.
 
 ## Use
 
