@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 torcular-syntax = { path = "../torcular-syntax" }
 torcular-content = { path = "../torcular-content" }
 torcular-render = { path = "../torcular-render" }
+torcular-js = { path = "../torcular-js" }
 wasm-bindgen = "0.2"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [
@@ -23,6 +24,13 @@ web-sys = { version = "0.3", features = [
     "ImageData",
     "Window",
 ] }
+
+[features]
+default = []
+# Bundle QuickJS for wasm environments that have no external JS host.
+# wasm32-unknown-unknown additionally needs the `env.__rquickjs_host_now_us`
+# import supplied by the embedder (see torcular-js/qjs.rs).
+js-qjs = ["torcular-js/qjs"]
 
 [lints]
 workspace = true

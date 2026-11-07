@@ -14,9 +14,61 @@
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::Clamped;
 
-use torcular_content::{document_info, FontSearch, Interpreter, PageInfo};
+use torcular_content::{document_form_fields, document_info, FontSearch, Interpreter, PageInfo};
+use torcular_js as js;
 use torcular_render::{render, DisplayList, Viewport};
 use torcular_syntax::{lopdf::Document, PdfFile};
+
+/// Host-delegated JavaScript provider for the browser.
+///
+/// The page (or, better, a worker/iframe realm) supplies a callback that
+/// evaluates the self-contained program and returns its completion value.
+/// Torcular owns the PDF semantics; the host owns the realm.
+struct HostJsProvider {
+    callback: js_sys::Function,
+}
+
+impl js::JsProvider for HostJsProvider {
+    fn eval(&mut self, request: &js::JsRequest<'_>) -> Result<js::JsValue, js::JsError> {
+        let result = self
+            .callback
+            .call3(
+                &JsValue::NULL,
+                &JsValue::from_str(request.code),
+                &JsValue::from_str(request.action.as_str()),
+                &JsValue::from_str(request.field_name),
+            )
+            .map_err(|thrown| {
+                let message = thrown
+                    .as_string()
+                    .unwrap_or_else(|| format!("host JavaScript threw {thrown:?}"));
+                js::JsError::Runtime(message)
+            })?;
+        if result.is_undefined() {
+            Ok(js::JsValue::Undefined)
+        } else if result.is_null() {
+            Ok(js::JsValue::Null)
+        } else if let Some(value) = result.as_string() {
+            Ok(js::JsValue::String(value))
+        } else if let Some(value) = result.as_bool() {
+            Ok(js::JsValue::Bool(value))
+        } else if let Some(value) = result.as_f64() {
+            Ok(js::JsValue::Number(value))
+        } else {
+            Err(js::JsError::UnsupportedValue("object"))
+        }
+    }
+}
+
+fn js_value_to_wasm(value: js::JsValue) -> JsValue {
+    match value {
+        js::JsValue::Undefined => JsValue::UNDEFINED,
+        js::JsValue::Null => JsValue::NULL,
+        js::JsValue::Bool(value) => JsValue::from_bool(value),
+        js::JsValue::Number(value) => JsValue::from_f64(value),
+        js::JsValue::String(value) => JsValue::from_str(&value),
+    }
+}
 
 fn js_error(error: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&error.to_string())
@@ -58,6 +110,12 @@ pub struct TorcularDocument {
     versions: Vec<u32>,
     /// Number of page rasters the cache produced (renders, not tile blits).
     renders: u32,
+    /// Host-supplied JavaScript realm.  When absent, the `js-qjs` build
+    /// feature may provide an in-wasm engine; otherwise scripts are reported
+    /// as unavailable and stored field values are kept.
+    js_provider: Option<HostJsProvider>,
+    #[cfg(feature = "js-qjs")]
+    qjs: Option<js::qjs::QjsProvider>,
 }
 
 #[wasm_bindgen]
@@ -75,7 +133,137 @@ impl TorcularDocument {
             cache: None,
             versions: vec![0; count],
             renders: 0,
+            js_provider: None,
+            #[cfg(feature = "js-qjs")]
+            qjs: None,
         })
+    }
+
+    /// Installs the host JavaScript realm.
+    ///
+    /// `callback(program, action, fieldName)` must evaluate `program` and
+    /// return its completion value.  The program is self-contained: Torcular
+    /// generated the AcroForm environment, so the host decides only *where*
+    /// JavaScript runs (worker, iframe, native runtime), not what PDF
+    /// semantics mean.  Do not call `eval` in the page realm for untrusted
+    /// documents; use an isolated realm with resource limits.
+    pub fn set_js_provider(&mut self, callback: js_sys::Function) {
+        self.js_provider = Some(HostJsProvider { callback });
+    }
+
+    pub fn clear_js_provider(&mut self) {
+        self.js_provider = None;
+    }
+
+    pub fn has_js_provider(&self) -> bool {
+        self.js_provider.is_some()
+    }
+
+    /// Runs one `/AA` action through the host provider (or the built-in
+    /// engine when the `js-qjs` feature is enabled).
+    ///
+    /// Returns the produced field value for `calculate`/`format`, and the
+    /// `event.rc` decision as a boolean for `validate`/`keystroke`.
+    pub fn run_field_action(&mut self, field_name: &str, action: &str) -> Result<JsValue, JsValue> {
+        let result = self
+            .run_field_action_impl(field_name, action, None)
+            .map_err(js_error)?;
+        if matches!(action, "calculate" | "format") {
+            Ok(result.value.map(js_value_to_wasm).unwrap_or(JsValue::NULL))
+        } else {
+            Ok(JsValue::from_bool(result.accepted))
+        }
+    }
+
+    /// Runs a keystroke action with the edit the user is making.  Returns
+    /// whether the keystroke is accepted (`event.rc`).
+    pub fn run_field_keystroke(
+        &mut self,
+        field_name: &str,
+        change: &str,
+        selection_start: i32,
+        selection_end: i32,
+    ) -> Result<bool, JsValue> {
+        let result = self
+            .run_field_action_impl(
+                field_name,
+                "keystroke",
+                Some((change, i64::from(selection_start), i64::from(selection_end))),
+            )
+            .map_err(js_error)?;
+        Ok(result.accepted)
+    }
+
+    fn run_field_action_impl(
+        &mut self,
+        field_name: &str,
+        action: &str,
+        keystroke: Option<(&str, i64, i64)>,
+    ) -> Result<js::ActionResult, String> {
+        let kind = match action {
+            "calculate" => js::ActionKind::Calculate,
+            "format" => js::ActionKind::Format,
+            "validate" => js::ActionKind::Validate,
+            "keystroke" => js::ActionKind::Keystroke,
+            other => return Err(format!("unknown field action {other:?}")),
+        };
+        let fields = document_form_fields(&self.document);
+        let field = fields
+            .iter()
+            .find(|field| field.name == field_name)
+            .ok_or_else(|| format!("no field named {field_name:?}"))?;
+        let script = match kind {
+            js::ActionKind::Calculate => field.actions.calculate.as_deref(),
+            js::ActionKind::Format => field.actions.format.as_deref(),
+            js::ActionKind::Validate => field.actions.validate.as_deref(),
+            js::ActionKind::Keystroke => field.actions.keystroke.as_deref(),
+        }
+        .ok_or_else(|| format!("field {field_name:?} has no {} action", kind.as_str()))?;
+
+        let mut event = js::FieldEvent::new(
+            field.name.clone(),
+            field
+                .value
+                .clone()
+                .map(js::JsValue::String)
+                .unwrap_or_else(|| js::JsValue::String(String::new())),
+        )
+        .with_target(field.name.clone());
+        if let Some((change, start, end)) = keystroke {
+            event = event.with_change(change).with_selection(start, end);
+        }
+        let entries = fields
+            .iter()
+            .map(|candidate| {
+                js::FieldEntry::new(
+                    candidate.name.clone(),
+                    candidate
+                        .value
+                        .clone()
+                        .map(js::JsValue::String)
+                        .unwrap_or_else(|| js::JsValue::String(String::new())),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        if let Some(host) = self.js_provider.as_mut() {
+            js::run_action(host, kind, &event, script, &entries).map_err(|error| error.to_string())
+        } else {
+            #[cfg(feature = "js-qjs")]
+            {
+                if self.qjs.is_none() {
+                    self.qjs =
+                        Some(js::qjs::QjsProvider::new().map_err(|error| error.to_string())?);
+                }
+                let provider = self.qjs.as_mut().expect("initialised above");
+                js::run_action(provider, kind, &event, script, &entries)
+                    .map_err(|error| error.to_string())
+            }
+            #[cfg(not(feature = "js-qjs"))]
+            {
+                Err(js::JsError::Unavailable.to_string())
+            }
+        }
     }
 
     /// Number of pages in the document.
