@@ -5,7 +5,29 @@
     <title>Torcular web tile demo</title>
     <style>
       body { font-family: system-ui, sans-serif; margin: 1rem; }
-      canvas { border: 1px solid #999; display: block; margin-top: 0.5rem; }
+      #page-wrap { position: relative; display: inline-block; margin-top: 0.5rem; border: 1px solid #999; }
+      canvas { display: block; }
+      #text-layer {
+        position: absolute;
+        inset: 0;
+        overflow: hidden;
+        user-select: text;
+        -webkit-user-select: text;
+      }
+      #text-layer span {
+        position: absolute;
+        color: transparent;
+        caret-color: transparent;
+        white-space: pre;
+        line-height: 1;
+        transform-origin: left top;
+        user-select: text;
+        -webkit-user-select: text;
+        unicode-bidi: plaintext;
+      }
+      #text-layer span::selection { background: rgba(0, 120, 255, 0.3); }
+      #text-layer span::-moz-selection { background: rgba(0, 120, 255, 0.3); }
+      .hint { color: #555; font-size: 0.9rem; }
     </style>
   </head>
   <body>
@@ -13,9 +35,17 @@
     <p>
       <input id="file" type="file" accept="application/pdf" />
       <label>dpi <input id="dpi" type="number" value="96" min="18" max="600" /></label>
+      <button id="copy" type="button">Copy page text</button>
       <span id="status">choose a PDF</span>
     </p>
-    <canvas id="page"></canvas>
+    <p class="hint">
+      Text is a transparent DOM layer over the raster; drag to select, Ctrl/Cmd+C
+      to copy, or use the button. Scanned PDFs need an OCR text layer.
+    </p>
+    <div id="page-wrap">
+      <canvas id="page"></canvas>
+      <div id="text-layer"></div>
+    </div>
     <script type="module" src="main.js"></script>
   </body>
 </html>

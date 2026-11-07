@@ -6,9 +6,13 @@
 // If module workers are unavailable (some webviews), the page falls back to
 // running the same tiles on the main thread so the demo always works.
 
+import { buildTextLayer as fillTextLayer, pageText } from './text-layer.js';
+
 const status = document.getElementById('status');
 const canvas = document.getElementById('page');
 const dpiInput = document.getElementById('dpi');
+const textLayer = document.getElementById('text-layer');
+const copyButton = document.getElementById('copy');
 
 let next_id = 1;
 let current = null;
@@ -16,10 +20,36 @@ let current_page = 0;
 let canvas_transferred = false;
 let worker = null;
 let last_bytes = null;
+let last_text = null;
 
 function setStatus(text) {
   status.textContent = text;
 }
+
+// --- text layer ------------------------------------------------------------
+//
+// The canvas is pixels; this transparent DOM layer carries the page's text
+// for selection and copy.  Coordinates come back in PDF points (bottom-left
+// origin) and are scaled to the canvas' CSS box.  Invisible OCR text is
+// included, so a scanned page with a text layer is selectable.
+
+function clearTextLayer() {
+  last_text = null;
+  textLayer.replaceChildren();
+}
+
+function buildTextLayer(lines, page_width, page_height) {
+  fillTextLayer(textLayer, canvas, lines, page_width, page_height);
+  last_text = { lines, page_width, page_height };
+}
+
+function rebuildTextLayer() {
+  if (last_text) {
+    buildTextLayer(last_text.lines, last_text.page_width, last_text.page_height);
+  }
+}
+
+window.addEventListener('resize', rebuildTextLayer);
 
 // --- worker path -----------------------------------------------------------
 
@@ -27,6 +57,7 @@ function handleMessage(message) {
   switch (message.type) {
     case 'ready':
       current_page = 1;
+      clearTextLayer();
       setStatus(`${message.pages} pages`);
       render();
       break;
@@ -35,6 +66,18 @@ function handleMessage(message) {
       break;
     case 'done':
       setStatus(`page ${message.page} at ${message.width}x${message.height} (v${message.version})`);
+      if (message.id === current && message.page === current_page) {
+        worker.postMessage({ type: 'text', id: message.id, page: message.page });
+      }
+      break;
+    case 'text':
+      if (message.id === current && message.page === current_page) {
+        buildTextLayer(message.lines, message.width, message.height);
+        const count = message.lines.length;
+        setStatus(
+          `page ${message.page} at ${message.width}x${message.height} — ${count} text line${count === 1 ? '' : 's'}`,
+        );
+      }
       break;
     case 'error':
       setStatus(`error: ${message.message}`);
@@ -87,6 +130,9 @@ async function renderOnMainThread(bytes, page, dpi) {
       if (done % 8 === 0) setStatus(`tile ${done}/${total}`);
     }
   }
+  const lines = document.page_text_runs(page);
+  const [page_width, page_height] = document.page_size(page, 72);
+  buildTextLayer(lines, page_width, page_height);
   setStatus(`page ${page} at ${width}x${height} (main thread)`);
 }
 
@@ -94,6 +140,7 @@ async function renderOnMainThread(bytes, page, dpi) {
 
 function render() {
   if (current === null || !last_bytes) return;
+  clearTextLayer();
   if (worker) {
     const message = {
       type: 'render',
@@ -117,6 +164,7 @@ function render() {
 document.getElementById('file').addEventListener('change', (event) => {
   const file = event.target.files[0];
   if (!file) return;
+  clearTextLayer();
   setStatus(`reading ${file.name}...`);
   file
     .arrayBuffer()
@@ -138,6 +186,20 @@ document.getElementById('file').addEventListener('change', (event) => {
 });
 
 dpiInput.addEventListener('change', render);
+
+copyButton.addEventListener('click', async () => {
+  if (!last_text || last_text.lines.length === 0) {
+    setStatus('no text on this page (a scanned PDF needs an OCR layer)');
+    return;
+  }
+  const text = pageText(last_text.lines);
+  try {
+    await navigator.clipboard.writeText(text);
+    setStatus(`copied ${text.length} characters`);
+  } catch (error) {
+    setStatus(`copy failed: ${error}`);
+  }
+});
 
 try {
   startWorker();

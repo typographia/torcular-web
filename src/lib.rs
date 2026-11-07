@@ -91,6 +91,22 @@ fn straight_alpha(premultiplied: &[u8]) -> Vec<u8> {
     rgba
 }
 
+/// One selectable text line in PDF points (origin bottom-left).
+#[derive(Clone, Debug, PartialEq)]
+struct TextLine {
+    text: String,
+    left: f64,
+    bottom: f64,
+    right: f64,
+    top: f64,
+    orientation: i32,
+    font_size: f64,
+}
+
+fn set_property(object: &js_sys::Object, key: &str, value: &JsValue) {
+    let _ = js_sys::Reflect::set(object, &JsValue::from_str(key), value);
+}
+
 /// One cached page raster: the straight-alpha RGBA bytes that tile blits
 /// and `ImageData` consume, sized width*height*4 of the page raster.
 struct PageCache {
@@ -414,6 +430,74 @@ impl TorcularDocument {
         Ok(out)
     }
 
+    /// Text lines of a page for a DOM selection layer, in PDF points.
+    ///
+    /// Each entry is `{text, left, bottom, right, top, orientation,
+    /// fontSize}` with the origin at the bottom-left of the page.  Invisible
+    /// OCR text (render mode 3) is included: it is the selectable layer of a
+    /// scanned document.  This is extraction geometry, not a raster: the
+    /// canvas still shows the CPU-rendered pixels.
+    pub fn page_text_runs(&self, page: u32) -> Result<js_sys::Array, JsValue> {
+        let lines = self.page_text_lines_impl(page).map_err(js_error)?;
+        let array = js_sys::Array::new();
+        for line in lines {
+            let object = js_sys::Object::new();
+            set_property(&object, "text", &JsValue::from_str(&line.text));
+            set_property(&object, "left", &JsValue::from_f64(line.left));
+            set_property(&object, "bottom", &JsValue::from_f64(line.bottom));
+            set_property(&object, "right", &JsValue::from_f64(line.right));
+            set_property(&object, "top", &JsValue::from_f64(line.top));
+            set_property(
+                &object,
+                "orientation",
+                &JsValue::from_f64(f64::from(line.orientation)),
+            );
+            set_property(&object, "fontSize", &JsValue::from_f64(line.font_size));
+            array.push(&object);
+        }
+        Ok(array)
+    }
+
+    fn page_text_lines_impl(&self, page: u32) -> Result<Vec<TextLine>, String> {
+        let info = self.page_info(page)?.clone();
+        let search = FontSearch::default();
+        let mut interpreter = Interpreter::for_page_with_search(
+            &self.document,
+            info.object_id,
+            info.index,
+            info.page_box.clone(),
+            &search,
+        );
+        interpreter
+            .run_page(&self.document, info.object_id)
+            .map_err(|error| error.message)?;
+        let (layout, _display_list) = interpreter.finish_page();
+        let mut lines = Vec::new();
+        for block in &layout.blocks {
+            for line in &block.lines {
+                let text = line.text.clone();
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let bbox = line.bbox;
+                lines.push(TextLine {
+                    text,
+                    left: bbox.left as f64 / 1_000_000.0,
+                    bottom: bbox.bottom as f64 / 1_000_000.0,
+                    right: bbox.right as f64 / 1_000_000.0,
+                    top: bbox.top as f64 / 1_000_000.0,
+                    orientation: line.orientation,
+                    font_size: line
+                        .runs
+                        .first()
+                        .map(|run| run.font_size as f64 / 1_000_000.0)
+                        .unwrap_or(0.0),
+                });
+            }
+        }
+        Ok(lines)
+    }
+
     fn page_info(&self, page: u32) -> Result<&PageInfo, String> {
         self.pages
             .iter()
@@ -566,6 +650,61 @@ mod tests {
     #[test]
     fn reports_the_page_count_without_a_browser() {
         assert_eq!(page_count(&sample_pdf()).unwrap(), 1);
+    }
+
+    #[test]
+    fn text_lines_come_from_the_page_content() {
+        let document = TorcularDocument::open(&sample_pdf()).unwrap();
+        let lines = document.page_text_lines_impl(1).unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].text, "hello");
+        assert!(lines[0].right > lines[0].left);
+        assert!(lines[0].top > lines[0].bottom);
+    }
+
+    #[test]
+    fn invisible_ocr_text_is_selectable() {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        // Render mode 3 is how scanned PDFs carry an invisible OCR layer.
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 3 Tr 10 10 Td (OCR layer) Tj ET".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let handle = TorcularDocument::open(&bytes).unwrap();
+        let lines = handle.page_text_lines_impl(1).unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].text, "OCR layer");
     }
 
     #[test]

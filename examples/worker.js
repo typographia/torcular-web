@@ -10,11 +10,13 @@
 // Messages in:
 //   {type: 'open',   id, bytes}                      ArrayBuffer, transferred
 //   {type: 'render', id, page, dpi[, canvas]}        canvas only on first render
+//   {type: 'text',   id, page}                        selectable line geometry
 //   {type: 'invalidate', id, page}
 // Messages out:
 //   {type: 'ready',      id, pages}
 //   {type: 'progress',   id, done, total}
 //   {type: 'done',       id, page, version, width, height}
+//   {type: 'text',       id, page, width, height, lines}
 //   {type: 'error',      id, message}
 
 import init, { TorcularDocument } from './pkg/torcular_web.js';
@@ -95,6 +97,22 @@ self.onmessage = async (event) => {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         await renderTiles(message.id, document, message);
+        break;
+      }
+      case 'text': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        // Points, not device pixels: the main thread scales the DOM text
+        // layer to the canvas' CSS box.
+        const [width, height] = document.page_size(message.page, 72);
+        self.postMessage({
+          type: 'text',
+          id: message.id,
+          page: message.page,
+          width,
+          height,
+          lines: document.page_text_runs(message.page),
+        });
         break;
       }
       case 'invalidate': {
