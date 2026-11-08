@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
 torcular-content = { path = "../torcular-content" }
+torcular-layout = { path = "../torcular-layout" }
 torcular-render = { path = "../torcular-render" }
 torcular-js = { path = "../torcular-js" }
 wasm-bindgen = "0.2"

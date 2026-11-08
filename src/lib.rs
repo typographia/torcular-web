@@ -95,12 +95,18 @@ fn straight_alpha(premultiplied: &[u8]) -> Vec<u8> {
 #[derive(Clone, Debug, PartialEq)]
 struct TextLine {
     text: String,
+    /// Display-space bbox in points, top-down (the canvas' coordinate system).
     left: f64,
-    bottom: f64,
-    right: f64,
     top: f64,
+    width: f64,
+    height: f64,
+    /// Baseline start of the first run, display space, top-down.
+    origin_x: f64,
+    origin_y: f64,
+    /// Text axis in display space; 0 = left-to-right, 90 = top-to-bottom.
     orientation: i32,
     font_size: f64,
+    rtl: bool,
 }
 
 fn set_property(object: &js_sys::Object, key: &str, value: &JsValue) {
@@ -432,8 +438,9 @@ impl TorcularDocument {
 
     /// Text lines of a page for a DOM selection layer, in PDF points.
     ///
-    /// Each entry is `{text, left, bottom, right, top, orientation,
-    /// fontSize}` with the origin at the bottom-left of the page.  Invisible
+    /// Each entry is `{text, left, top, width, height, originX, originY,
+    /// orientation, fontSize, rtl}` in display-space points with the origin
+    /// at the top-left of the page; page `/Rotate` is applied.  Invisible
     /// OCR text (render mode 3) is included: it is the selectable layer of a
     /// scanned document.  This is extraction geometry, not a raster: the
     /// canvas still shows the CPU-rendered pixels.
@@ -444,15 +451,18 @@ impl TorcularDocument {
             let object = js_sys::Object::new();
             set_property(&object, "text", &JsValue::from_str(&line.text));
             set_property(&object, "left", &JsValue::from_f64(line.left));
-            set_property(&object, "bottom", &JsValue::from_f64(line.bottom));
-            set_property(&object, "right", &JsValue::from_f64(line.right));
             set_property(&object, "top", &JsValue::from_f64(line.top));
+            set_property(&object, "width", &JsValue::from_f64(line.width));
+            set_property(&object, "height", &JsValue::from_f64(line.height));
+            set_property(&object, "originX", &JsValue::from_f64(line.origin_x));
+            set_property(&object, "originY", &JsValue::from_f64(line.origin_y));
             set_property(
                 &object,
                 "orientation",
                 &JsValue::from_f64(f64::from(line.orientation)),
             );
             set_property(&object, "fontSize", &JsValue::from_f64(line.font_size));
+            set_property(&object, "rtl", &JsValue::from_bool(line.rtl));
             array.push(&object);
         }
         Ok(array)
@@ -473,6 +483,22 @@ impl TorcularDocument {
             .map_err(|error| error.message)?;
         let (layout, _display_list) = interpreter.finish_page();
         let mut lines = Vec::new();
+        let crop = &info.page_box.crop;
+        let crop_left = crop.left as f64 / 1_000_000.0;
+        let crop_bottom = crop.bottom as f64 / 1_000_000.0;
+        let crop_right = crop.right as f64 / 1_000_000.0;
+        let crop_top = crop.top as f64 / 1_000_000.0;
+        let rotate = info.page_box.rotate.rem_euclid(360);
+        // Map PDF user space (bottom-left origin) to the canvas' display
+        // space (top-left origin), including page /Rotate.
+        let map_point = |x: f64, y: f64| -> (f64, f64) {
+            match rotate {
+                90 => (y - crop_bottom, x - crop_left),
+                180 => (crop_right - x, y - crop_bottom),
+                270 => (crop_top - y, crop_right - x),
+                _ => (x - crop_left, crop_top - y),
+            }
+        };
         for block in &layout.blocks {
             for line in &block.lines {
                 let text = line.text.clone();
@@ -480,18 +506,74 @@ impl TorcularDocument {
                     continue;
                 }
                 let bbox = line.bbox;
+                let first = line.runs.first();
+                let (origin_x, origin_y) = first
+                    .map(|run| {
+                        map_point(
+                            run.origin.x as f64 / 1_000_000.0,
+                            run.origin.y as f64 / 1_000_000.0,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        map_point(
+                            bbox.left as f64 / 1_000_000.0,
+                            bbox.bottom as f64 / 1_000_000.0,
+                        )
+                    });
+                let corners = [
+                    map_point(
+                        bbox.left as f64 / 1_000_000.0,
+                        bbox.bottom as f64 / 1_000_000.0,
+                    ),
+                    map_point(
+                        bbox.left as f64 / 1_000_000.0,
+                        bbox.top as f64 / 1_000_000.0,
+                    ),
+                    map_point(
+                        bbox.right as f64 / 1_000_000.0,
+                        bbox.bottom as f64 / 1_000_000.0,
+                    ),
+                    map_point(
+                        bbox.right as f64 / 1_000_000.0,
+                        bbox.top as f64 / 1_000_000.0,
+                    ),
+                ];
+                let left = corners
+                    .iter()
+                    .map(|(x, _)| *x)
+                    .fold(f64::INFINITY, f64::min);
+                let right = corners
+                    .iter()
+                    .map(|(x, _)| *x)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let top = corners
+                    .iter()
+                    .map(|(_, y)| *y)
+                    .fold(f64::INFINITY, f64::min);
+                let bottom = corners
+                    .iter()
+                    .map(|(_, y)| *y)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                // CSS angle = -orientation; a page rotation adds to it.
+                let mut orientation = (line.orientation - rotate).rem_euclid(360);
+                if orientation > 180 {
+                    orientation -= 360;
+                }
                 lines.push(TextLine {
                     text,
-                    left: bbox.left as f64 / 1_000_000.0,
-                    bottom: bbox.bottom as f64 / 1_000_000.0,
-                    right: bbox.right as f64 / 1_000_000.0,
-                    top: bbox.top as f64 / 1_000_000.0,
-                    orientation: line.orientation,
-                    font_size: line
-                        .runs
-                        .first()
+                    left,
+                    top,
+                    width: right - left,
+                    height: bottom - top,
+                    origin_x,
+                    origin_y,
+                    orientation,
+                    font_size: first
                         .map(|run| run.font_size as f64 / 1_000_000.0)
                         .unwrap_or(0.0),
+                    rtl: first
+                        .map(|run| run.dir == torcular_layout::TextDirection::Rtl)
+                        .unwrap_or(false),
                 });
             }
         }
@@ -658,8 +740,51 @@ mod tests {
         let lines = document.page_text_lines_impl(1).unwrap();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0].text, "hello");
-        assert!(lines[0].right > lines[0].left);
-        assert!(lines[0].top > lines[0].bottom);
+        assert!(lines[0].width > 0.0);
+        assert!(lines[0].height > 0.0);
+    }
+
+    #[test]
+    fn text_runs_follow_page_rotation() {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 10 10 Td (rotated) Tj ET".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Rotate" => 90,
+            "Contents" => content_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let handle = TorcularDocument::open(&bytes).unwrap();
+        assert_eq!(handle.page_size_impl(1, 72.0).unwrap(), [792, 612]);
+        let lines = handle.page_text_lines_impl(1).unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].text, "rotated");
+        // Display space is top-down and the page is rotated 90 degrees, so
+        // the unrotated origin (10, 10) stays near the top-left and the text
+        // axis becomes top-to-bottom.
+        assert!((lines[0].origin_x - 10.0).abs() < 0.5, "{lines:?}");
+        assert!((lines[0].origin_y - 10.0).abs() < 0.5, "{lines:?}");
+        assert_eq!(lines[0].orientation, -90);
     }
 
     #[test]
