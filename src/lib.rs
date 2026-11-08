@@ -501,80 +501,117 @@ impl TorcularDocument {
         };
         for block in &layout.blocks {
             for line in &block.lines {
-                let text = line.text.clone();
-                if text.trim().is_empty() {
-                    continue;
-                }
-                let bbox = line.bbox;
                 let first = line.runs.first();
-                let (origin_x, origin_y) = first
-                    .map(|run| {
-                        map_point(
-                            run.origin.x as f64 / 1_000_000.0,
-                            run.origin.y as f64 / 1_000_000.0,
-                        )
-                    })
-                    .unwrap_or_else(|| {
+                let line_rtl = line
+                    .runs
+                    .iter()
+                    .any(|run| run.dir == torcular_layout::TextDirection::Rtl);
+                // RTL lines keep the logical line text; otherwise each run is
+                // its own span so table cells and newspaper columns do not
+                // merge into one selectable block.  Line grouping in the
+                // layout IR still keeps them on one baseline for text flow.
+                let runs: Vec<(String, torcular_layout::Rect, torcular_layout::Point, f64)> =
+                    if line.runs.len() > 1 && !line_rtl {
+                        line.runs
+                            .iter()
+                            .filter(|run| !run.text.trim().is_empty())
+                            .map(|run| {
+                                let mut bbox: Option<torcular_layout::Rect> = None;
+                                for index in &run.glyphs {
+                                    if let Some(glyph) = layout.glyphs.get(*index) {
+                                        bbox = Some(match bbox {
+                                            Some(current) => current.union(glyph.bbox_tight),
+                                            None => glyph.bbox_tight,
+                                        });
+                                    }
+                                }
+                                let bbox = bbox.unwrap_or_else(|| {
+                                    let x0 = run.origin.x.min(run.origin.x + run.advance.x);
+                                    let x1 = run.origin.x.max(run.origin.x + run.advance.x);
+                                    let y0 = run.origin.y.min(run.origin.y + run.advance.y);
+                                    let y1 = run.origin.y.max(run.origin.y + run.advance.y);
+                                    torcular_layout::Rect::new(x0, y0, x1, y1)
+                                });
+                                (
+                                    run.text.clone(),
+                                    bbox,
+                                    run.origin,
+                                    run.font_size as f64 / 1_000_000.0,
+                                )
+                            })
+                            .collect()
+                    } else {
+                        vec![(
+                            line.text.clone(),
+                            line.bbox,
+                            first
+                                .map(|run| run.origin)
+                                .unwrap_or(torcular_layout::Point::new(
+                                    line.bbox.left,
+                                    line.bbox.bottom,
+                                )),
+                            first
+                                .map(|run| run.font_size as f64 / 1_000_000.0)
+                                .unwrap_or(0.0),
+                        )]
+                    };
+                for (text, bbox, origin, font_size) in runs {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let (origin_x, origin_y) =
+                        map_point(origin.x as f64 / 1_000_000.0, origin.y as f64 / 1_000_000.0);
+                    let corners = [
                         map_point(
                             bbox.left as f64 / 1_000_000.0,
                             bbox.bottom as f64 / 1_000_000.0,
-                        )
+                        ),
+                        map_point(
+                            bbox.left as f64 / 1_000_000.0,
+                            bbox.top as f64 / 1_000_000.0,
+                        ),
+                        map_point(
+                            bbox.right as f64 / 1_000_000.0,
+                            bbox.bottom as f64 / 1_000_000.0,
+                        ),
+                        map_point(
+                            bbox.right as f64 / 1_000_000.0,
+                            bbox.top as f64 / 1_000_000.0,
+                        ),
+                    ];
+                    let left = corners
+                        .iter()
+                        .map(|(x, _)| *x)
+                        .fold(f64::INFINITY, f64::min);
+                    let right = corners
+                        .iter()
+                        .map(|(x, _)| *x)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let top = corners
+                        .iter()
+                        .map(|(_, y)| *y)
+                        .fold(f64::INFINITY, f64::min);
+                    let bottom = corners
+                        .iter()
+                        .map(|(_, y)| *y)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let mut orientation = (line.orientation - rotate).rem_euclid(360);
+                    if orientation > 180 {
+                        orientation -= 360;
+                    }
+                    lines.push(TextLine {
+                        text,
+                        left,
+                        top,
+                        width: right - left,
+                        height: bottom - top,
+                        origin_x,
+                        origin_y,
+                        orientation,
+                        font_size,
+                        rtl: line_rtl,
                     });
-                let corners = [
-                    map_point(
-                        bbox.left as f64 / 1_000_000.0,
-                        bbox.bottom as f64 / 1_000_000.0,
-                    ),
-                    map_point(
-                        bbox.left as f64 / 1_000_000.0,
-                        bbox.top as f64 / 1_000_000.0,
-                    ),
-                    map_point(
-                        bbox.right as f64 / 1_000_000.0,
-                        bbox.bottom as f64 / 1_000_000.0,
-                    ),
-                    map_point(
-                        bbox.right as f64 / 1_000_000.0,
-                        bbox.top as f64 / 1_000_000.0,
-                    ),
-                ];
-                let left = corners
-                    .iter()
-                    .map(|(x, _)| *x)
-                    .fold(f64::INFINITY, f64::min);
-                let right = corners
-                    .iter()
-                    .map(|(x, _)| *x)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let top = corners
-                    .iter()
-                    .map(|(_, y)| *y)
-                    .fold(f64::INFINITY, f64::min);
-                let bottom = corners
-                    .iter()
-                    .map(|(_, y)| *y)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                // CSS angle = -orientation; a page rotation adds to it.
-                let mut orientation = (line.orientation - rotate).rem_euclid(360);
-                if orientation > 180 {
-                    orientation -= 360;
                 }
-                lines.push(TextLine {
-                    text,
-                    left,
-                    top,
-                    width: right - left,
-                    height: bottom - top,
-                    origin_x,
-                    origin_y,
-                    orientation,
-                    font_size: first
-                        .map(|run| run.font_size as f64 / 1_000_000.0)
-                        .unwrap_or(0.0),
-                    rtl: first
-                        .map(|run| run.dir == torcular_layout::TextDirection::Rtl)
-                        .unwrap_or(false),
-                });
             }
         }
         Ok(lines)
@@ -785,6 +822,51 @@ mod tests {
         assert!((lines[0].origin_x - 10.0).abs() < 0.5, "{lines:?}");
         assert!((lines[0].origin_y - 10.0).abs() < 0.5, "{lines:?}");
         assert_eq!(lines[0].orientation, -90);
+    }
+
+    #[test]
+    fn text_layer_splits_table_cells_per_run() {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 10 10 Td (A) Tj 300 0 Td (B) Tj ET".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let handle = TorcularDocument::open(&bytes).unwrap();
+        let lines = handle.page_text_lines_impl(1).unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0].text.trim(), "A");
+        assert_eq!(lines[1].text, "B");
     }
 
     #[test]
