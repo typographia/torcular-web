@@ -161,6 +161,22 @@ function render() {
   }
 }
 
+async function openBuffer(buffer, name, transfer = false) {
+  last_bytes = buffer;
+  current = next_id++;
+  current_page = 0;
+  if (worker) {
+    setStatus(`parsing ${name}...`);
+    worker.postMessage(
+      { type: 'open', id: current, bytes: buffer },
+      transfer ? [buffer] : [],
+    );
+  } else {
+    current_page = 1;
+    await renderOnMainThread(buffer, current_page, Number(dpiInput.value));
+  }
+}
+
 document.getElementById('file').addEventListener('change', (event) => {
   const file = event.target.files[0];
   if (!file) return;
@@ -168,22 +184,29 @@ document.getElementById('file').addEventListener('change', (event) => {
   setStatus(`reading ${file.name}...`);
   file
     .arrayBuffer()
-    .then(async (buffer) => {
-      last_bytes = buffer;
-      current = next_id++;
-      current_page = 0;
-      if (worker) {
-        setStatus(`parsing ${file.name}...`);
-        worker.postMessage({ type: 'open', id: current, bytes: buffer }, [buffer]);
-      } else {
-        current_page = 1;
-        await renderOnMainThread(buffer, current_page, Number(dpiInput.value));
-      }
-    })
+    .then((buffer) => openBuffer(buffer, file.name, true))
     .catch((error) => {
       setStatus(`read error: ${error}`);
     });
 });
+
+// `?file=/sample.pdf` opens a served PDF, so automated screenshots and demos
+// can skip the file picker.
+const autoFile = new URLSearchParams(location.search).get('file');
+if (autoFile) {
+  setStatus(`loading ${autoFile}...`);
+  fetch(autoFile)
+    .then((response) => {
+      if (!response.ok) {
+        throw new Error(`${response.status} ${response.statusText}`);
+      }
+      return response.arrayBuffer();
+    })
+    .then((buffer) => openBuffer(buffer, autoFile, true))
+    .catch((error) => {
+      setStatus(`load error: ${error}`);
+    });
+}
 
 dpiInput.addEventListener('change', render);
 
