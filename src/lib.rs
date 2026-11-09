@@ -689,6 +689,42 @@ impl TorcularDocument {
         array
     }
 
+    /// Case-insensitive text search.  Returns one `{page, text, left, top,
+    /// width, height}` entry per matching text line (display-space points).
+    /// Pass `page` to search one page; without it every page is extracted,
+    /// which is intentionally synchronous and belongs in a worker for large
+    /// documents.  Highlights are line-level, not character-level.
+    pub fn search(&self, query: &str, page: Option<u32>) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return array;
+        }
+        let pages: Vec<u32> = match page {
+            Some(page) => vec![page],
+            None => (1..=self.pages.len() as u32).collect(),
+        };
+        for page in pages {
+            let Ok(lines) = self.page_text_lines_impl(page) else {
+                continue;
+            };
+            for line in lines {
+                if !line.text.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                let object = js_sys::Object::new();
+                set_property(&object, "page", &JsValue::from_f64(f64::from(page)));
+                set_property(&object, "text", &JsValue::from_str(&line.text));
+                set_property(&object, "left", &JsValue::from_f64(line.left));
+                set_property(&object, "top", &JsValue::from_f64(line.top));
+                set_property(&object, "width", &JsValue::from_f64(line.width));
+                set_property(&object, "height", &JsValue::from_f64(line.height));
+                array.push(&object);
+            }
+        }
+        array
+    }
+
     /// Page labels (`/PageLabels`): `[{page, label}]` with 1-based pages.
     pub fn page_labels(&self) -> js_sys::Array {
         let array = js_sys::Array::new();
@@ -1591,6 +1627,20 @@ mod tests {
         let fields = torcular_content::document_form_fields(&reloaded.document);
         let field = fields.iter().find(|field| field.name == "name").unwrap();
         assert_eq!(field.value.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn search_finds_line_text_per_page() {
+        let document = TorcularDocument::open(&sample_pdf()).unwrap();
+        // JS arrays are not usable in native tests; exercise the matching
+        // rule through the same text lines the wasm method walks.
+        let lines = document.page_text_lines_impl(1).unwrap();
+        assert!(lines
+            .iter()
+            .any(|line| line.text.to_lowercase().contains("hell")));
+        assert!(!lines
+            .iter()
+            .any(|line| line.text.to_lowercase().contains("absent")));
     }
 
     #[test]
