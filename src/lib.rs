@@ -17,8 +17,9 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::Clamped;
 
 use torcular_content::{
-    document_form_fields, document_info, document_links, document_metadata, document_outlines,
-    FontSearch, HostFont, Interpreter, LinkTarget, OutlineItem, PageInfo,
+    document_attachments, document_form_fields, document_info, document_links, document_metadata,
+    document_outlines, document_page_labels, FontSearch, HostFont, Interpreter, LinkTarget,
+    OutlineItem, PageInfo,
 };
 use torcular_js as js;
 use torcular_render::{render, render_tile, DisplayList, Viewport};
@@ -615,6 +616,131 @@ impl TorcularDocument {
             set_property(&object, "width", &JsValue::from_f64(right - left));
             set_property(&object, "height", &JsValue::from_f64(bottom - top));
             set_property(&object, "target", &link_target_to_js(&link.target));
+            array.push(&object);
+        }
+        array
+    }
+
+    /// Page labels (`/PageLabels`): `[{page, label}]` with 1-based pages.
+    pub fn page_labels(&self) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        for label in document_page_labels(&self.document) {
+            let object = js_sys::Object::new();
+            set_property(&object, "page", &JsValue::from_f64(f64::from(label.page)));
+            set_property(&object, "label", &JsValue::from_str(&label.label));
+            array.push(&object);
+        }
+        array
+    }
+
+    /// Embedded files (`/EmbeddedFiles`): metadata only, no payload bytes.
+    pub fn attachments(&self) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        for attachment in document_attachments(&self.document) {
+            let object = js_sys::Object::new();
+            set_property(&object, "name", &JsValue::from_str(&attachment.name));
+            set_optional_string(&object, "description", attachment.description.as_deref());
+            set_optional_string(&object, "mimeType", attachment.mime_type.as_deref());
+            set_property(
+                &object,
+                "size",
+                &attachment
+                    .size
+                    .map_or(JsValue::NULL, |size| JsValue::from_f64(size as f64)),
+            );
+            set_optional_string(
+                &object,
+                "modificationDate",
+                attachment.modification_date.as_deref(),
+            );
+            array.push(&object);
+        }
+        array
+    }
+
+    /// AcroForm fields as plain objects: `{name, fieldType, value,
+    /// defaultValue, options, optionLabels, selectedIndices, readOnly,
+    /// required, flags, maxLen, alignment, actions, rect}`.  `rect` is in
+    /// PDF user-space points (`left/bottom/right/top`); a viewer maps it to
+    /// display space for the widget's page.  Filling and saving are not
+    /// exposed yet.
+    pub fn form_fields(&self) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        for field in document_form_fields(&self.document) {
+            let object = js_sys::Object::new();
+            set_property(&object, "name", &JsValue::from_str(&field.name));
+            set_property(
+                &object,
+                "fieldType",
+                &JsValue::from_str(field.field_type.as_str()),
+            );
+            set_optional_string(&object, "value", field.value.as_deref());
+            set_optional_string(&object, "defaultValue", field.default_value.as_deref());
+            let options = js_sys::Array::new();
+            for option in &field.options {
+                options.push(&JsValue::from_str(option));
+            }
+            set_property(&object, "options", &options);
+            let labels = js_sys::Array::new();
+            for label in &field.option_labels {
+                labels.push(&JsValue::from_str(label));
+            }
+            set_property(&object, "optionLabels", &labels);
+            let selected = js_sys::Array::new();
+            for index in &field.selected_indices {
+                selected.push(&JsValue::from_f64(*index as f64));
+            }
+            set_property(&object, "selectedIndices", &selected);
+            set_property(&object, "readOnly", &JsValue::from_bool(field.read_only));
+            set_property(&object, "required", &JsValue::from_bool(field.required));
+            set_property(&object, "flags", &JsValue::from_f64(f64::from(field.flags)));
+            set_property(
+                &object,
+                "maxLen",
+                &field
+                    .max_len
+                    .map_or(JsValue::NULL, |value| JsValue::from_f64(value as f64)),
+            );
+            set_property(
+                &object,
+                "alignment",
+                &field
+                    .alignment
+                    .map_or(JsValue::NULL, |value| JsValue::from_f64(value as f64)),
+            );
+            let actions = js_sys::Object::new();
+            set_optional_string(&actions, "calculate", field.actions.calculate.as_deref());
+            set_optional_string(&actions, "format", field.actions.format.as_deref());
+            set_optional_string(&actions, "validate", field.actions.validate.as_deref());
+            set_optional_string(&actions, "keystroke", field.actions.keystroke.as_deref());
+            set_property(&object, "actions", &actions);
+            match field.rect {
+                Some(rect) => {
+                    let object_rect = js_sys::Object::new();
+                    set_property(
+                        &object_rect,
+                        "left",
+                        &JsValue::from_f64(rect.left as f64 / 1_000_000.0),
+                    );
+                    set_property(
+                        &object_rect,
+                        "bottom",
+                        &JsValue::from_f64(rect.bottom as f64 / 1_000_000.0),
+                    );
+                    set_property(
+                        &object_rect,
+                        "right",
+                        &JsValue::from_f64(rect.right as f64 / 1_000_000.0),
+                    );
+                    set_property(
+                        &object_rect,
+                        "top",
+                        &JsValue::from_f64(rect.top as f64 / 1_000_000.0),
+                    );
+                    set_property(&object, "rect", &object_rect);
+                }
+                None => set_property(&object, "rect", &JsValue::NULL),
+            }
             array.push(&object);
         }
         array
