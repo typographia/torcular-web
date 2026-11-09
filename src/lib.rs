@@ -3251,7 +3251,9 @@ mod tests {
 
     #[test]
     fn search_matches_and_highlights_across_runs() {
-        let document = TorcularDocument::open(&text_pdf_runs("iiii", 20.0, "WWWW")).unwrap();
+        // 14 pt Td offset → ~0.28 em gap (inside pdfium's [0.102, 0.6]
+        // synthetic-space window); 20 pt was 0.78 em which is a column gap.
+        let document = TorcularDocument::open(&text_pdf_runs("iiii", 14.0, "WWWW")).unwrap();
         let lines = document.page_text_lines_impl(1).unwrap();
         // Same baseline: the runs share one layout line even though the
         // selectable layer splits them.
@@ -3262,10 +3264,11 @@ mod tests {
         assert_eq!(hits.len(), 1, "{:?}", lines.iter().map(|l| &l.text));
         let hit = &hits[0];
         assert_eq!(hit.match_start, 0.0);
-        // The exact union covers both runs; the proportional fallback would
-        // slice the line at 7/9 of its width.
+        // The exact union covers both runs.  W is much wider than i, so
+        // 4i+gap+2W is ~65% of the sum-of-widths, not the 78% a proportional
+        // slice would give (7 of 9 chars).
         assert!(
-            hit.width > line_width * 0.75,
+            hit.width > line_width * 0.5 && hit.width < line_width * 0.95,
             "{} vs {line_width}",
             hit.width
         );
