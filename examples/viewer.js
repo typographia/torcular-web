@@ -1,0 +1,442 @@
+// Continuous-scroll viewer built on the Torcular worker.
+//
+// The worker owns the wasm document; this page owns layout, lazy page
+// rendering, the DOM text layer, links, thumbnails, outline and search.
+// Each page gets its own OffscreenCanvas transferred once per zoom level.
+
+import { buildTextLayer } from './text-layer.js';
+
+const ZOOM_STEP = 1.25;
+const MIN_ZOOM = 0.25;
+const MAX_ZOOM = 6;
+const BASE_DPI = 96;
+const DPR = Math.max(1, window.devicePixelRatio || 1);
+
+const statusEl = document.getElementById('status');
+const pagesEl = document.getElementById('pages');
+const scroller = document.getElementById('scroller');
+const thumbsEl = document.getElementById('thumbs');
+const outlineEl = document.getElementById('outline');
+const resultsEl = document.getElementById('results');
+const searchEl = document.getElementById('search');
+const zoomEl = document.getElementById('zoom');
+
+const state = {
+  worker: null,
+  docId: 0,
+  pages: 0,
+  zoom: 1,
+  dpi: BASE_DPI,
+  sizes: [],
+  rendered: new Set(),
+  pending: new Set(),
+  pageEls: [],
+  thumbEls: [],
+  labels: [],
+  renderGeneration: 0,
+};
+
+function setStatus(text) {
+  statusEl.textContent = text;
+}
+
+function post(message) {
+  state.worker.postMessage(message);
+}
+
+function startWorker() {
+  const worker = new Worker('worker.js', { type: 'module' });
+  worker.onerror = (event) => {
+    setStatus(`worker error: ${event.message || event.type}`);
+  };
+  worker.onmessage = (event) => handleMessage(event.data);
+  state.worker = worker;
+}
+
+function fmtMB(value) {
+  return `${(value / 1048576).toFixed(1)} MB`;
+}
+
+function handleMessage(message) {
+  if (message.id !== undefined && message.id !== state.docId) return;
+  switch (message.type) {
+    case 'read':
+      setStatus(
+        message.total > 0
+          ? `reading ${fmtMB(message.loaded)} / ${fmtMB(message.total)}`
+          : `reading ${fmtMB(message.loaded)}`,
+      );
+      break;
+    case 'ready':
+      onReady(message);
+      break;
+    case 'sizes':
+      if (message.fit) {
+        // Fit-to-width before the first render: the available scroller width
+        // is known, the page point sizes are not.
+        const widest = Math.max(...message.sizes.map((size) => size[0]), 1);
+        const available = Math.max(240, scroller.clientWidth - 48);
+        const fit = available / (widest * (96 / 72));
+        state.zoom = Math.min(1.5, Math.max(MIN_ZOOM, fit));
+        state.dpi = BASE_DPI * state.zoom * DPR;
+        zoomEl.textContent = `${Math.round(state.zoom * 100)}%`;
+        post({ type: 'sizes', id: state.docId, dpi: state.dpi });
+      } else if (message.dpi === state.dpi) {
+        state.sizes = message.sizes;
+        buildPages();
+      }
+      break;
+    case 'progress':
+      setStatus(`rendering page (${message.done}/${message.total})`);
+      break;
+    case 'done':
+      onPageDone(message);
+      break;
+    case 'text':
+      onPageText(message);
+      break;
+    case 'links':
+      onPageLinks(message);
+      break;
+    case 'thumbnail':
+      onThumbnail(message);
+      break;
+    case 'search':
+      renderSearchResults(message.hits);
+      setStatus(`${message.hits.length} hit(s) for ${JSON.stringify(message.query)}`);
+      break;
+    case 'error':
+      setStatus(`error: ${message.message}`);
+      break;
+  }
+}
+
+function onReady(message) {
+  state.pages = message.pages;
+  state.labels = message.labels || [];
+  state.sizes = [];
+  state.zoom = 1;
+  state.dpi = BASE_DPI;
+  zoomEl.textContent = '100%';
+  state.rendered.clear();
+  state.pending.clear();
+  pagesEl.replaceChildren();
+  thumbsEl.replaceChildren();
+  state.pageEls = [];
+  state.thumbEls = [];
+  renderOutline(message.outline || []);
+  const title = message.metadata?.title;
+  document.title = title ? `${title} — Torcular` : 'Torcular viewer';
+  if (typeof message.pages === 'number' && message.pages > 0) {
+    post({ type: 'sizes', id: state.docId, dpi: 72, fit: true });
+  }
+  const total = message.pages;
+  setStatus(total ? `${total} page(s) — ${title || 'untitled'}` : 'empty document');
+}
+
+function pageLabel(page) {
+  return state.labels.find((entry) => entry.page === page)?.label || String(page);
+}
+
+function buildPages() {
+  state.renderGeneration += 1;
+  state.rendered.clear();
+  state.pending.clear();
+  pagesEl.replaceChildren();
+  thumbsEl.replaceChildren();
+  state.pageEls = [];
+  state.thumbEls = [];
+  const generation = state.renderGeneration;
+  const pageObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          ensureRendered(Number(entry.target.dataset.page), generation);
+        }
+      }
+    },
+    { root: scroller, rootMargin: '400px 0px' },
+  );
+  const thumbObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          requestThumbnail(Number(entry.target.dataset.page));
+          thumbObserver.unobserve(entry.target);
+        }
+      }
+    },
+    { root: thumbsEl, rootMargin: '200px' },
+  );
+
+  for (let page = 1; page <= state.pages; page += 1) {
+    const [width, height] = state.sizes[page - 1] || [1, 1];
+    const cssWidth = width / DPR;
+    const cssHeight = height / DPR;
+    const pageEl = document.createElement('div');
+    pageEl.className = 'page loading';
+    pageEl.dataset.page = String(page);
+    pageEl.dataset.label = `page ${page}`;
+    pageEl.style.width = `${cssWidth}px`;
+    pageEl.style.height = `${cssHeight}px`;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    canvas.style.width = `${cssWidth}px`;
+    canvas.style.height = `${cssHeight}px`;
+    pageEl.appendChild(canvas);
+
+    const textLayer = document.createElement('div');
+    textLayer.className = 'text-layer';
+    pageEl.appendChild(textLayer);
+
+    const linkLayer = document.createElement('div');
+    linkLayer.className = 'link-layer';
+    pageEl.appendChild(linkLayer);
+
+    pagesEl.appendChild(pageEl);
+    state.pageEls.push({ pageEl, canvas, textLayer, linkLayer, rendered: false });
+    pageObserver.observe(pageEl);
+
+    const thumb = document.createElement('div');
+    thumb.className = 'thumb';
+    thumb.dataset.page = String(page);
+    const thumbCanvas = document.createElement('canvas');
+    const label = document.createElement('span');
+    label.textContent = pageLabel(page);
+    thumb.append(thumbCanvas, label);
+    thumb.addEventListener('click', () => scrollToPage(page));
+    thumbsEl.appendChild(thumb);
+    state.thumbEls.push({ thumb, canvas: thumbCanvas, drawn: false });
+    thumbObserver.observe(thumb);
+  }
+  state.pageObservers = { pageObserver, thumbObserver };
+  setStatus(`${state.pages} page(s) at ${Math.round(state.zoom * 100)}%`);
+}
+
+function scrollToPage(page) {
+  const entry = state.pageEls[page - 1];
+  if (!entry) return;
+  entry.pageEl.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  highlightPage(page);
+}
+
+let activeThumb = null;
+function highlightPage(page) {
+  activeThumb?.classList.remove('active');
+  activeThumb = state.thumbEls[page - 1]?.thumb ?? null;
+  activeThumb?.classList.add('active');
+}
+
+function ensureRendered(page, generation) {
+  if (generation !== state.renderGeneration) return;
+  const entry = state.pageEls[page - 1];
+  if (!entry || entry.rendered || state.pending.has(page)) return;
+  state.pending.add(page);
+  entry.pageEl.classList.add('loading');
+  let canvas = null;
+  try {
+    canvas = entry.canvas.transferControlToOffscreen();
+  } catch {
+    // Already transferred (for example after a cache hit); the worker keeps
+    // the previous canvas for this page.
+    canvas = null;
+  }
+  const render = {
+    type: 'render',
+    id: state.docId,
+    page,
+    dpi: state.dpi,
+  };
+  if (canvas) {
+    // An OffscreenCanvas is only cloneable through the transfer list.
+    render.canvas = canvas;
+    state.worker.postMessage(render, [canvas]);
+  } else {
+    state.worker.postMessage(render);
+  }
+  post({ type: 'text', id: state.docId, page });
+  post({ type: 'links', id: state.docId, page });
+}
+
+function onPageDone(message) {
+  state.pending.delete(message.page);
+  const entry = state.pageEls[message.page - 1];
+  if (!entry) return;
+  entry.rendered = true;
+  entry.pageEl.classList.remove('loading');
+  setStatus(`page ${message.page} of ${state.pages} — ${Math.round(state.zoom * 100)}%`);
+}
+
+function onPageText(message) {
+  const entry = state.pageEls[message.page - 1];
+  if (!entry) return;
+  entry.pointWidth = message.width;
+  entry.pointHeight = message.height;
+  buildTextLayer(entry.textLayer, entry.canvas, message.lines, message.width, message.height);
+}
+
+function onPageLinks(message) {
+  const entry = state.pageEls[message.page - 1];
+  if (!entry) return;
+  const pageWidth = entry.canvas.clientWidth || 1;
+  const pageHeight = entry.canvas.clientHeight || 1;
+  // Link rects are in display points; the page's point size comes from the
+  // text response, but before it arrives the raster size is close enough.
+  const pointWidth = message.pageWidth || entry.pointWidth || pageWidth;
+  const pointHeight = message.pageHeight || entry.pointHeight || pageHeight;
+  const sx = pageWidth / pointWidth;
+  const sy = pageHeight / pointHeight;
+  entry.linkLayer.replaceChildren();
+  for (const link of message.links || []) {
+    const anchor = document.createElement('a');
+    anchor.style.left = `${link.left * sx}px`;
+    anchor.style.top = `${link.top * sy}px`;
+    anchor.style.width = `${link.width * sx}px`;
+    anchor.style.height = `${link.height * sy}px`;
+    const target = link.target || {};
+    if (target.type === 'page') {
+      anchor.addEventListener('click', (event) => {
+        event.preventDefault();
+        scrollToPage(target.page);
+      });
+    } else if (target.type === 'uri' || target.type === 'remote') {
+      anchor.href = target.uri || target.file || '#';
+      anchor.target = '_blank';
+      anchor.rel = 'noopener noreferrer';
+    } else {
+      anchor.addEventListener('click', (event) => event.preventDefault());
+    }
+    entry.linkLayer.appendChild(anchor);
+  }
+}
+
+function requestThumbnail(page) {
+  const entry = state.thumbEls[page - 1];
+  if (!entry || entry.drawn || entry.requested) return;
+  entry.requested = true;
+  post({ type: 'thumbnail', id: state.docId, page, width: 120 });
+}
+
+function onThumbnail(message) {
+  const entry = state.thumbEls[message.page - 1];
+  if (!entry) return;
+  entry.canvas.width = message.width;
+  entry.canvas.height = message.height;
+  const context = entry.canvas.getContext('2d');
+  const pixels = new Uint8ClampedArray(message.data);
+  context.putImageData(new ImageData(pixels, message.width, message.height), 0, 0);
+  entry.drawn = true;
+  entry.thumb.dataset.drawn = '1';
+}
+
+function renderOutline(items) {
+  outlineEl.replaceChildren();
+  if (!items || items.length === 0) {
+    outlineEl.textContent = '';
+    return;
+  }
+  const build = (nodes) => {
+    const list = document.createElement('ul');
+    for (const node of nodes) {
+      const item = document.createElement('li');
+      const link = document.createElement('a');
+      link.textContent = node.title || '(untitled)';
+      if (node.page) {
+        link.addEventListener('click', () => scrollToPage(node.page));
+      } else {
+        link.style.color = '#66707c';
+      }
+      item.appendChild(link);
+      if (node.children?.length) {
+        item.appendChild(build(node.children));
+      }
+      list.appendChild(item);
+    }
+    return list;
+  };
+  outlineEl.appendChild(build(items));
+}
+
+function renderSearchResults(hits) {
+  resultsEl.replaceChildren();
+  for (const hit of hits.slice(0, 100)) {
+    const link = document.createElement('a');
+    const page = document.createElement('span');
+    page.className = 'page';
+    page.textContent = pageLabel(hit.page);
+    link.append(page, document.createTextNode(hit.text.trim().slice(0, 90)));
+    link.addEventListener('click', () => {
+      scrollToPage(hit.page);
+      showSearchHit(hit);
+    });
+    resultsEl.appendChild(link);
+  }
+}
+
+function showSearchHit(hit) {
+  const entry = state.pageEls[hit.page - 1];
+  if (!entry) return;
+  const sx = entry.canvas.clientWidth / (entry.pointWidth || entry.canvas.clientWidth || 1);
+  const sy = entry.canvas.clientHeight / (entry.pointHeight || entry.canvas.clientHeight || 1);
+  const box = document.createElement('div');
+  box.className = 'search-hit';
+  box.style.left = `${hit.left * sx}px`;
+  box.style.top = `${hit.top * sy}px`;
+  box.style.width = `${hit.width * sx}px`;
+  box.style.height = `${hit.height * sy}px`;
+  entry.pageEl.appendChild(box);
+  setTimeout(() => box.remove(), 2500);
+}
+
+function setZoom(zoom) {
+  state.zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
+  state.dpi = BASE_DPI * state.zoom * DPR;
+  zoomEl.textContent = `${Math.round(state.zoom * 100)}%`;
+  post({ type: 'sizes', id: state.docId, dpi: state.dpi });
+}
+
+function openFile(file) {
+  state.docId += 1;
+  state.rendered.clear();
+  setStatus(`opening ${file.name}...`);
+  post({ type: 'open-file', id: state.docId, file });
+}
+
+function openUrl(url) {
+  state.docId += 1;
+  state.rendered.clear();
+  setStatus(`opening ${url}...`);
+  post({ type: 'open-url', id: state.docId, url });
+}
+
+document.getElementById('file').addEventListener('change', (event) => {
+  const file = event.target.files[0];
+  if (file) openFile(file);
+});
+
+document.getElementById('zoom-in').addEventListener('click', () => setZoom(state.zoom * ZOOM_STEP));
+document.getElementById('zoom-out').addEventListener('click', () => setZoom(state.zoom / ZOOM_STEP));
+
+searchEl.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter') return;
+  const query = searchEl.value.trim();
+  if (!query || !state.pages) return;
+  resultsEl.textContent = 'searching...';
+  post({ type: 'search', id: state.docId, query });
+});
+
+window.addEventListener('error', (event) => {
+  setStatus(`viewer error: ${event.message}`);
+});
+window.addEventListener('unhandledrejection', (event) => {
+  setStatus(`viewer rejection: ${event.reason}`);
+});
+const autoFile = new URLSearchParams(location.search).get('file');
+startWorker();
+if (autoFile) {
+  openUrl(autoFile);
+} else {
+  setStatus('choose a PDF');
+}

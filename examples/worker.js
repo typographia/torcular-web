@@ -27,9 +27,9 @@ import { PdfStreamLoader } from './loader.js';
 
 let ready = null;
 const documents = new Map();
-// The demo shows one page at a time, so one transferred canvas serves every
-// document handle opened in this worker.
-let transferred_canvas = null;
+// One transferred OffscreenCanvas per document page, so a continuous viewer
+// can keep every page on screen.
+const canvases = new Map();
 
 async function core() {
   if (!ready) {
@@ -40,15 +40,15 @@ async function core() {
 }
 
 async function renderTiles(id, document, message) {
-  let context;
+  const key = `${id}:${message.page}`;
   if (message.canvas) {
-    transferred_canvas = message.canvas;
+    canvases.set(key, message.canvas);
   }
-  if (!transferred_canvas) {
-    throw new Error(`no canvas for document ${id}`);
+  const canvas = canvases.get(key);
+  if (!canvas) {
+    throw new Error(`no canvas for document ${id} page ${message.page}`);
   }
-  const canvas = transferred_canvas;
-  context = canvas.getContext('2d');
+  const context = canvas.getContext('2d');
   const [width, height] = document.page_size(message.page, message.dpi);
   canvas.width = width;
   canvas.height = height;
@@ -81,6 +81,17 @@ async function renderTiles(id, document, message) {
   });
 }
 
+function readyMessage(id, document) {
+  return {
+    type: 'ready',
+    id,
+    pages: document.page_count(),
+    metadata: document.metadata(),
+    outline: document.outline(),
+    labels: document.page_labels(),
+  };
+}
+
 self.onmessage = async (event) => {
   const message = event.data;
   try {
@@ -90,11 +101,7 @@ self.onmessage = async (event) => {
         // wasm-bindgen slices take a Uint8Array view, not the ArrayBuffer.
         const document = new TorcularDocument(new Uint8Array(message.bytes));
         documents.set(message.id, document);
-        self.postMessage({
-          type: 'ready',
-          id: message.id,
-          pages: document.page_count(),
-        });
+        self.postMessage(readyMessage(message.id, document));
         break;
       }
       case 'open-file': {
@@ -108,11 +115,7 @@ self.onmessage = async (event) => {
           editing: message.editing,
         });
         documents.set(message.id, document);
-        self.postMessage({
-          type: 'ready',
-          id: message.id,
-          pages: document.page_count(),
-        });
+        self.postMessage(readyMessage(message.id, document));
         break;
       }
       case 'open-url': {
@@ -126,11 +129,7 @@ self.onmessage = async (event) => {
           editing: message.editing,
         });
         documents.set(message.id, document);
-        self.postMessage({
-          type: 'ready',
-          id: message.id,
-          pages: document.page_count(),
-        });
+        self.postMessage(readyMessage(message.id, document));
         break;
       }
       case 'render': {
@@ -152,6 +151,71 @@ self.onmessage = async (event) => {
           width,
           height,
           lines: document.page_text_runs(message.page),
+        });
+        break;
+      }
+      case 'sizes': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const sizes = [];
+        for (let page = 1; page <= document.page_count(); page++) {
+          sizes.push(document.page_size(page, message.dpi));
+        }
+        self.postMessage({ type: 'sizes', id: message.id, dpi: message.dpi, sizes, fit: message.fit });
+        break;
+      }
+      case 'thumbnail': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const thumbnail = document.page_thumbnail(message.page, message.width);
+        self.postMessage({ type: 'thumbnail', id: message.id, page: message.page, ...thumbnail }, [
+          thumbnail.data.buffer,
+        ]);
+        break;
+      }
+      case 'links': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const [pageWidth, pageHeight] = document.page_size(message.page, 72);
+        self.postMessage({
+          type: 'links',
+          id: message.id,
+          page: message.page,
+          pageWidth,
+          pageHeight,
+          links: document.links(message.page),
+        });
+        break;
+      }
+      case 'annotations': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        self.postMessage({
+          type: 'annotations',
+          id: message.id,
+          page: message.page,
+          annotations: document.annotations(message.page),
+        });
+        break;
+      }
+      case 'search': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        self.postMessage({
+          type: 'search',
+          id: message.id,
+          query: message.query,
+          hits: document.search(message.query, message.page ?? null),
+        });
+        break;
+      }
+      case 'form-fields': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        self.postMessage({
+          type: 'form-fields',
+          id: message.id,
+          fields: document.form_fields(),
         });
         break;
       }

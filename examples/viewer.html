@@ -1,0 +1,138 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Torcular viewer</title>
+    <style>
+      :root { color-scheme: light; }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: system-ui, sans-serif;
+        background: #e9ebef;
+        color: #1d2129;
+        height: 100vh;
+        display: flex;
+        flex-direction: column;
+      }
+      header {
+        display: flex;
+        gap: 0.6rem;
+        align-items: center;
+        padding: 0.5rem 0.8rem;
+        background: #fff;
+        border-bottom: 1px solid #ccd0d6;
+        flex: 0 0 auto;
+      }
+      header h1 { font-size: 1rem; margin: 0 0.8rem 0 0; font-weight: 600; }
+      header .spacer { flex: 1; }
+      button { font: inherit; padding: 0.15rem 0.55rem; }
+      #status { font-size: 0.85rem; color: #53606e; max-width: 40ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .app { display: flex; flex: 1; min-height: 0; }
+      aside {
+        width: 250px;
+        flex: 0 0 auto;
+        overflow: auto;
+        background: #f6f7f9;
+        border-right: 1px solid #ccd0d6;
+        padding: 0.6rem;
+      }
+      aside h2 { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: #66707c; margin: 0.9rem 0 0.35rem; }
+      aside h2:first-child { margin-top: 0; }
+      #thumbs { display: grid; grid-template-columns: 1fr 1fr; gap: 0.4rem; }
+      .thumb { cursor: pointer; border: 2px solid transparent; border-radius: 3px; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.15); padding: 2px; }
+      .thumb.active { border-color: #1a73e8; }
+      .thumb canvas { display: block; width: 100%; height: auto; }
+      .thumb span { display: block; text-align: center; font-size: 0.7rem; color: #66707c; padding-top: 1px; }
+      #outline ul { list-style: none; margin: 0; padding-left: 0.8rem; }
+      #outline > ul { padding-left: 0; }
+      #outline li { margin: 1px 0; }
+      #outline a { color: #1a4d8f; text-decoration: none; font-size: 0.84rem; cursor: pointer; }
+      #outline a:hover { text-decoration: underline; }
+      #search { width: 100%; font: inherit; padding: 0.25rem; }
+      #results a { display: block; font-size: 0.82rem; color: #1a4d8f; text-decoration: none; padding: 0.15rem 0; cursor: pointer; }
+      #results a:hover { background: #e4ecf7; }
+      #results .page { color: #66707c; font-size: 0.72rem; margin-right: 0.3rem; }
+      main { flex: 1; overflow: auto; padding: 1.2rem 0 3rem; }
+      #pages { display: flex; flex-direction: column; align-items: center; gap: 1.1rem; }
+      .page {
+        position: relative;
+        background: #fff;
+        box-shadow: 0 2px 8px rgba(0,0,0,.22);
+        flex: 0 0 auto;
+      }
+      .page canvas { display: block; }
+      .page .text-layer {
+        position: absolute;
+        inset: 0;
+        overflow: hidden;
+        user-select: text;
+        -webkit-user-select: text;
+      }
+      .page .text-layer span {
+        position: absolute;
+        color: transparent;
+        caret-color: transparent;
+        white-space: pre;
+        transform-origin: left top;
+        user-select: text;
+        -webkit-user-select: text;
+      }
+      .page .text-layer span::selection { background: rgba(0, 120, 255, 0.3); }
+      .page .text-layer span::-moz-selection { background: rgba(0, 120, 255, 0.3); }
+      .page .link-layer { position: absolute; inset: 0; }
+      .page .link-layer a {
+        position: absolute;
+        display: block;
+        border-radius: 2px;
+        background: rgba(26, 115, 232, 0.10);
+        border: 1px solid rgba(26, 115, 232, 0.45);
+      }
+      .page .link-layer a:hover { background: rgba(26, 115, 232, 0.22); }
+      .page .search-hit {
+        position: absolute;
+        background: rgba(255, 196, 0, 0.42);
+        outline: 1px solid rgba(180, 120, 0, 0.7);
+        pointer-events: none;
+      }
+      .page.loading::after {
+        content: attr(data-label);
+        position: absolute;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        color: #8a94a0;
+        font-size: 0.85rem;
+        background: repeating-linear-gradient(45deg, #fafbfc, #fafbfc 12px, #f2f4f6 12px, #f2f4f6 24px);
+      }
+      .hint { color: #66707c; font-size: 0.78rem; padding: 0.4rem 0; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Torcular viewer</h1>
+      <input id="file" type="file" accept="application/pdf" />
+      <button id="zoom-out" type="button" title="Zoom out">&minus;</button>
+      <span id="zoom">100%</span>
+      <button id="zoom-in" type="button" title="Zoom in">+</button>
+      <span class="spacer"></span>
+      <span id="status">choose a PDF</span>
+    </header>
+    <div class="app">
+      <aside>
+        <h2>Pages</h2>
+        <div id="thumbs"></div>
+        <h2>Outline</h2>
+        <div id="outline"></div>
+        <h2>Search</h2>
+        <input id="search" type="search" placeholder="find in document" />
+        <div id="results"></div>
+        <p class="hint">Drag to select text. Ctrl/Cmd+C copies.</p>
+      </aside>
+      <main id="scroller">
+        <div id="pages"></div>
+      </main>
+    </div>
+    <script type="module" src="viewer.js"></script>
+  </body>
+</html>
