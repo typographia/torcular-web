@@ -61,6 +61,15 @@ function handleMessage(message) {
       setStatus(`${message.pages} pages`);
       render();
       break;
+    case 'read': {
+      const mb = (value) => (value / 1048576).toFixed(1);
+      setStatus(
+        message.total > 0
+          ? `reading ${mb(message.loaded)} / ${mb(message.total)} MB`
+          : `reading ${mb(message.loaded)} MB`,
+      );
+      break;
+    }
     case 'progress':
       setStatus(`tile ${message.done}/${message.total}`);
       break;
@@ -139,7 +148,7 @@ async function renderOnMainThread(bytes, page, dpi) {
 // --- shared flow ------------------------------------------------------------
 
 function render() {
-  if (current === null || !last_bytes) return;
+  if (current === null) return;
   clearTextLayer();
   if (worker) {
     const message = {
@@ -159,6 +168,22 @@ function render() {
       setStatus(`error: ${error}`);
     });
   }
+}
+
+function openFile(file) {
+  current = next_id++;
+  current_page = 0;
+  last_bytes = null;
+  setStatus(`opening ${file.name}...`);
+  worker.postMessage({ type: 'open-file', id: current, file });
+}
+
+function openUrl(url) {
+  current = next_id++;
+  current_page = 0;
+  last_bytes = null;
+  setStatus(`opening ${url}...`);
+  worker.postMessage({ type: 'open-url', id: current, url });
 }
 
 async function openBuffer(buffer, name, transfer = false) {
@@ -181,6 +206,10 @@ document.getElementById('file').addEventListener('change', (event) => {
   const file = event.target.files[0];
   if (!file) return;
   clearTextLayer();
+  if (worker) {
+    openFile(file);
+    return;
+  }
   setStatus(`reading ${file.name}...`);
   file
     .arrayBuffer()
@@ -194,6 +223,9 @@ document.getElementById('file').addEventListener('change', (event) => {
 // can skip the file picker.
 const autoFile = new URLSearchParams(location.search).get('file');
 if (autoFile) {
+  if (worker) {
+    openUrl(autoFile);
+  } else {
   setStatus(`loading ${autoFile}...`);
   fetch(autoFile)
     .then((response) => {
@@ -206,6 +238,7 @@ if (autoFile) {
     .catch((error) => {
       setStatus(`load error: ${error}`);
     });
+  }
 }
 
 dpiInput.addEventListener('change', render);

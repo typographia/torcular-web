@@ -1,0 +1,168 @@
+// JS-side PDF byte reader for the streaming wasm sink.
+//
+// The engine does not fetch anything: `PdfLoader` in wasm is a sink that
+// accepts sequential chunks (`append`) or out-of-order ranges (`append_at`).
+// This module reads a browser `File` or an HTTP resource (using `Range`
+// requests when the server supports them) and feeds that sink.  Parsing runs
+// once in `finish()`, so the current engine still needs the whole buffer;
+// range fetching already avoids a second whole-file copy in JS and lets the
+// viewer show progress, abort, and (for servers with Range support) fetch
+// only the pieces the loader asks for.
+
+import { PdfLoader } from './pkg/torcular_web.js';
+
+const DEFAULT_CHUNK = 1 << 20; // 1 MiB
+const DEFAULT_CONCURRENCY = 4;
+
+function checkAbort(signal) {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('aborted', 'AbortError');
+  }
+}
+
+function parseContentRange(value) {
+  // `bytes 0-1023/4096` -> { start: 0, end: 1023, total: 4096 }
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/.exec(value ?? '');
+  if (!match) return null;
+  return {
+    start: Number(match[1]),
+    end: Number(match[2]),
+    total: match[3] === '*' ? null : Number(match[3]),
+  };
+}
+
+/**
+ * Streams bytes into a wasm `PdfLoader`.
+ *
+ *   const loader = new PdfStreamLoader();
+ *   await loader.readFile(file, { onProgress: (loaded, total) => ... });
+ *   const doc = loader.finish();            // or finishForEditing()
+ */
+export class PdfStreamLoader {
+  constructor({ chunkSize = DEFAULT_CHUNK, concurrency = DEFAULT_CONCURRENCY } = {}) {
+    this.sink = new PdfLoader();
+    this.chunkSize = chunkSize;
+    this.concurrency = Math.max(1, concurrency);
+  }
+
+  /** Reads a `File`/`Blob` sequentially. */
+  async readFile(file, { onProgress, signal } = {}) {
+    this.sink.set_length(file.size);
+    let offset = 0;
+    while (offset < file.size) {
+      checkAbort(signal);
+      const end = Math.min(offset + this.chunkSize, file.size);
+      const buffer = await file.slice(offset, end).arrayBuffer();
+      checkAbort(signal);
+      this.sink.append_at(offset, new Uint8Array(buffer));
+      offset = end;
+      onProgress?.(offset, file.size);
+    }
+    return this.sink;
+  }
+
+  /**
+   * Reads a URL.  Uses `Range` requests when the server answers 206; a
+   * server that ignores `Range` (200 with the whole body) is handled by
+   * taking that body once.  Without a usable Content-Length the response
+   * stream is consumed chunk by chunk.
+   */
+  async readUrl(url, { headers = {}, onProgress, signal, fetchImpl = fetch } = {}) {
+    checkAbort(signal);
+    let total = 0;
+    try {
+      const head = await fetchImpl(url, { method: 'HEAD', headers, signal });
+      if (head.ok) {
+        total = Number(head.headers.get('content-length')) || 0;
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // HEAD may be blocked; fall through to GET/Range.
+    }
+
+    if (total > 0) {
+      this.sink.set_length(total);
+      const ranges = [];
+      for (let offset = 0; offset < total; offset += this.chunkSize) {
+        ranges.push({ start: offset, end: Math.min(offset + this.chunkSize, total) - 1 });
+      }
+      let next = 0;
+      let done = 0;
+      const worker = async () => {
+        while (next < ranges.length) {
+          checkAbort(signal);
+          const range = ranges[next++];
+          const response = await fetchImpl(url, {
+            headers: { ...headers, Range: `bytes=${range.start}-${range.end}` },
+            signal,
+          });
+          if (response.status === 206) {
+            const contentRange = parseContentRange(response.headers.get('content-range'));
+            if (contentRange && contentRange.start !== range.start) {
+              throw new Error(
+                `server returned bytes from ${contentRange.start}, expected ${range.start}`,
+              );
+            }
+            const body = new Uint8Array(await response.arrayBuffer());
+            this.sink.append_at(range.start, body);
+            done += body.length;
+          } else if (response.ok) {
+            // Range ignored: the response is the whole file.  Keep it once
+            // and stop issuing further requests.
+            const body = new Uint8Array(await response.arrayBuffer());
+            if (body.length !== total) {
+              throw new Error(`server sent ${body.length} bytes, expected ${total}`);
+            }
+            this.sink.append_at(0, body);
+            done = total;
+            next = ranges.length;
+            onProgress?.(done, total);
+            return;
+          } else {
+            throw new Error(`HTTP ${response.status} for range ${range.start}-${range.end}`);
+          }
+          onProgress?.(done, total);
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(this.concurrency, ranges.length) }, () => worker()),
+      );
+      return this.sink;
+    }
+
+    // No Content-Length: stream the body (still JS-driven).
+    const response = await fetchImpl(url, { headers, signal });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} ${response.statusText}`);
+    }
+    if (response.body) {
+      const reader = response.body.getReader();
+      let offset = 0;
+      while (true) {
+        checkAbort(signal);
+        const { done, value } = await reader.read();
+        if (done) break;
+        this.sink.append_at(offset, value);
+        offset += value.length;
+        onProgress?.(offset, 0);
+      }
+      this.sink.set_length(offset);
+      return this.sink;
+    }
+    const body = new Uint8Array(await response.arrayBuffer());
+    this.sink.append_at(0, body);
+    this.sink.set_length(body.length);
+    onProgress?.(body.length, body.length);
+    return this.sink;
+  }
+
+  /** Parses the assembled bytes.  `password` may be empty/undefined. */
+  finish({ password, editing = false } = {}) {
+    if (editing) {
+      return password
+        ? this.sink.finish_for_editing_with_password(password)
+        : this.sink.finish_for_editing();
+    }
+    return password ? this.sink.finish_with_password(password) : this.sink.finish();
+  }
+}

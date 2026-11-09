@@ -9,17 +9,21 @@
 //
 // Messages in:
 //   {type: 'open',   id, bytes}                      ArrayBuffer, transferred
+//   {type: 'open-file', id, file[, password, editing]}         File/Blob
+//   {type: 'open-url',  id, url[, password, editing]}          fetched here
 //   {type: 'render', id, page, dpi[, canvas]}        canvas only on first render
 //   {type: 'text',   id, page}                        selectable line geometry
 //   {type: 'invalidate', id, page}
 // Messages out:
 //   {type: 'ready',      id, pages}
+//   {type: 'read',       id, loaded, total}          data ingest progress
 //   {type: 'progress',   id, done, total}
 //   {type: 'done',       id, page, version, width, height}
 //   {type: 'text',       id, page, width, height, lines}
 //   {type: 'error',      id, message}
 
 import init, { TorcularDocument } from './pkg/torcular_web.js';
+import { PdfStreamLoader } from './loader.js';
 
 let ready = null;
 const documents = new Map();
@@ -85,6 +89,42 @@ self.onmessage = async (event) => {
       case 'open': {
         // wasm-bindgen slices take a Uint8Array view, not the ArrayBuffer.
         const document = new TorcularDocument(new Uint8Array(message.bytes));
+        documents.set(message.id, document);
+        self.postMessage({
+          type: 'ready',
+          id: message.id,
+          pages: document.page_count(),
+        });
+        break;
+      }
+      case 'open-file': {
+        const loader = new PdfStreamLoader();
+        await loader.readFile(message.file, {
+          onProgress: (loaded, total) =>
+            self.postMessage({ type: 'read', id: message.id, loaded, total }),
+        });
+        const document = loader.finish({
+          password: message.password,
+          editing: message.editing,
+        });
+        documents.set(message.id, document);
+        self.postMessage({
+          type: 'ready',
+          id: message.id,
+          pages: document.page_count(),
+        });
+        break;
+      }
+      case 'open-url': {
+        const loader = new PdfStreamLoader();
+        await loader.readUrl(message.url, {
+          onProgress: (loaded, total) =>
+            self.postMessage({ type: 'read', id: message.id, loaded, total }),
+        });
+        const document = loader.finish({
+          password: message.password,
+          editing: message.editing,
+        });
         documents.set(message.id, document);
         self.postMessage({
           type: 'ready',

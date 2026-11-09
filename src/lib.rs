@@ -1291,6 +1291,195 @@ pub fn render_page_to_canvas(
     Ok(())
 }
 
+/// Streaming sink for PDF bytes when the embedder fetches them itself.
+///
+/// A browser can read a `File` or an HTTP resource (including `Range`
+/// requests) on the JS side and feed chunks here; `append` is the sequential
+/// fast path, `append_at` accepts ranges fetched out of order.  Parsing still
+/// happens once in `finish`, so this removes the app-level "read the whole
+/// blob, then hand it over" step while the parser remains whole-buffer.  Use
+/// [`TorcularDocument::open`] for the one-shot simplified interface.
+#[wasm_bindgen]
+pub struct PdfLoader {
+    bytes: Vec<u8>,
+    /// Received byte ranges, sorted, merged and non-overlapping.
+    received: Vec<(usize, usize)>,
+}
+
+/// Refuse absurdly large assembly buffers up front instead of trapping when
+/// wasm memory runs out.
+const MAX_LOADER_BYTES: usize = 1 << 30;
+
+#[wasm_bindgen]
+impl PdfLoader {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            received: Vec::new(),
+        }
+    }
+
+    /// Appends the next sequential chunk; returns the new contiguous length.
+    pub fn append(&mut self, chunk: &[u8]) -> Result<u32, JsValue> {
+        let offset = self.contiguous_end();
+        self.append_at(offset as u32, chunk)?;
+        Ok(self.len())
+    }
+
+    /// Writes a chunk at an absolute file offset (out-of-order/Range fetch).
+    pub fn append_at(&mut self, offset: u32, chunk: &[u8]) -> Result<(), JsValue> {
+        let start = offset as usize;
+        let end = start
+            .checked_add(chunk.len())
+            .filter(|end| *end <= MAX_LOADER_BYTES)
+            .ok_or_else(|| js_error(format!("PDF larger than {MAX_LOADER_BYTES} bytes")))?;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if self.bytes.len() < end {
+            self.bytes.resize(end, 0);
+        }
+        self.bytes[start..end].copy_from_slice(chunk);
+        self.record(start, end);
+        Ok(())
+    }
+
+    /// Declares the final file size (JS `File.size` or HTTP `Content-Length`).
+    /// Without it a prefix alone looks complete: the loader cannot know that
+    /// trailing bytes exist.
+    pub fn set_length(&mut self, length: u32) -> Result<(), JsValue> {
+        let length = length as usize;
+        if length > MAX_LOADER_BYTES {
+            return Err(js_error(format!(
+                "PDF larger than {MAX_LOADER_BYTES} bytes"
+            )));
+        }
+        if length < self.bytes.len() {
+            return Err(js_error(
+                "declared length is smaller than the bytes already received",
+            ));
+        }
+        self.bytes.resize(length, 0);
+        Ok(())
+    }
+
+    /// Total assembled length (may include not-yet-received gaps).
+    pub fn len(&self) -> u32 {
+        self.bytes.len() as u32
+    }
+
+    /// Bytes actually received so far (progress).
+    pub fn received_bytes(&self) -> u32 {
+        self.received
+            .iter()
+            .map(|(start, end)| end - start)
+            .sum::<usize>() as u32
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// True when every byte from 0 through `len` has been received.
+    pub fn is_complete(&self) -> bool {
+        self.missing_ranges_impl().is_empty()
+    }
+
+    /// Missing byte ranges as `[[start, length], ...]`, for diagnostics or a
+    /// JS retry loop.
+    pub fn missing_ranges(&self) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        for (start, end) in self.missing_ranges_impl() {
+            let pair = js_sys::Array::new();
+            pair.push(&JsValue::from_f64(start as f64));
+            pair.push(&JsValue::from_f64((end - start) as f64));
+            array.push(&pair);
+        }
+        array
+    }
+
+    /// Parses the assembled document.  Fails when any byte range is missing.
+    pub fn finish(self) -> Result<TorcularDocument, JsValue> {
+        self.parse(None, false).map_err(js_error)
+    }
+
+    pub fn finish_with_password(self, password: &str) -> Result<TorcularDocument, JsValue> {
+        self.parse(Some(password), false).map_err(js_error)
+    }
+
+    /// Parses and keeps the source bytes so form values can be saved later.
+    pub fn finish_for_editing(self) -> Result<TorcularDocument, JsValue> {
+        self.parse(None, true).map_err(js_error)
+    }
+
+    pub fn finish_for_editing_with_password(
+        self,
+        password: &str,
+    ) -> Result<TorcularDocument, JsValue> {
+        self.parse(Some(password), true).map_err(js_error)
+    }
+
+    fn contiguous_end(&self) -> usize {
+        self.received
+            .first()
+            .filter(|(start, _)| *start == 0)
+            .map_or(0, |(_, end)| *end)
+    }
+
+    fn record(&mut self, start: usize, end: usize) {
+        let mut ranges = std::mem::take(&mut self.received);
+        ranges.push((start, end));
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            match merged.last_mut() {
+                Some((_, last_end)) if start <= *last_end => {
+                    *last_end = (*last_end).max(end);
+                }
+                _ => merged.push((start, end)),
+            }
+        }
+        self.received = merged;
+    }
+
+    fn missing_ranges_impl(&self) -> Vec<(usize, usize)> {
+        let mut missing = Vec::new();
+        let mut position = 0usize;
+        for (start, end) in &self.received {
+            if *start > position {
+                missing.push((position, *start));
+            }
+            position = position.max(*end);
+        }
+        if position < self.bytes.len() {
+            missing.push((position, self.bytes.len()));
+        }
+        missing
+    }
+
+    fn parse(mut self, password: Option<&str>, editing: bool) -> Result<TorcularDocument, String> {
+        if let Some((start, end)) = self.missing_ranges_impl().into_iter().next() {
+            return Err(format!(
+                "PDF loader is missing bytes {start}..{end}; feed the remaining ranges before finish"
+            ));
+        }
+        let file = PdfFile::from_bytes(std::mem::take(&mut self.bytes));
+        let document = match password {
+            Some(password) => file.document_with_password(Some(password)),
+            None => file.document(),
+        }
+        .map_err(|error| error.to_string())?;
+        TorcularDocument::from_document(document, editing.then_some(file))
+    }
+}
+
+impl Default for PdfLoader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1652,6 +1841,42 @@ mod tests {
         assert!(!lines
             .iter()
             .any(|line| line.text.to_lowercase().contains("absent")));
+    }
+
+    #[test]
+    fn streaming_loader_assembles_sequential_and_range_chunks() {
+        let bytes = sample_pdf();
+        let half = bytes.len() / 2;
+
+        let mut sequential = PdfLoader::new();
+        sequential.set_length(bytes.len() as u32).unwrap();
+        sequential.append(&bytes[..half]).unwrap();
+        sequential.append(&bytes[half..]).unwrap();
+        assert!(sequential.is_complete());
+        assert_eq!(sequential.received_bytes() as usize, bytes.len());
+        let document = sequential.parse(None, false).unwrap();
+        assert_eq!(document.page_count(), 1);
+
+        // Out-of-order ranges, as a JS Range fetcher would deliver them.
+        let mut ranged = PdfLoader::new();
+        ranged.set_length(bytes.len() as u32).unwrap();
+        ranged.append_at(half as u32, &bytes[half..]).unwrap();
+        assert!(!ranged.is_complete());
+        assert_eq!(ranged.missing_ranges_impl().len(), 1);
+        ranged.append_at(0, &bytes[..half]).unwrap();
+        assert!(ranged.is_complete());
+        let document = ranged.parse(None, false).unwrap();
+        assert_eq!(document.page_count(), 1);
+    }
+
+    #[test]
+    fn streaming_loader_rejects_missing_bytes() {
+        let bytes = sample_pdf();
+        let half = bytes.len() / 2;
+        let mut loader = PdfLoader::new();
+        loader.set_length(bytes.len() as u32).unwrap();
+        loader.append(&bytes[..half]).unwrap();
+        assert!(loader.parse(None, false).is_err());
     }
 
     #[test]
