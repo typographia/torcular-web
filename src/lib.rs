@@ -122,6 +122,15 @@ struct TextLine {
     /// Character ranges and display-space boxes for exact search highlights.
     /// Empty for reordered (RTL) or otherwise unmappable text.
     glyphs: Vec<LineGlyph>,
+    /// Layout-line identity: the runs of one layout line share it even when
+    /// the selectable layer splits them into separate spans.
+    line_id: usize,
+    /// Full layout-line text.  A query may span runs; searching this text and
+    /// mapping through `run_start` finds cross-run matches.
+    line_text: String,
+    /// Char offset of this span's text inside `line_text`, when the mapping
+    /// is exact.
+    run_start: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -145,6 +154,29 @@ struct LineGlyph {
     top: f64,
     width: f64,
     height: f64,
+}
+
+/// Char offset of each run text inside the layout-line text, found by a
+/// sequential scan.  `None` breaks the mapping and the search falls back to
+/// proportional placement for that run.
+fn run_char_offsets(line_text: &str, run_texts: &[&str]) -> Vec<Option<usize>> {
+    let mut search_from = 0usize;
+    let mut offsets = Vec::with_capacity(run_texts.len());
+    for run in run_texts {
+        if run.is_empty() {
+            offsets.push(None);
+            continue;
+        }
+        match line_text[search_from..].find(run) {
+            Some(position) => {
+                let absolute = search_from + position;
+                offsets.push(Some(line_text[..absolute].chars().count()));
+                search_from = absolute + run.len();
+            }
+            None => offsets.push(None),
+        }
+    }
+    offsets
 }
 
 /// Union of the glyph boxes covering `start..start+len` characters.
@@ -1289,8 +1321,65 @@ impl TorcularDocument {
             let Ok(lines) = self.page_text_lines_impl(page) else {
                 continue;
             };
-            for line in lines {
-                let haystack = line.text.to_lowercase();
+            // The selectable layer splits one layout line into per-run
+            // spans; a query must search the whole line text so phrases that
+            // cross a font change still match.
+            let mut index = 0usize;
+            while index < lines.len() {
+                let start = index;
+                let line_id = lines[start].line_id;
+                while index < lines.len() && lines[index].line_id == line_id {
+                    index += 1;
+                }
+                let group = &lines[start..index];
+                let first = &group[0];
+                let rtl = group.iter().any(|line| line.rtl);
+
+                // Exact glyph boxes across the runs, shifted into line-text
+                // coordinates.  Any run without an offset breaks the mapping.
+                let mut glyphs = Vec::new();
+                if !rtl {
+                    let mut exact = true;
+                    for run in group {
+                        match run.run_start {
+                            Some(offset) => {
+                                for glyph in &run.glyphs {
+                                    glyphs.push(LineGlyph {
+                                        start: glyph.start + offset,
+                                        end: glyph.end + offset,
+                                        ..*glyph
+                                    });
+                                }
+                            }
+                            None => {
+                                exact = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !exact {
+                        glyphs.clear();
+                    }
+                }
+
+                // Union of the run boxes: the fallback proportional highlight
+                // and the exact union both use it.
+                let (mut box_left, mut box_top) = (f64::INFINITY, f64::INFINITY);
+                let (mut box_right, mut box_bottom) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for run in group {
+                    box_left = box_left.min(run.left);
+                    box_top = box_top.min(run.top);
+                    box_right = box_right.max(run.left + run.width);
+                    box_bottom = box_bottom.max(run.top + run.height);
+                }
+                let (line_left, line_top, line_width, line_height) = (
+                    box_left,
+                    box_top,
+                    box_right - box_left,
+                    box_bottom - box_top,
+                );
+
+                let haystack = first.line_text.to_lowercase();
                 let total = haystack.chars().count().max(1) as f64;
                 let match_chars = needle.chars().count() as f64;
                 let mut offset = 0;
@@ -1300,38 +1389,38 @@ impl TorcularDocument {
                     let start_chars = haystack[..position].chars().count() as f64;
                     // Exact glyph boxes when the line text maps to glyphs;
                     // otherwise fall back to proportional placement in the
-                    // line/run box (RTL reordering, exotic case folding).
-                    let exact = if line.rtl {
+                    // line box (RTL reordering, exotic case folding).
+                    let exact = if rtl {
                         None
                     } else {
-                        glyph_span_rect(&line.glyphs, start_chars as usize, match_chars as usize)
+                        glyph_span_rect(&glyphs, start_chars as usize, match_chars as usize)
                     };
                     let (left, top, width, height) = exact.unwrap_or_else(|| {
-                        if line.orientation.abs() == 90 {
+                        if first.orientation.abs() == 90 {
                             (
-                                line.left,
-                                line.top + line.height * start_chars / total,
-                                line.width,
-                                line.height * match_chars / total,
+                                line_left,
+                                line_top + line_height * start_chars / total,
+                                line_width,
+                                line_height * match_chars / total,
                             )
                         } else {
                             let fraction = start_chars / total;
-                            let fraction = if line.rtl {
+                            let fraction = if rtl {
                                 1.0 - fraction - match_chars / total
                             } else {
                                 fraction
                             };
                             (
-                                line.left + line.width * fraction,
-                                line.top,
-                                line.width * match_chars / total,
-                                line.height,
+                                line_left + line_width * fraction,
+                                line_top,
+                                line_width * match_chars / total,
+                                line_height,
                             )
                         }
                     });
                     hits.push(SearchHit {
                         page,
-                        text: line.text.clone(),
+                        text: first.line_text.clone(),
                         left,
                         top,
                         width: width.max(1.0),
@@ -2034,7 +2123,6 @@ impl TorcularDocument {
         // reordered line breaks that mapping the caller falls back to the
         // proportional line box.
         let glyph_boxes = |run: &torcular_layout::TextRun| -> Vec<LineGlyph> {
-            let total = run.text.chars().count();
             let mut cursor = 0usize;
             let mut boxes = Vec::with_capacity(run.glyphs.len());
             for index in &run.glyphs {
@@ -2056,14 +2144,15 @@ impl TorcularDocument {
                 });
                 cursor += chars;
             }
-            if cursor == total {
-                boxes
-            } else {
-                Vec::new()
-            }
+            // A trailing synthetic space (or similar tail) may have no
+            // painted glyph; the painted prefix still maps one-to-one, which
+            // is all the highlight needs.
+            boxes
         };
+        let mut line_id = 0usize;
         for block in &layout.blocks {
             for line in &block.lines {
+                line_id += 1;
                 let first = line.runs.first();
                 let line_rtl = line
                     .runs
@@ -2135,7 +2224,18 @@ impl TorcularDocument {
                         glyphs,
                     )]
                 };
-                for (text, bbox, origin, font_size, glyphs) in runs {
+                // Char offsets of each run's text inside the layout-line text,
+                // then reattach them to the run tuples.
+                let run_texts: Vec<&str> = runs.iter().map(|(text, ..)| text.as_str()).collect();
+                let run_offsets = run_char_offsets(&line.text, &run_texts);
+                let runs: Vec<_> = runs
+                    .into_iter()
+                    .zip(run_offsets)
+                    .map(|((text, bbox, origin, font_size, glyphs), run_start)| {
+                        (text, bbox, origin, font_size, glyphs, run_start)
+                    })
+                    .collect();
+                for (text, bbox, origin, font_size, glyphs, run_start) in runs {
                     if text.trim().is_empty() {
                         continue;
                     }
@@ -2191,6 +2291,9 @@ impl TorcularDocument {
                         font_size,
                         rtl: line_rtl,
                         glyphs,
+                        line_id,
+                        line_text: line.text.clone(),
+                        run_start,
                     });
                 }
             }
@@ -2520,6 +2623,45 @@ mod tests {
         let catalog_id = document.add_object(dictionary! {
             "Type" => "Catalog",
             "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// One page showing two Helvetica runs on one baseline.
+    fn text_pdf_runs(first: &str, gap: f64, second: &str) -> Vec<u8> {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            format!("BT /F1 12 Tf 20 100 Td ({first}) Tj {gap} 0 Td ({second}) Tj ET").into_bytes(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+            },
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
         });
         document.trailer.set("Root", catalog_id);
         let mut bytes = Vec::new();
@@ -2905,6 +3047,28 @@ mod tests {
             "width {} line width {}",
             hit.width,
             line.width
+        );
+    }
+
+    #[test]
+    fn search_matches_and_highlights_across_runs() {
+        let document = TorcularDocument::open(&text_pdf_runs("iiii", 20.0, "WWWW")).unwrap();
+        let lines = document.page_text_lines_impl(1).unwrap();
+        // Same baseline: the runs share one layout line even though the
+        // selectable layer splits them.
+        let line_id = lines[0].line_id;
+        assert!(lines.iter().all(|line| line.line_id == line_id));
+        let line_width: f64 = lines.iter().map(|line| line.width).sum();
+        let hits = document.search_hits_impl("iiii WW", Some(1));
+        assert_eq!(hits.len(), 1, "{:?}", lines.iter().map(|l| &l.text));
+        let hit = &hits[0];
+        assert_eq!(hit.match_start, 0.0);
+        // The exact union covers both runs; the proportional fallback would
+        // slice the line at 7/9 of its width.
+        assert!(
+            hit.width > line_width * 0.75,
+            "{} vs {line_width}",
+            hit.width
         );
     }
 
