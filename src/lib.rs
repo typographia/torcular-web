@@ -1801,8 +1801,14 @@ impl TorcularDocument {
         // full-resolution image per thumbnail defeats the bounded working set.
         let display = self.page_display_list(&info)?;
         let viewport = Viewport::from_page_box(&info.page_box, dpi);
-        let pixmap = render(&display, &viewport).map_err(|error| error.message)?;
-        let pixels = straight_alpha(pixmap.data());
+        // Bypass the decoded-image cache: a sidebar sweep of 500 thumbnails
+        // would otherwise evict the page-render working set with
+        // full-resolution pixmaps nobody looks at twice.
+        let pixels = torcular_render::with_image_cache_disabled(|| {
+            render(&display, &viewport)
+                .map(|pixmap| straight_alpha(pixmap.data()))
+                .map_err(|error| error.message)
+        })?;
         torcular_render::prune_image_cache();
         Ok((width, height, pixels))
     }
