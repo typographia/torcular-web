@@ -221,6 +221,17 @@ self.onmessage = async (event) => {
         });
         break;
       }
+      case 'save': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.save_with_form_values(
+          message.assignments || [],
+          !!message.flatten,
+          !!message.incremental,
+        );
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }
       case 'invalidate': {
         documents.get(message.id)?.invalidate(message.page);
         break;

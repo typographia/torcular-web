@@ -575,7 +575,19 @@ impl TorcularDocument {
         flatten: bool,
         incremental: bool,
     ) -> Result<Vec<u8>, String> {
-        let source = self.source.as_ref().ok_or_else(|| {
+        // A lazy document still owns the bytes in its reader; build the
+        // PdfFile the writer needs on demand instead of keeping a second
+        // whole-file copy for the lifetime of the handle.
+        let owned = self
+            .source
+            .is_none()
+            .then(|| {
+                self.lazy
+                    .as_ref()
+                    .map(|lazy| PdfFile::from_bytes(lazy.reader.buffer.to_vec()))
+            })
+            .flatten();
+        let source = self.source.as_ref().or(owned.as_ref()).ok_or_else(|| {
             "document was opened read-only; use open_for_editing to save".to_string()
         })?;
         write_with_filled_form(source, values, flatten, incremental)
@@ -2272,6 +2284,26 @@ mod tests {
         assert_eq!(texts(&eager_lines), texts(&lazy_lines));
         // The shell holds page dictionaries but not the content stream.
         assert!(lazy.document.objects.len() < eager.document.objects.len());
+    }
+
+    #[test]
+    fn lazy_open_can_fill_and_save() {
+        let bytes = form_pdf();
+        let lazy = TorcularDocument::open_lazy(&bytes).unwrap();
+        let saved = lazy
+            .save_with_values_impl(
+                &[FieldValue {
+                    name: "name".to_string(),
+                    value: "lazy".to_string(),
+                }],
+                false,
+                false,
+            )
+            .expect("lazy save");
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let fields = torcular_content::document_form_fields(&reloaded.document);
+        let field = fields.iter().find(|field| field.name == "name").unwrap();
+        assert_eq!(field.value.as_deref(), Some("lazy"));
     }
 
     #[test]

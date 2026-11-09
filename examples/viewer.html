@@ -89,6 +89,25 @@
         border: 1px solid rgba(26, 115, 232, 0.45);
       }
       .page .link-layer a:hover { background: rgba(26, 115, 232, 0.22); }
+      .page .form-layer { position: absolute; inset: 0; pointer-events: none; }
+      .page .form-layer input,
+      .page .form-layer select,
+      .page .form-layer textarea {
+        position: absolute;
+        pointer-events: auto;
+        font: 12px system-ui, sans-serif;
+        color: #111;
+        background: rgba(255, 255, 255, 0.88);
+        border: 1px solid rgba(26, 115, 232, 0.75);
+        border-radius: 2px;
+        padding: 0 2px;
+      }
+      .page .form-layer input:focus,
+      .page .form-layer select:focus,
+      .page .form-layer textarea:focus {
+        outline: 2px solid rgba(26, 115, 232, 0.55);
+        background: #fff;
+      }
       .page .search-hit {
         position: absolute;
         background: rgba(255, 196, 0, 0.42);
@@ -113,7 +132,7 @@
         main { overflow: visible; padding: 0; }
         #pages { display: block; }
         .page { box-shadow: none; margin: 0 auto; break-after: page; page-break-after: always; }
-        .page .link-layer, .page .search-hit { display: none; }
+        .page .link-layer, .page .search-hit, .page .form-layer { display: none; }
       }
     </style>
   </head>
@@ -125,6 +144,7 @@
       <span id="zoom">100%</span>
       <button id="zoom-in" type="button" title="Zoom in">+</button>
       <button id="print" type="button">Print</button>
+      <button id="save" type="button">Save</button>
       <span class="spacer"></span>
       <span id="status">choose a PDF</span>
     </header>

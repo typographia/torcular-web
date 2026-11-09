@@ -35,6 +35,8 @@ const state = {
   labels: [],
   renderGeneration: 0,
   waiters: new Map(),
+  formFields: [],
+  assignments: new Map(),
 };
 
 function setStatus(text) {
@@ -102,6 +104,14 @@ function handleMessage(message) {
     case 'thumbnail':
       onThumbnail(message);
       break;
+    case 'form-fields':
+      state.formFields = message.fields || [];
+      attachForms();
+      break;
+    case 'saved':
+      downloadBytes(message.bytes);
+      setStatus('saved');
+      break;
     case 'search':
       renderSearchResults(message.hits);
       setStatus(`${message.hits.length} hit(s) for ${JSON.stringify(message.query)}`);
@@ -122,6 +132,8 @@ function onReady(message) {
   state.rendered.clear();
   state.pending.clear();
   state.waiters.clear();
+  state.formFields = [];
+  state.assignments.clear();
   pagesEl.replaceChildren();
   thumbsEl.replaceChildren();
   state.pageEls = [];
@@ -131,6 +143,7 @@ function onReady(message) {
   document.title = title ? `${title} — Torcular` : 'Torcular viewer';
   if (typeof message.pages === 'number' && message.pages > 0) {
     post({ type: 'sizes', id: state.docId, dpi: 72, fit: true });
+    post({ type: 'form-fields', id: state.docId });
   }
   const total = message.pages;
   setStatus(total ? `${total} page(s) — ${title || 'untitled'}` : 'empty document');
@@ -198,8 +211,12 @@ function buildPages() {
     linkLayer.className = 'link-layer';
     pageEl.appendChild(linkLayer);
 
+    const formLayer = document.createElement('div');
+    formLayer.className = 'form-layer';
+    pageEl.appendChild(formLayer);
+
     pagesEl.appendChild(pageEl);
-    state.pageEls.push({ pageEl, canvas, textLayer, linkLayer, rendered: false });
+    state.pageEls.push({ pageEl, canvas, textLayer, linkLayer, formLayer, rendered: false });
     pageObserver.observe(pageEl);
 
     const thumb = document.createElement('div');
@@ -215,6 +232,7 @@ function buildPages() {
     thumbObserver.observe(thumb);
   }
   state.pageObservers = { pageObserver, thumbObserver };
+  attachForms();
   setStatus(`${state.pages} page(s) at ${Math.round(state.zoom * 100)}%`);
 }
 
@@ -370,6 +388,75 @@ function onThumbnail(message) {
   entry.thumb.dataset.drawn = '1';
 }
 
+function attachForms() {
+  if (!state.pageEls.length || !state.formFields.length) return;
+  const scale = (96 / 72) * state.zoom;
+  for (const entry of state.pageEls) {
+    entry.formLayer.replaceChildren();
+  }
+  for (const field of state.formFields) {
+    if (!field.page || !field.displayRect || field.readOnly) continue;
+    if (field.fieldType !== 'text' && field.fieldType !== 'choice') continue;
+    const entry = state.pageEls[field.page - 1];
+    if (!entry) continue;
+    const rect = field.displayRect;
+    let control;
+    if (field.fieldType === 'choice') {
+      control = document.createElement('select');
+      const options = field.optionLabels?.length ? field.optionLabels : field.options || [];
+      const exports = field.options || [];
+      options.forEach((label, index) => {
+        const option = document.createElement('option');
+        option.textContent = label;
+        option.value = exports[index] ?? label;
+        control.appendChild(option);
+      });
+      const selected = field.selectedIndices?.[0];
+      if (selected !== undefined) {
+        control.selectedIndex = selected;
+      } else if (field.value) {
+        const index = exports.indexOf(field.value);
+        if (index >= 0) control.selectedIndex = index;
+      }
+      control.addEventListener('change', () => {
+        state.assignments.set(field.name, control.value);
+      });
+    } else if (Number(field.flags || 0) & (1 << 12)) {
+      control = document.createElement('textarea');
+      control.value = field.value ?? '';
+      control.addEventListener('input', () => {
+        state.assignments.set(field.name, control.value);
+      });
+    } else {
+      control = document.createElement('input');
+      control.type = 'text';
+      control.value = field.value ?? '';
+      if (field.maxLen) control.maxLength = field.maxLen;
+      control.addEventListener('input', () => {
+        state.assignments.set(field.name, control.value);
+      });
+    }
+    control.style.left = `${rect.left * scale}px`;
+    control.style.top = `${rect.top * scale}px`;
+    control.style.width = `${Math.max(24, rect.width * scale)}px`;
+    control.style.height = `${Math.max(14, rect.height * scale)}px`;
+    entry.formLayer.appendChild(control);
+  }
+}
+
+function downloadBytes(bytes) {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const blob = new Blob([data], { type: 'application/pdf' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = (document.title.replace(/ — Torcular$/, '') || 'document') + '-filled.pdf';
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
 function renderOutline(items) {
   outlineEl.replaceChildren();
   if (!items || items.length === 0) {
@@ -457,6 +544,23 @@ document.getElementById('file').addEventListener('change', (event) => {
 
 document.getElementById('zoom-in').addEventListener('click', () => setZoom(state.zoom * ZOOM_STEP));
 document.getElementById('zoom-out').addEventListener('click', () => setZoom(state.zoom / ZOOM_STEP));
+document.getElementById('save').addEventListener('click', () => {
+  if (state.assignments.size === 0) {
+    setStatus('no changed form fields');
+    return;
+  }
+  const assignments = [];
+  for (const [name, value] of state.assignments) {
+    if (value !== '') assignments.push({ name, value });
+  }
+  if (assignments.length === 0) {
+    setStatus('no changed form fields to save');
+    return;
+  }
+  setStatus('saving...');
+  post({ type: 'save', id: state.docId, assignments, flatten: false, incremental: false });
+});
+
 document.getElementById('print').addEventListener('click', async () => {
   if (!state.pages) return;
   try {
