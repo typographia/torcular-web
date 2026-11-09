@@ -43,6 +43,7 @@ const state = {
   drawnThumbs: [],
   printing: false,
   trimScheduled: false,
+  statsResolve: null,
   pageEls: [],
   thumbEls: [],
   labels: [],
@@ -136,6 +137,15 @@ function handleMessage(message) {
     case 'search':
       renderSearchResults(message.hits);
       setStatus(`${message.hits.length} hit(s) for ${JSON.stringify(message.query)}`);
+      break;
+    case 'stats':
+      state.statsResolve?.({
+        ...message,
+        renderedPages: document.querySelectorAll('.page[data-rendered]').length,
+        thumbnailCanvases: document.querySelectorAll('.thumb[data-drawn]').length,
+        textSpans: document.querySelectorAll('.page .text-layer span').length,
+      });
+      state.statsResolve = null;
       break;
     case 'error':
       setStatus(`error: ${message.message}`);
@@ -883,6 +893,24 @@ window.addEventListener('error', (event) => {
 window.addEventListener('unhandledrejection', (event) => {
   setStatus(`viewer rejection: ${event.reason}`);
 });
+// Diagnostics for memory checks: resolves with worker cache/memory numbers
+// plus the viewer's rendered-page and thumbnail counts.
+window.torcularStats = () =>
+  new Promise((resolve) => {
+    if (!state.pages) {
+      resolve(null);
+      return;
+    }
+    state.statsResolve = resolve;
+    post({ type: 'stats', id: state.docId });
+    setTimeout(() => {
+      if (state.statsResolve === resolve) {
+        state.statsResolve = null;
+        resolve(null);
+      }
+    }, 5000);
+  });
+
 const autoFile = new URLSearchParams(location.search).get('file');
 startWorker();
 if (autoFile) {

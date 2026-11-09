@@ -709,6 +709,59 @@ impl TorcularDocument {
         Self::from_shell_reader(reader)
     }
 
+    /// Diagnostics for the bounded-memory viewer: the logical file size, the
+    /// range cache's fetched bytes, the current parse window, display-list
+    /// pages and the full-page raster bytes.  Returned as a plain object.
+    #[wasm_bindgen(js_name = debugStats)]
+    pub fn debug_stats(&self) -> JsValue {
+        let (file_bytes, fetched_bytes, window_bytes) = if let Some(lazy) = &self.lazy {
+            lazy.reader.borrow().range_stats()
+        } else {
+            (0, 0, 0)
+        };
+        let object = js_sys::Object::new();
+        set_property(&object, "fileBytes", &JsValue::from_f64(file_bytes as f64));
+        set_property(
+            &object,
+            "fetchedBytes",
+            &JsValue::from_f64(fetched_bytes as f64),
+        );
+        set_property(
+            &object,
+            "windowBytes",
+            &JsValue::from_f64(window_bytes as f64),
+        );
+        set_property(
+            &object,
+            "displayPages",
+            &JsValue::from_f64(self.cache.len() as f64),
+        );
+        set_property(
+            &object,
+            "rasterBytes",
+            &JsValue::from_f64(self.raster.as_ref().map_or(0, |raster| raster.rgba.len()) as f64),
+        );
+        object.into()
+    }
+
+    /// Current size of the wasm linear memory in bytes.  Every fetched chunk,
+    /// display list and raster lives there, so this is the number to compare
+    /// against a document's file size when checking that range loading is
+    /// really sparse.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = wasmMemoryBytes)]
+    pub fn wasm_memory_bytes() -> usize {
+        core::arch::wasm32::memory_size::<0>() * 65536
+    }
+
+    /// Drops decoded images whose display lists are gone.  The worker calls
+    /// this after releasing pages so their pixels do not linger until the
+    /// image-cache budget evicts them.
+    #[wasm_bindgen(js_name = pruneImageCache)]
+    pub fn prune_image_cache() {
+        torcular_render::prune_image_cache();
+    }
+
     fn from_shell_reader(reader: Reader<'static>) -> Result<TorcularDocument, JsValue> {
         let document = reader.document.clone();
         let info = document_info(&document).map_err(|error| js_error(error.to_string()))?;
@@ -1565,8 +1618,14 @@ impl TorcularDocument {
         let base_width = base.pixel_width().max(1);
         let dpi = 72.0 * max_width as f32 / base_width as f32;
         let [width, height] = self.page_size_impl(page, dpi)?;
-        let tile = width.max(height).clamp(1, MAX_TILE);
-        let pixels = self.render_tile_impl(page, dpi, 0, 0, tile)?;
+        // Thumbnails must not populate the page display-list/raster caches:
+        // the next real page render would evict them, and keeping a decoded
+        // full-resolution image per thumbnail defeats the bounded working set.
+        let display = self.page_display_list(&info)?;
+        let viewport = Viewport::from_page_box(&info.page_box, dpi);
+        let pixmap = render(&display, &viewport).map_err(|error| error.message)?;
+        let pixels = straight_alpha(pixmap.data());
+        torcular_render::prune_image_cache();
         Ok((width, height, pixels))
     }
 
@@ -1631,6 +1690,7 @@ impl TorcularDocument {
         {
             self.raster = None;
         }
+        torcular_render::prune_image_cache();
         Ok(())
     }
 
@@ -1644,6 +1704,7 @@ impl TorcularDocument {
         {
             self.raster = None;
         }
+        torcular_render::prune_image_cache();
         Ok(())
     }
 
@@ -2886,6 +2947,19 @@ mod tests {
         assert!(!saved.is_empty());
         let reloaded = TorcularDocument::open(&saved).unwrap();
         assert_eq!(reloaded.page_count(), 1);
+    }
+
+    #[test]
+    fn thumbnails_do_not_populate_the_page_render_caches() {
+        let mut document = TorcularDocument::open(&sample_pdf()).unwrap();
+        let (width, height, pixels) = document.thumbnail_impl(1, 120).unwrap();
+        assert!(width > 0 && height > 0);
+        assert_eq!(pixels.len(), width as usize * height as usize * 4);
+        assert!(document.cache.is_empty());
+        assert!(!document.raster_cached());
+        // A following page render still builds its own cache.
+        document.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        assert!(document.raster_cached());
     }
 
     #[test]

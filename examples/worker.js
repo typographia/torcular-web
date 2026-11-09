@@ -287,7 +287,14 @@ self.onmessage = async (event) => {
         break;
       }
       case 'close': {
+        const document = documents.get(message.id);
         documents.delete(message.id);
+        try {
+          document?.free();
+        } catch {
+          // already freed
+        }
+        TorcularDocument.pruneImageCache();
         const prefix = `${message.id}:`;
         for (const [key, canvas] of canvases) {
           if (key.startsWith(prefix)) {
@@ -296,6 +303,27 @@ self.onmessage = async (event) => {
             canvases.delete(key);
           }
         }
+        break;
+      }
+      case 'stats': {
+        const document = documents.get(message.id);
+        let canvasBytes = 0;
+        let liveCanvases = 0;
+        for (const [key, canvas] of canvases) {
+          if (!key.startsWith(`${message.id}:`)) continue;
+          if (canvas.width > 0 && canvas.height > 0) {
+            liveCanvases += 1;
+            canvasBytes += canvas.width * canvas.height * 4;
+          }
+        }
+        self.postMessage({
+          type: 'stats',
+          id: message.id,
+          ...(document ? document.debugStats() : {}),
+          liveCanvases,
+          canvasBytes,
+          wasmMemoryBytes: TorcularDocument.wasmMemoryBytes(),
+        });
         break;
       }
       case 'invalidate': {
