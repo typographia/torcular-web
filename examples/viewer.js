@@ -38,6 +38,10 @@ const state = {
   formFields: [],
   assignments: new Map(),
   rotation: 0,
+  source: null,
+  restarts: 0,
+  watchdog: null,
+  watchdogMs: Math.max(1, Number(new URLSearchParams(location.search).get('watchdog')) || 20000),
 };
 
 function setStatus(text) {
@@ -63,6 +67,9 @@ function fmtMB(value) {
 
 function handleMessage(message) {
   if (message.id !== undefined && message.id !== state.docId) return;
+  if (message.type !== 'error' && message.type !== 'ready') {
+    armWatchdog();
+  }
   switch (message.type) {
     case 'read':
       setStatus(
@@ -294,10 +301,12 @@ function ensureRendered(page, generation) {
   }
   post({ type: 'text', id: state.docId, page });
   post({ type: 'links', id: state.docId, page });
+  armWatchdog();
 }
 
 function onPageDone(message) {
   state.pending.delete(message.page);
+  armWatchdog();
   const waiters = state.waiters.get(message.page);
   if (waiters) {
     state.waiters.delete(message.page);
@@ -538,16 +547,67 @@ function setZoom(zoom) {
   post({ type: 'sizes', id: state.docId, dpi: state.dpi });
 }
 
-function openFile(file) {
+function clearWatchdog() {
+  if (state.watchdog) {
+    clearTimeout(state.watchdog);
+    state.watchdog = null;
+  }
+}
+
+function armWatchdog() {
+  clearWatchdog();
+  if (state.pending.size === 0) return;
+  state.watchdog = setTimeout(onWatchdog, state.watchdogMs);
+}
+
+function reopenSource() {
+  const source = state.source;
+  if (!source) {
+    setStatus('render stalled and no source to reopen');
+    return;
+  }
+  if (source.kind === 'file') {
+    openFile(source.file, { reset: false });
+  } else {
+    openUrl(source.url, { reset: false });
+  }
+}
+
+function onWatchdog() {
+  state.watchdog = null;
+  if (state.pending.size === 0) return;
+  if (state.restarts >= 2) {
+    setStatus('render stalled; giving up after two worker restarts');
+    return;
+  }
+  state.restarts += 1;
+  document.body.dataset.restarts = String(state.restarts);
+  setStatus(`render stalled; restarting worker (${state.restarts}/2)`);
+  try {
+    state.worker.terminate();
+  } catch {
+    // already gone
+  }
+  startWorker();
+  reopenSource();
+}
+
+function openFile(file, { reset = true } = {}) {
   state.docId += 1;
+  state.source = { kind: 'file', file };
+  if (reset) state.restarts = 0;
   state.rendered.clear();
+  clearWatchdog();
   setStatus(`opening ${file.name}...`);
   post({ type: 'open-file', id: state.docId, file, lazy: true });
 }
 
-function openUrl(url) {
+function openUrl(url, { reset = true } = {}) {
   state.docId += 1;
+  state.source = { kind: 'url', url };
+  if (reset) state.restarts = 0;
   state.rendered.clear();
+  clearWatchdog();
   setStatus(`opening ${url}...`);
   post({ type: 'open-url', id: state.docId, url, lazy: true });
 }
