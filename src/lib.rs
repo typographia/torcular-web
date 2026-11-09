@@ -11,12 +11,17 @@
 //! `OffscreenCanvas` glue builds on the same core entry points without
 //! changing this API's contract (`examples/worker.js`).
 
+use std::sync::Arc;
+
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::Clamped;
 
-use torcular_content::{document_form_fields, document_info, FontSearch, Interpreter, PageInfo};
+use torcular_content::{
+    document_form_fields, document_info, document_links, document_metadata, document_outlines,
+    FontSearch, HostFont, Interpreter, LinkTarget, OutlineItem, PageInfo,
+};
 use torcular_js as js;
-use torcular_render::{render, DisplayList, Viewport};
+use torcular_render::{render, render_tile, DisplayList, Viewport};
 use torcular_syntax::{lopdf::Document, PdfFile};
 
 /// Host-delegated JavaScript provider for the browser.
@@ -113,13 +118,28 @@ fn set_property(object: &js_sys::Object, key: &str, value: &JsValue) {
     let _ = js_sys::Reflect::set(object, &JsValue::from_str(key), value);
 }
 
-/// One cached page raster: the straight-alpha RGBA bytes that tile blits
-/// and `ImageData` consume, sized width*height*4 of the page raster.
-struct PageCache {
+/// The parsed display list of one page, reused by every tile/zoom render.
+struct DisplayCache {
+    page: u32,
+    display: Arc<DisplayList>,
+}
+
+/// A full-page raster kept for pages small enough to afford one.  Large
+/// pages (high dpi, poster sizes) bypass it and rasterise tile by tile, so
+/// the working set stays bounded.
+struct RasterCache {
     page: u32,
     dpi: f32,
     rgba: Vec<u8>,
 }
+
+/// Upper bound for a cached full-page raster (RGBA bytes).  Above it the
+/// tile path is used even though it re-walks the display list per tile.
+const FULL_RASTER_BUDGET: usize = 48 * 1024 * 1024;
+
+/// Largest tile (per side) `render_tile` will allocate.  A caller-controlled
+/// tile size must not be able to request a multi-gigabyte pixmap.
+const MAX_TILE: u32 = 4096;
 
 /// A parsed document held across calls so workers can render tiles without
 /// re-parsing the file and without re-rasterising an unchanged page.
@@ -127,10 +147,13 @@ struct PageCache {
 pub struct TorcularDocument {
     document: Document,
     pages: Vec<PageInfo>,
-    cache: Option<PageCache>,
+    cache: Option<DisplayCache>,
+    raster: Option<RasterCache>,
+    /// Bundled faces plus embedder-supplied fonts (wasm has no filesystem).
+    fonts: FontSearch,
     /// Per-page damage counters; bumped on fill and by `invalidate`.
     versions: Vec<u32>,
-    /// Number of page rasters the cache produced (renders, not tile blits).
+    /// Number of page display lists built (not tile blits).
     renders: u32,
     /// Host-supplied JavaScript realm.  When absent, the `js-qjs` build
     /// feature may provide an in-wasm engine; otherwise scripts are reported
@@ -140,6 +163,117 @@ pub struct TorcularDocument {
     qjs: Option<js::qjs::QjsProvider>,
 }
 
+fn set_optional_string(object: &js_sys::Object, key: &str, value: Option<&str>) {
+    match value {
+        Some(value) => set_property(object, key, &JsValue::from_str(value)),
+        None => set_property(object, key, &JsValue::NULL),
+    }
+}
+
+fn outline_item_to_js(item: &OutlineItem) -> JsValue {
+    let object = js_sys::Object::new();
+    set_property(&object, "title", &JsValue::from_str(&item.title));
+    set_property(
+        &object,
+        "page",
+        &item
+            .page
+            .map_or(JsValue::NULL, |page| JsValue::from_f64(f64::from(page))),
+    );
+    set_property(
+        &object,
+        "count",
+        &item
+            .count
+            .map_or(JsValue::NULL, |count| JsValue::from_f64(f64::from(count))),
+    );
+    set_property(
+        &object,
+        "style",
+        &item
+            .style
+            .map_or(JsValue::NULL, |style| JsValue::from_f64(f64::from(style))),
+    );
+    match item.color {
+        Some([r, g, b]) => {
+            let color = js_sys::Array::new();
+            color.push(&JsValue::from_f64(f64::from(r)));
+            color.push(&JsValue::from_f64(f64::from(g)));
+            color.push(&JsValue::from_f64(f64::from(b)));
+            set_property(&object, "color", &color);
+        }
+        None => set_property(&object, "color", &JsValue::NULL),
+    }
+    set_optional_string(&object, "action", item.action.as_deref());
+    let children = js_sys::Array::new();
+    for child in &item.children {
+        children.push(&outline_item_to_js(child));
+    }
+    set_property(&object, "children", &children);
+    object.into()
+}
+
+fn link_target_to_js(target: &LinkTarget) -> JsValue {
+    let object = js_sys::Object::new();
+    match target {
+        LinkTarget::Page(page) => {
+            set_property(&object, "type", &JsValue::from_str("page"));
+            set_property(&object, "page", &JsValue::from_f64(f64::from(*page)));
+        }
+        LinkTarget::Uri(uri) => {
+            set_property(&object, "type", &JsValue::from_str("uri"));
+            set_property(&object, "uri", &JsValue::from_str(uri));
+        }
+        LinkTarget::Named(name) => {
+            set_property(&object, "type", &JsValue::from_str("named"));
+            set_property(&object, "name", &JsValue::from_str(name));
+        }
+        LinkTarget::NamedAction(action) => {
+            set_property(&object, "type", &JsValue::from_str("action"));
+            set_property(&object, "action", &JsValue::from_str(action));
+        }
+        LinkTarget::JavaScript(script) => {
+            set_property(&object, "type", &JsValue::from_str("javascript"));
+            set_property(&object, "script", &JsValue::from_str(script));
+        }
+        LinkTarget::Remote { file, page } => {
+            set_property(&object, "type", &JsValue::from_str("remote"));
+            set_optional_string(&object, "file", file.as_deref());
+            set_property(
+                &object,
+                "page",
+                &page.map_or(JsValue::NULL, |page| JsValue::from_f64(f64::from(page))),
+            );
+        }
+        LinkTarget::Embedded { name, file, page } => {
+            set_property(&object, "type", &JsValue::from_str("embedded"));
+            set_optional_string(&object, "name", name.as_deref());
+            set_optional_string(&object, "file", file.as_deref());
+            set_property(
+                &object,
+                "page",
+                &page.map_or(JsValue::NULL, |page| JsValue::from_f64(f64::from(page))),
+            );
+        }
+        LinkTarget::SetOcgState {
+            states,
+            preserve_rb,
+        } => {
+            set_property(&object, "type", &JsValue::from_str("setOcgState"));
+            let list = js_sys::Array::new();
+            for state in states {
+                list.push(&JsValue::from_str(state));
+            }
+            set_property(&object, "states", &list);
+            set_property(&object, "preserveRb", &JsValue::from_bool(*preserve_rb));
+        }
+        LinkTarget::None => {
+            set_property(&object, "type", &JsValue::from_str("none"));
+        }
+    }
+    object.into()
+}
+
 #[wasm_bindgen]
 impl TorcularDocument {
     /// Parses the PDF once and keeps it for later tile renders.
@@ -147,12 +281,31 @@ impl TorcularDocument {
     pub fn open(bytes: &[u8]) -> Result<TorcularDocument, JsValue> {
         let file = PdfFile::from_bytes(bytes.to_vec());
         let document = file.document().map_err(js_error)?;
-        let info = document_info(&document).map_err(js_error)?;
+        Self::from_document(document).map_err(js_error)
+    }
+
+    /// Parses a password-protected PDF with the user or owner password.
+    ///
+    /// The loader tries an empty user password first, so unprotected files
+    /// can also be opened through this entry point.  An encrypted file with a
+    /// non-empty password returns a "password required" error from `open`.
+    pub fn open_with_password(bytes: &[u8], password: &str) -> Result<TorcularDocument, JsValue> {
+        let file = PdfFile::from_bytes(bytes.to_vec());
+        let document = file
+            .document_with_password(Some(password))
+            .map_err(js_error)?;
+        Self::from_document(document).map_err(js_error)
+    }
+
+    fn from_document(document: Document) -> Result<Self, String> {
+        let info = document_info(&document).map_err(|error| error.to_string())?;
         let count = info.pages.len();
         Ok(Self {
             document,
             pages: info.pages,
             cache: None,
+            raster: None,
+            fonts: FontSearch::default(),
             versions: vec![0; count],
             renders: 0,
             js_provider: None,
@@ -169,6 +322,62 @@ impl TorcularDocument {
     /// JavaScript runs (worker, iframe, native runtime), not what PDF
     /// semantics mean.  Do not call `eval` in the page realm for untrusted
     /// documents; use an isolated realm with resource limits.
+    /// Registers embedder-supplied fonts, replacing any previous set.
+    ///
+    /// Each entry is `{family: string, data: Uint8Array | ArrayBuffer,
+    /// bold?: boolean, italic?: boolean}`.  Host faces take precedence over
+    /// bundled faces with the same family name.  A wasm build has no system
+    /// fonts, so a browser should feed its CJK-capable faces here; passing an
+    /// empty array restores the bundled-only set.  All page caches are
+    /// dropped and every page version is bumped so callers re-render.
+    pub fn set_host_fonts(&mut self, fonts: js_sys::Array) -> Result<(), JsValue> {
+        let mut hosts = Vec::with_capacity(fonts.length() as usize);
+        for index in 0..fonts.length() {
+            let item = fonts.get(index);
+            let family = js_sys::Reflect::get(&item, &JsValue::from_str("family"))
+                .ok()
+                .and_then(|value| value.as_string())
+                .filter(|family| !family.is_empty())
+                .ok_or_else(|| js_error(format!("font {index}: missing family")))?;
+            let data = js_sys::Reflect::get(&item, &JsValue::from_str("data"))
+                .map_err(|_| js_error(format!("font {index}: missing data")))?;
+            if !data.is_instance_of::<js_sys::Uint8Array>()
+                && !data.is_instance_of::<js_sys::ArrayBuffer>()
+            {
+                return Err(js_error(format!(
+                    "font {index}: data must be a Uint8Array or ArrayBuffer"
+                )));
+            }
+            let bytes = js_sys::Uint8Array::new(&data).to_vec();
+            if bytes.is_empty() {
+                return Err(js_error(format!("font {index}: empty font data")));
+            }
+            let flag = |key: &str| {
+                js_sys::Reflect::get(&item, &JsValue::from_str(key))
+                    .ok()
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false)
+            };
+            hosts.push(HostFont {
+                family,
+                data: bytes,
+                bold: flag("bold"),
+                italic: flag("italic"),
+            });
+        }
+        self.fonts = if hosts.is_empty() {
+            FontSearch::default()
+        } else {
+            FontSearch::with_host_fonts(hosts)
+        };
+        self.cache = None;
+        self.raster = None;
+        for version in &mut self.versions {
+            *version = version.wrapping_add(1);
+        }
+        Ok(())
+    }
+
     pub fn set_js_provider(&mut self, callback: js_sys::Function) {
         self.js_provider = Some(HostJsProvider { callback });
     }
@@ -301,6 +510,116 @@ impl TorcularDocument {
             .map_err(js_error)
     }
 
+    /// Document metadata as a plain object: title/author/subject/keywords/
+    /// creator/producer/created/modified, version, pageCount and encrypted.
+    pub fn metadata(&self) -> JsValue {
+        let metadata = document_metadata(&self.document);
+        let object = js_sys::Object::new();
+        set_optional_string(&object, "title", metadata.title.as_deref());
+        set_optional_string(&object, "author", metadata.author.as_deref());
+        set_optional_string(&object, "subject", metadata.subject.as_deref());
+        set_optional_string(&object, "keywords", metadata.keywords.as_deref());
+        set_optional_string(&object, "creator", metadata.creator.as_deref());
+        set_optional_string(&object, "producer", metadata.producer.as_deref());
+        set_optional_string(&object, "created", metadata.creation_date.as_deref());
+        set_optional_string(&object, "modified", metadata.modification_date.as_deref());
+        set_property(
+            &object,
+            "version",
+            &JsValue::from_str(&self.document.version),
+        );
+        set_property(
+            &object,
+            "pageCount",
+            &JsValue::from_f64(f64::from(self.pages.len() as u32)),
+        );
+        set_property(
+            &object,
+            "encrypted",
+            &JsValue::from_bool(self.document.was_encrypted()),
+        );
+        object.into()
+    }
+
+    /// Nested outline tree: `{title, page, count, style, color, action,
+    /// children}`.  `page` is 1-based; URI/Launch bookmarks carry `action`
+    /// instead.
+    pub fn outline(&self) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        if let Ok(items) = document_outlines(&self.document) {
+            for item in items {
+                array.push(&outline_item_to_js(&item));
+            }
+        }
+        array
+    }
+
+    /// Link annotations with display-space rectangles in points (top-left
+    /// origin, page `/Rotate` applied).  Pass `page` to restrict the result.
+    pub fn links(&self, page: Option<u32>) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        for link in document_links(&self.document) {
+            if page.is_some_and(|page| page != link.page) {
+                continue;
+            }
+            let Some(info) = self.pages.iter().find(|info| info.index == link.page) else {
+                continue;
+            };
+            let crop = &info.page_box.crop;
+            let crop_left = crop.left as f64 / 1_000_000.0;
+            let crop_bottom = crop.bottom as f64 / 1_000_000.0;
+            let crop_right = crop.right as f64 / 1_000_000.0;
+            let crop_top = crop.top as f64 / 1_000_000.0;
+            let rotate = info.page_box.rotate.rem_euclid(360);
+            let map_point = |x: f64, y: f64| -> (f64, f64) {
+                match rotate {
+                    90 => (y - crop_bottom, x - crop_left),
+                    180 => (crop_right - x, y - crop_bottom),
+                    270 => (crop_top - y, crop_right - x),
+                    _ => (x - crop_left, crop_top - y),
+                }
+            };
+            let rect = link.rect;
+            let corners = [
+                map_point(
+                    rect.left as f64 / 1_000_000.0,
+                    rect.bottom as f64 / 1_000_000.0,
+                ),
+                map_point(
+                    rect.left as f64 / 1_000_000.0,
+                    rect.top as f64 / 1_000_000.0,
+                ),
+                map_point(
+                    rect.right as f64 / 1_000_000.0,
+                    rect.bottom as f64 / 1_000_000.0,
+                ),
+                map_point(
+                    rect.right as f64 / 1_000_000.0,
+                    rect.top as f64 / 1_000_000.0,
+                ),
+            ];
+            let left = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+            let right = corners
+                .iter()
+                .map(|p| p.0)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let top = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+            let bottom = corners
+                .iter()
+                .map(|p| p.1)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let object = js_sys::Object::new();
+            set_property(&object, "page", &JsValue::from_f64(f64::from(link.page)));
+            set_property(&object, "left", &JsValue::from_f64(left));
+            set_property(&object, "top", &JsValue::from_f64(top));
+            set_property(&object, "width", &JsValue::from_f64(right - left));
+            set_property(&object, "height", &JsValue::from_f64(bottom - top));
+            set_property(&object, "target", &link_target_to_js(&link.target));
+            array.push(&object);
+        }
+        array
+    }
+
     /// Tile grid covering a page at `dpi` as `[columns, rows]`.
     pub fn tile_grid(&self, page: u32, dpi: f32, tile: u32) -> Result<Box<[u32]>, JsValue> {
         self.tile_grid_impl(page, dpi, tile)
@@ -368,15 +687,24 @@ impl TorcularDocument {
         Ok(self.versions[slot])
     }
 
-    /// Drops a page's cached raster and bumps its damage token.
+    /// Drops a page's cached display list and bumps its damage token.
     fn invalidate_impl(&mut self, page: u32) -> Result<(), String> {
         let page_index = self.page_info(page)?.index;
         self.versions[(page_index - 1) as usize] =
             self.versions[(page_index - 1) as usize].wrapping_add(1);
-        if let Some(cache) = &self.cache {
-            if cache.page == page_index {
-                self.cache = None;
-            }
+        if self
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.page == page_index)
+        {
+            self.cache = None;
+        }
+        if self
+            .raster
+            .as_ref()
+            .is_some_and(|raster| raster.page == page_index)
+        {
+            self.raster = None;
         }
         Ok(())
     }
@@ -396,6 +724,9 @@ impl TorcularDocument {
         if tile == 0 {
             return Err("tile size must be positive".to_string());
         }
+        if tile > MAX_TILE {
+            return Err(format!("tile size must be at most {MAX_TILE} pixels"));
+        }
         let info = self.page_info(page)?.clone();
         let viewport = Viewport::from_page_box(&info.page_box, dpi);
         let width = viewport.pixel_width();
@@ -406,34 +737,61 @@ impl TorcularDocument {
             return Err(format!("tile ({tx},{ty}) outside the {cols}x{rows} grid"));
         }
 
-        let fresh =
-            !matches!(&self.cache, Some(cache) if cache.page == info.index && cache.dpi == dpi);
-        if fresh {
-            let display_list = self.page_display_list(&info)?;
-            let pixmap = render(&display_list, &viewport).map_err(|error| error.message)?;
-            let rgba = straight_alpha(pixmap.data());
-            self.cache = Some(PageCache {
+        if !matches!(&self.cache, Some(cache) if cache.page == info.index) {
+            let display = self.page_display_list(&info)?;
+            self.cache = Some(DisplayCache {
                 page: info.index,
-                dpi,
-                rgba,
+                display: Arc::new(display),
             });
             self.renders += 1;
             let slot = (info.index - 1) as usize;
             self.versions[slot] = self.versions[slot].wrapping_add(1);
         }
-        let cache = self.cache.as_ref().expect("filled above");
+        let display = &self.cache.as_ref().expect("filled above").display;
 
-        let x0 = (tx * tile) as usize;
-        let y0 = (ty * tile) as usize;
-        let tw = (width as usize - x0).min(tile as usize);
-        let th = (height as usize - y0).min(tile as usize);
-        let mut out = vec![0u8; tw * th * 4];
-        for row in 0..th {
-            let src = ((y0 + row) * width as usize + x0) * 4;
-            let dst = row * tw * 4;
-            out[dst..dst + tw * 4].copy_from_slice(&cache.rgba[src..src + tw * 4]);
+        let x0 = tx * tile;
+        let y0 = ty * tile;
+        let tw = (width - x0).min(tile);
+        let th = (height - y0).min(tile);
+
+        // Small pages keep a full-page raster: rendering it once is faster
+        // than re-walking the display list for every tile (large text pages
+        // are 3x slower when tiled).  Large pages rasterise only the tile, so
+        // the allocation is bounded by the tile size, not the page size.
+        let full_bytes = width as usize * height as usize * 4;
+        if full_bytes <= FULL_RASTER_BUDGET {
+            let fresh = !matches!(
+                &self.raster,
+                Some(raster) if raster.page == info.index && raster.dpi == dpi
+            );
+            if fresh {
+                let pixmap = render(display, &viewport).map_err(|error| error.message)?;
+                self.raster = Some(RasterCache {
+                    page: info.index,
+                    dpi,
+                    rgba: straight_alpha(pixmap.data()),
+                });
+            }
+            let raster = self.raster.as_ref().expect("filled above");
+            let mut out = vec![0u8; tw as usize * th as usize * 4];
+            for row in 0..th as usize {
+                let src = ((y0 as usize + row) * width as usize + x0 as usize) * 4;
+                let dst = row * tw as usize * 4;
+                out[dst..dst + tw as usize * 4]
+                    .copy_from_slice(&raster.rgba[src..src + tw as usize * 4]);
+            }
+            return Ok(out);
         }
-        Ok(out)
+
+        let pixmap =
+            render_tile(display, &viewport, x0, y0, tw, th).map_err(|error| error.message)?;
+        Ok(straight_alpha(pixmap.data()))
+    }
+
+    /// Whether the last render kept a full-page raster (test hook).
+    #[cfg(test)]
+    fn raster_cached(&self) -> bool {
+        self.raster.is_some()
     }
 
     /// Text lines of a page for a DOM selection layer, in PDF points.
@@ -470,7 +828,7 @@ impl TorcularDocument {
 
     fn page_text_lines_impl(&self, page: u32) -> Result<Vec<TextLine>, String> {
         let info = self.page_info(page)?.clone();
-        let search = FontSearch::default();
+        let search = self.fonts.clone();
         let mut interpreter = Interpreter::for_page_with_search(
             &self.document,
             info.object_id,
@@ -625,7 +983,7 @@ impl TorcularDocument {
     }
 
     fn page_display_list(&mut self, info: &PageInfo) -> Result<DisplayList, String> {
-        let search = FontSearch::default();
+        let search = self.fonts.clone();
         let mut interpreter = Interpreter::for_page_with_search(
             &self.document,
             info.object_id,
@@ -952,7 +1310,44 @@ mod tests {
     }
 
     #[test]
-    fn cache_reuses_one_raster_and_invalidate_bumps_the_version() {
+    fn large_pages_bypass_the_full_page_raster() {
+        let mut document = TorcularDocument::open(&sample_pdf()).unwrap();
+        document.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        assert!(document.raster_cached());
+
+        let mut builder = LopdfDocument::new();
+        let pages_id = builder.new_object_id();
+        let content_id =
+            builder.add_object(Stream::new(dictionary! {}, b"0 0 10 10 re f".to_vec()));
+        let page_id = builder.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 4000.into(), 4000.into()],
+            "Contents" => content_id,
+        });
+        builder.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = builder.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        builder.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        builder.save_to(&mut bytes).unwrap();
+        let mut large = TorcularDocument::open(&bytes).unwrap();
+        let tile = large.render_tile_impl(1, 72.0, 0, 0, 64).unwrap();
+        assert_eq!(tile.len(), 64 * 64 * 4);
+        assert!(!large.raster_cached());
+    }
+
+    #[test]
+    fn cache_reuses_the_display_list_and_invalidate_bumps_the_version() {
         let mut document = TorcularDocument::open(&two_page_pdf()).unwrap();
         assert_eq!(document.page_version_impl(1).unwrap(), 0);
         document.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
@@ -961,11 +1356,12 @@ mod tests {
         document.render_tile_impl(1, 72.0, 1, 0, 256).unwrap();
         assert_eq!(document.render_count(), renders_after_first);
 
-        // A different dpi is a cache miss; a different page evicts.
+        // Tiles at another dpi reuse the display list; a different page
+        // evicts it.
         document.render_tile_impl(1, 144.0, 0, 0, 256).unwrap();
-        assert_eq!(document.render_count(), renders_after_first + 1);
+        assert_eq!(document.render_count(), renders_after_first);
         document.render_tile_impl(2, 144.0, 0, 0, 256).unwrap();
-        assert_eq!(document.render_count(), renders_after_first + 2);
+        assert_eq!(document.render_count(), renders_after_first + 1);
 
         // Damage: invalidate bumps only that page's version and forces a
         // re-render.
@@ -975,7 +1371,7 @@ mod tests {
         assert_eq!(document.page_version_impl(1).unwrap(), before + 1);
         assert_eq!(document.page_version_impl(2).unwrap(), other);
         document.render_tile_impl(1, 144.0, 0, 0, 256).unwrap();
-        assert_eq!(document.render_count(), renders_after_first + 3);
+        assert_eq!(document.render_count(), renders_after_first + 2);
     }
 
     #[test]
