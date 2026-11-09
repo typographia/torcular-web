@@ -37,6 +37,7 @@ const state = {
   waiters: new Map(),
   formFields: [],
   assignments: new Map(),
+  rotation: 0,
 };
 
 function setStatus(text) {
@@ -134,6 +135,7 @@ function onReady(message) {
   state.waiters.clear();
   state.formFields = [];
   state.assignments.clear();
+  state.rotation = 0;
   pagesEl.replaceChildren();
   thumbsEl.replaceChildren();
   state.pageEls = [];
@@ -189,34 +191,47 @@ function buildPages() {
     const [width, height] = state.sizes[page - 1] || [1, 1];
     const cssWidth = width / DPR;
     const cssHeight = height / DPR;
+    const quarter = state.rotation === 90 || state.rotation === 270;
     const pageEl = document.createElement('div');
     pageEl.className = 'page loading';
     pageEl.dataset.page = String(page);
     pageEl.dataset.label = `page ${page}`;
-    pageEl.style.width = `${cssWidth}px`;
-    pageEl.style.height = `${cssHeight}px`;
+    pageEl.style.width = `${quarter ? cssHeight : cssWidth}px`;
+    pageEl.style.height = `${quarter ? cssWidth : cssHeight}px`;
+
+    const inner = document.createElement('div');
+    inner.className = 'page-inner';
+    inner.style.width = `${cssWidth}px`;
+    inner.style.height = `${cssHeight}px`;
+    inner.style.transform = {
+      0: 'none',
+      90: `translateX(${cssHeight}px) rotate(90deg)`,
+      180: `translate(${cssWidth}px, ${cssHeight}px) rotate(180deg)`,
+      270: `translateY(${cssWidth}px) rotate(270deg)`,
+    }[state.rotation];
+    pageEl.appendChild(inner);
 
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
     canvas.style.width = `${cssWidth}px`;
     canvas.style.height = `${cssHeight}px`;
-    pageEl.appendChild(canvas);
+    inner.appendChild(canvas);
 
     const textLayer = document.createElement('div');
     textLayer.className = 'text-layer';
-    pageEl.appendChild(textLayer);
+    inner.appendChild(textLayer);
 
     const linkLayer = document.createElement('div');
     linkLayer.className = 'link-layer';
-    pageEl.appendChild(linkLayer);
+    inner.appendChild(linkLayer);
 
     const formLayer = document.createElement('div');
     formLayer.className = 'form-layer';
-    pageEl.appendChild(formLayer);
+    inner.appendChild(formLayer);
 
     pagesEl.appendChild(pageEl);
-    state.pageEls.push({ pageEl, canvas, textLayer, linkLayer, formLayer, rendered: false });
+    state.pageEls.push({ pageEl, inner, canvas, textLayer, linkLayer, formLayer, rendered: false });
     pageObserver.observe(pageEl);
 
     const thumb = document.createElement('div');
@@ -544,6 +559,12 @@ document.getElementById('file').addEventListener('change', (event) => {
 
 document.getElementById('zoom-in').addEventListener('click', () => setZoom(state.zoom * ZOOM_STEP));
 document.getElementById('zoom-out').addEventListener('click', () => setZoom(state.zoom / ZOOM_STEP));
+document.getElementById('rotate').addEventListener('click', () => {
+  if (!state.pages || !state.sizes.length) return;
+  state.rotation = (state.rotation + 90) % 360;
+  buildPages();
+});
+
 document.getElementById('save').addEventListener('click', () => {
   if (state.assignments.size === 0) {
     setStatus('no changed form fields');

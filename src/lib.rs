@@ -954,17 +954,56 @@ impl TorcularDocument {
                 continue;
             };
             for line in lines {
-                if !line.text.to_lowercase().contains(&needle) {
-                    continue;
+                let haystack = line.text.to_lowercase();
+                let total = haystack.chars().count().max(1) as f64;
+                let match_chars = needle.chars().count() as f64;
+                let mut offset = 0;
+                while let Some(position) = haystack[offset..].find(&needle) {
+                    let position = offset + position;
+                    offset = position + needle.len();
+                    let start_chars = haystack[..position].chars().count() as f64;
+                    // Highlights are proportional inside the line/run box:
+                    // exact glyph advances are not exposed for search.
+                    let (left, top, width, height) = if line.orientation.abs() == 90 {
+                        (
+                            line.left,
+                            line.top + line.height * start_chars / total,
+                            line.width,
+                            line.height * match_chars / total,
+                        )
+                    } else {
+                        let fraction = start_chars / total;
+                        let fraction = if line.rtl {
+                            1.0 - fraction - match_chars / total
+                        } else {
+                            fraction
+                        };
+                        (
+                            line.left + line.width * fraction,
+                            line.top,
+                            line.width * match_chars / total,
+                            line.height,
+                        )
+                    };
+                    let object = js_sys::Object::new();
+                    set_property(&object, "page", &JsValue::from_f64(f64::from(page)));
+                    set_property(&object, "text", &JsValue::from_str(&line.text));
+                    set_property(&object, "left", &JsValue::from_f64(left));
+                    set_property(&object, "top", &JsValue::from_f64(top));
+                    set_property(&object, "width", &JsValue::from_f64(width.max(1.0)));
+                    set_property(&object, "height", &JsValue::from_f64(height));
+                    set_property(
+                        &object,
+                        "matchStart",
+                        &JsValue::from_f64(start_chars),
+                    );
+                    set_property(
+                        &object,
+                        "matchLength",
+                        &JsValue::from_f64(match_chars),
+                    );
+                    array.push(&object);
                 }
-                let object = js_sys::Object::new();
-                set_property(&object, "page", &JsValue::from_f64(f64::from(page)));
-                set_property(&object, "text", &JsValue::from_str(&line.text));
-                set_property(&object, "left", &JsValue::from_f64(line.left));
-                set_property(&object, "top", &JsValue::from_f64(line.top));
-                set_property(&object, "width", &JsValue::from_f64(line.width));
-                set_property(&object, "height", &JsValue::from_f64(line.height));
-                array.push(&object);
             }
         }
         array
