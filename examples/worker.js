@@ -16,6 +16,7 @@
 //   {type: 'release', id, pages}                      free page bitmaps/caches
 //   {type: 'cancel',  id, pages}                      stop queued renders
 //   {type: 'cache-clear', id, kind}                   clear a named cache
+//   {type: 'cache-limits', id, limits}                set cache budgets
 //   {type: 'close',  id}                              drop the document
 //   {type: 'invalidate', id, page}
 // Messages out:
@@ -296,6 +297,11 @@ self.onmessage = async (event) => {
         for (const page of message.pages || []) {
           cancelled.add(`${message.id}:${page}`);
         }
+        break;
+      }
+      case 'cache-limits': {
+        const document = documents.get(message.id);
+        if (document) document.setCacheLimits(message.limits || {});
         break;
       }
       case 'cache-clear': {

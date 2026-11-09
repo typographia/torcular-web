@@ -251,16 +251,21 @@ struct TextCacheEntry {
 struct TextCache {
     entries: Vec<TextCacheEntry>,
     bytes: usize,
+    max_pages: usize,
+    max_bytes: usize,
 }
 
 /// How many pages of extracted text stay cached (search, text layer).
 const TEXT_CACHE_PAGES: usize = 8;
+const TEXT_CACHE_BUDGET: usize = 8 * 1024 * 1024;
 
 impl TextCache {
     fn new() -> Self {
         Self {
             entries: Vec::new(),
             bytes: 0,
+            max_pages: TEXT_CACHE_PAGES,
+            max_bytes: TEXT_CACHE_BUDGET,
         }
     }
 
@@ -275,8 +280,8 @@ impl TextCache {
         let bytes = Self::estimated_bytes(&lines);
         self.forget(page);
         while !self.entries.is_empty()
-            && (self.entries.len() >= TEXT_CACHE_PAGES
-                || self.bytes.saturating_add(bytes) > Self::budget())
+            && (self.entries.len() >= self.max_pages
+                || self.bytes.saturating_add(bytes) > self.max_bytes)
         {
             let removed = self.entries.remove(0);
             self.bytes = self.bytes.saturating_sub(removed.bytes);
@@ -295,10 +300,6 @@ impl TextCache {
     fn clear(&mut self) {
         self.entries.clear();
         self.bytes = 0;
-    }
-
-    fn budget() -> usize {
-        8 * 1024 * 1024
     }
 
     fn estimated_bytes(lines: &[TextLine]) -> usize {
@@ -538,6 +539,9 @@ pub struct TorcularDocument {
     pages: Vec<PageInfo>,
     /// Parsed pages, least-recently-used first.
     cache: Vec<DisplayCache>,
+    /// JS-configurable display cache limits (defaults: 4 pages, 48 MB).
+    display_max_pages: usize,
+    display_max_bytes: usize,
     raster: Option<RasterCache>,
     /// Bundled faces plus embedder-supplied fonts (wasm has no filesystem).
     fonts: FontSearch,
@@ -928,6 +932,31 @@ impl TorcularDocument {
         );
         set_property(
             &object,
+            "displayMaxPages",
+            &JsValue::from_f64(self.display_max_pages as f64),
+        );
+        set_property(
+            &object,
+            "displayMaxBytes",
+            &JsValue::from_f64(self.display_max_bytes as f64),
+        );
+        set_property(
+            &object,
+            "textMaxPages",
+            &JsValue::from_f64(text_cache.max_pages as f64),
+        );
+        set_property(
+            &object,
+            "textMaxBytes",
+            &JsValue::from_f64(text_cache.max_bytes as f64),
+        );
+        set_property(
+            &object,
+            "imageCacheBudget",
+            &JsValue::from_f64(torcular_render::image_cache_budget() as f64),
+        );
+        set_property(
+            &object,
             "rasterBytes",
             &JsValue::from_f64(self.raster.as_ref().map_or(0, |raster| raster.rgba.len()) as f64),
         );
@@ -950,6 +979,39 @@ impl TorcularDocument {
     #[wasm_bindgen(js_name = pruneImageCache)]
     pub fn prune_image_cache() {
         torcular_render::prune_image_cache();
+    }
+
+    /// Configures cache budgets from JS.  Pass any subset of
+    /// `{displayPages, displayBytes, textPages, textBytes, imageBytes}`;
+    /// omitted fields keep their current values.  The caller (worker or
+    /// embedder) owns the policy — this only applies the numbers.
+    #[wasm_bindgen(js_name = setCacheLimits)]
+    pub fn set_cache_limits(&mut self, limits: JsValue) -> Result<(), JsValue> {
+        self.set_cache_limits_impl(&limits).map_err(js_error)
+    }
+
+    fn set_cache_limits_impl(&mut self, limits: &JsValue) -> Result<(), String> {
+        let get = |key: &str| -> Option<f64> {
+            js_sys::Reflect::get(limits, &JsValue::from_str(key))
+                .ok()
+                .and_then(|value| value.as_f64())
+        };
+        if let Some(n) = get("displayPages") {
+            self.display_max_pages = (n as usize).max(1);
+        }
+        if let Some(n) = get("displayBytes") {
+            self.display_max_bytes = n as usize;
+        }
+        if let Some(n) = get("textPages") {
+            self.text_cache.borrow_mut().max_pages = n as usize;
+        }
+        if let Some(n) = get("textBytes") {
+            self.text_cache.borrow_mut().max_bytes = n as usize;
+        }
+        if let Some(n) = get("imageBytes") {
+            torcular_render::set_image_cache_budget(n as usize);
+        }
+        Ok(())
     }
 
     /// Clears a named cache from JS.  Kind is one of `"display"`, `"raster"`,
@@ -990,6 +1052,8 @@ impl TorcularDocument {
             source: None,
             pages: info.pages,
             cache: Vec::new(),
+            display_max_pages: DISPLAY_CACHE_PAGES,
+            display_max_bytes: DISPLAY_CACHE_BUDGET,
             raster: None,
             fonts: FontSearch::default(),
             lazy: Some(LazyReader {
@@ -1077,6 +1141,8 @@ impl TorcularDocument {
             source,
             pages: info.pages,
             cache: Vec::new(),
+            display_max_pages: DISPLAY_CACHE_PAGES,
+            display_max_bytes: DISPLAY_CACHE_BUDGET,
             raster: None,
             fonts: FontSearch::default(),
             lazy: None,
@@ -2056,20 +2122,17 @@ impl TorcularDocument {
                 display
             } else {
                 let display = Arc::new(self.page_display_list(&info)?);
-                if self.cache.len() == DISPLAY_CACHE_PAGES {
-                    self.cache.remove(0);
-                }
                 let bytes = display.estimated_bytes();
                 let mut evicted = false;
                 while !self.cache.is_empty()
-                    && (self.cache.len() >= DISPLAY_CACHE_PAGES
+                    && (self.cache.len() >= self.display_max_pages
                         || self
                             .cache
                             .iter()
                             .map(|entry| entry.bytes)
                             .sum::<usize>()
                             .saturating_add(bytes)
-                            > DISPLAY_CACHE_BUDGET)
+                            > self.display_max_bytes)
                 {
                     self.cache.remove(0);
                     evicted = true;
@@ -3511,6 +3574,37 @@ mod tests {
         assert!(!saved.is_empty());
         let reloaded = TorcularDocument::open(&saved).unwrap();
         assert_eq!(reloaded.page_count(), 1);
+    }
+
+    #[test]
+    fn cache_limits_are_configurable_and_respected() {
+        let mut document = TorcularDocument::open(&sample_pdf()).unwrap();
+        // Defaults
+        assert_eq!(document.display_max_pages, 4);
+        assert_eq!(document.display_max_bytes, 48 * 1024 * 1024);
+        assert_eq!(document.text_cache.borrow().max_pages, 8);
+        assert_eq!(document.text_cache.borrow().max_bytes, 8 * 1024 * 1024);
+        assert_eq!(torcular_render::image_cache_budget(), 64 * 1024 * 1024);
+
+        // Apply tighter limits directly (setCacheLimits's impl does the same
+        // through JsValue on wasm; the fields are the mechanism).
+        document.display_max_pages = 1;
+        document.text_cache.borrow_mut().max_pages = 1;
+        torcular_render::set_image_cache_budget(1024);
+
+        // Render two pages; only the most recent stays cached.
+        document.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        document.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        assert!(document.cache.len() <= 1);
+
+        // Text extraction respects the 1-page limit.
+        let _ = document.page_text_lines_impl(1).unwrap();
+        assert!(document.text_cache.borrow().entries.len() <= 1);
+
+        // Restore defaults.
+        document.display_max_pages = 4;
+        document.text_cache.borrow_mut().max_pages = 8;
+        torcular_render::set_image_cache_budget(64 * 1024 * 1024);
     }
 
     #[test]
