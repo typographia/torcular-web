@@ -285,6 +285,54 @@ fn link_target_to_js(target: &LinkTarget) -> JsValue {
     object.into()
 }
 
+/// Maps a PDF user-space rectangle to display space in points
+/// (top-left origin, page `/Rotate` applied): `(left, top, width, height)`.
+fn display_rect(info: &PageInfo, rect: torcular_layout::Rect) -> (f64, f64, f64, f64) {
+    let crop = &info.page_box.crop;
+    let crop_left = crop.left as f64 / 1_000_000.0;
+    let crop_bottom = crop.bottom as f64 / 1_000_000.0;
+    let crop_right = crop.right as f64 / 1_000_000.0;
+    let crop_top = crop.top as f64 / 1_000_000.0;
+    let rotate = info.page_box.rotate.rem_euclid(360);
+    let map_point = |x: f64, y: f64| -> (f64, f64) {
+        match rotate {
+            90 => (y - crop_bottom, x - crop_left),
+            180 => (crop_right - x, y - crop_bottom),
+            270 => (crop_top - y, crop_right - x),
+            _ => (x - crop_left, crop_top - y),
+        }
+    };
+    let corners = [
+        map_point(
+            rect.left as f64 / 1_000_000.0,
+            rect.bottom as f64 / 1_000_000.0,
+        ),
+        map_point(
+            rect.left as f64 / 1_000_000.0,
+            rect.top as f64 / 1_000_000.0,
+        ),
+        map_point(
+            rect.right as f64 / 1_000_000.0,
+            rect.bottom as f64 / 1_000_000.0,
+        ),
+        map_point(
+            rect.right as f64 / 1_000_000.0,
+            rect.top as f64 / 1_000_000.0,
+        ),
+    ];
+    let left = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    let right = corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let top = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let bottom = corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    (left, top, right - left, bottom - top)
+}
+
 #[wasm_bindgen]
 impl TorcularDocument {
     /// Parses the PDF once and keeps it for later tile renders.
@@ -824,6 +872,24 @@ impl TorcularDocument {
             set_optional_string(&actions, "validate", field.actions.validate.as_deref());
             set_optional_string(&actions, "keystroke", field.actions.keystroke.as_deref());
             set_property(&object, "actions", &actions);
+            set_property(
+                &object,
+                "page",
+                &field
+                    .page
+                    .map_or(JsValue::NULL, |page| JsValue::from_f64(f64::from(page))),
+            );
+            if let (Some(page), Some(rect)) = (field.page, field.rect) {
+                if let Some(info) = self.pages.iter().find(|info| info.index == page) {
+                    let (left, top, width, height) = display_rect(info, rect);
+                    let display = js_sys::Object::new();
+                    set_property(&display, "left", &JsValue::from_f64(left));
+                    set_property(&display, "top", &JsValue::from_f64(top));
+                    set_property(&display, "width", &JsValue::from_f64(width));
+                    set_property(&display, "height", &JsValue::from_f64(height));
+                    set_property(&object, "displayRect", &display);
+                }
+            }
             match field.rect {
                 Some(rect) => {
                     let object_rect = js_sys::Object::new();
@@ -874,8 +940,36 @@ impl TorcularDocument {
         self.invalidate_impl(page).map_err(js_error)
     }
 
-    /// Number of page rasters the cache has produced so far.  Diagnostics
-    /// for callers that want to observe reuse; not a damage token.
+    /// Small page preview for a thumbnail sidebar or page picker:
+    /// `{width, height, data: Uint8Array}` with straight-alpha RGBA.
+    /// `max_width` is clamped to 16..=1024 device pixels; the page keeps its
+    /// aspect ratio and `/Rotate` is applied.
+    pub fn page_thumbnail(&mut self, page: u32, max_width: u32) -> Result<JsValue, JsValue> {
+        let (width, height, pixels) = self.thumbnail_impl(page, max_width).map_err(js_error)?;
+        let object = js_sys::Object::new();
+        set_property(&object, "width", &JsValue::from_f64(f64::from(width)));
+        set_property(&object, "height", &JsValue::from_f64(f64::from(height)));
+        set_property(
+            &object,
+            "data",
+            &js_sys::Uint8Array::from(pixels.as_slice()),
+        );
+        Ok(object.into())
+    }
+
+    fn thumbnail_impl(&mut self, page: u32, max_width: u32) -> Result<(u32, u32, Vec<u8>), String> {
+        let max_width = max_width.clamp(16, 1024);
+        let info = self.page_info(page)?.clone();
+        let base = Viewport::from_page_box(&info.page_box, 72.0);
+        let base_width = base.pixel_width().max(1);
+        let dpi = 72.0 * max_width as f32 / base_width as f32;
+        let [width, height] = self.page_size_impl(page, dpi)?;
+        let tile = width.max(height).clamp(1, MAX_TILE);
+        let pixels = self.render_tile_impl(page, dpi, 0, 0, tile)?;
+        Ok((width, height, pixels))
+    }
+
+    /// Number of page display lists built (not tile blits).
     pub fn render_count(&self) -> u32 {
         self.renders
     }
@@ -1827,6 +1921,8 @@ mod tests {
         let fields = torcular_content::document_form_fields(&reloaded.document);
         let field = fields.iter().find(|field| field.name == "name").unwrap();
         assert_eq!(field.value.as_deref(), Some("hello"));
+        assert_eq!(field.page, Some(1));
+        assert!(field.rect.is_some());
     }
 
     #[test]
@@ -1958,6 +2054,17 @@ mod tests {
         assert_eq!(document.page_version_impl(2).unwrap(), other);
         document.render_tile_impl(1, 144.0, 0, 0, 256).unwrap();
         assert_eq!(document.render_count(), renders_after_first + 2);
+    }
+
+    #[test]
+    fn thumbnails_keep_the_page_aspect_ratio() {
+        let bytes = sample_pdf();
+        let mut document = TorcularDocument::open(&bytes).unwrap();
+        let (width, height, pixels) = document.thumbnail_impl(1, 120).unwrap();
+        assert!((100..=120).contains(&width), "{width}");
+        // US Letter is 8.5x11: the height follows the aspect ratio.
+        assert!((height as f64 / width as f64 - 792.0 / 612.0).abs() < 0.02);
+        assert_eq!(pixels.len(), width as usize * height as usize * 4);
     }
 
     #[test]
