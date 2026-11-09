@@ -1,0 +1,523 @@
+/**
+ * Torcular PDF Engine — TypeScript SDK
+ *
+ * Typed facade over the wasm-bindgen bindings (`pkg/torcular_web.js`).
+ * Method names here are exactly the runtime names, so a tsconfig `paths`
+ * remap to this file turns the whole API from `Array<any>`/`any` payloads
+ * into precise types without a runtime wrapper:
+ *
+ * ```jsonc
+ * {
+ *   "compilerOptions": {
+ *     "paths": { "torcular_web": ["./node_modules/torcular-web/sdk/torcular"] }
+ *   }
+ * }
+ * ```
+ *
+ * @module torcular
+ */
+
+// ---------------------------------------------------------------------------
+// Payload types
+// ---------------------------------------------------------------------------
+
+/** Display-space rectangle in PDF points, top-left origin (`/Rotate` applied). */
+export interface Rect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+/** Raster size `[width, height]` at the requested DPI. */
+export type PixelSize = Uint32Array;
+
+/** Tile grid `[columns, rows]` covering a page at the requested DPI. */
+export type TileGrid = Uint32Array;
+
+/** Missing byte range `[start, length]` (PdfLoader diagnostics). */
+export type MissingRange = [number, number];
+
+/**
+ * A case-insensitive search hit with glyph-exact highlight geometry.
+ * `text` is the whole matching line; `left/top/width/height` bound that
+ * line in display-space points; `matchStart`/`matchLength` locate the
+ * match inside `text`.
+ */
+export interface SearchHit {
+  page: number;
+  text: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  matchStart: number;
+  matchLength: number;
+}
+
+/** A text line for a DOM selection layer, in display-space points. */
+export interface TextLine {
+  text: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  /** Baseline origin of the line. */
+  originX: number;
+  originY: number;
+  orientation: string;
+  fontSize: number;
+  rtl: boolean;
+}
+
+/** An annotation as data (appearance streams already painted by `render_tile`). */
+export interface Annotation {
+  page: number;
+  subtype: string;
+  rect: Rect;
+  quadPoints: number[] | null;
+  contents: string | null;
+  author: string | null;
+  name: string | null;
+  flags: number;
+  color: string | null;
+  uri: string | null;
+  modificationDate: string | null;
+}
+
+/** Link annotation with display-space rectangle. */
+export interface LinkInfo {
+  rect: Rect;
+  target: LinkTarget;
+}
+
+/** Where a link points. */
+export interface LinkTarget {
+  kind: 'page' | 'uri' | 'unknown';
+  /** 1-based page number when `kind === 'page'`. */
+  page?: number;
+  /** Destination point/zoom, when present. */
+  dest?: number[];
+  /** Absolute URL when `kind === 'uri'`. */
+  uri?: string;
+}
+
+/** An outline (bookmark) node. */
+export interface OutlineNode {
+  title: string;
+  /** 1-based page number; URI/Launch bookmarks carry `action` instead. */
+  page?: number;
+  count?: number;
+  style?: number;
+  color?: string | null;
+  action?: { kind: string; uri?: string } | null;
+  children: OutlineNode[];
+}
+
+/** Page label entry from `/PageLabels`. */
+export interface PageLabel {
+  /** 1-based page. */
+  page: number;
+  label: string;
+}
+
+/** An embedded-file entry (metadata only, no payload bytes). */
+export interface AttachmentInfo {
+  name: string;
+  description: string | null;
+  size: number | null;
+  created: string | null;
+  modified: string | null;
+  mimeType: string | null;
+}
+
+/** A form widget (a field may have several, one per page placement). */
+export interface WidgetInfo {
+  rect: Rect;
+  page: number;
+  onState: string | null;
+  currentState: string | null;
+}
+
+/** An AcroForm field. */
+export interface FormField {
+  name: string;
+  fieldType: string;
+  value: string;
+  defaultValue: string | null;
+  options: string[] | null;
+  optionLabels: string[] | null;
+  selectedIndices: number[] | null;
+  readOnly: boolean;
+  required: boolean;
+  flags: number;
+  maxLen: number | null;
+  alignment: string | null;
+  actions: Record<string, string[]> | null;
+  /** User-space points rectangle (`left/bottom/right/top`). */
+  rect: Rect | null;
+  widgets: WidgetInfo[];
+}
+
+/** One `{name, value}` assignment for `save_with_form_values`. */
+export interface FormAssignment {
+  name: string;
+  value: string;
+}
+
+/** Document metadata. */
+export interface MetadataInfo {
+  title: string | null;
+  author: string | null;
+  subject: string | null;
+  keywords: string | null;
+  creator: string | null;
+  producer: string | null;
+  created: string | null;
+  modified: string | null;
+  version: string;
+  pageCount: number;
+  encrypted: boolean;
+}
+
+/** Tagged-PDF structure tree element. */
+export interface StructureElement {
+  role: string;
+  title: string | null;
+  language: string | null;
+  alt: string | null;
+  actualText: string | null;
+  page?: number;
+  mcid?: number;
+  kids: (StructureElement | { mcid: number; page: number } | { objectRef: string })[];
+}
+
+/** Tagged-PDF structure tree root. */
+export interface StructureTree {
+  kids: StructureElement[];
+  roleMap: Record<string, string>;
+}
+
+/** A small page preview from `page_thumbnail`. */
+export interface Thumbnail {
+  width: number;
+  height: number;
+  /** Straight-alpha RGBA. */
+  data: Uint8Array;
+}
+
+/** A host-supplied font for `set_host_fonts`. */
+export interface HostFont {
+  family: string;
+  data: Uint8Array | ArrayBuffer;
+  bold?: boolean;
+  italic?: boolean;
+}
+
+/**
+ * Cache budgets.  JS owns the eviction policy; wasm provides the mechanisms.
+ * Pass any subset — omitted fields keep their current values.
+ */
+export interface CacheLimits {
+  displayPages?: number;
+  displayBytes?: number;
+  textPages?: number;
+  textBytes?: number;
+  imageBytes?: number;
+}
+
+/** Cache kind accepted by `clearCache`. */
+export type CacheKind = 'display' | 'raster' | 'images' | 'text' | 'annotations' | 'all';
+
+/** Cache usage statistics (also reports the current limits). */
+export interface CacheStats {
+  fileBytes: number;
+  fetchedBytes: number;
+  windowBytes: number;
+  displayPages: number;
+  displayBytes: number;
+  imageCacheBytes: number;
+  textPages: number;
+  textBytes: number;
+  displayMaxPages: number;
+  displayMaxBytes: number;
+  textMaxPages: number;
+  textMaxBytes: number;
+  imageCacheBudget: number;
+}
+
+/** Result of a `calculate`/`format` field action. */
+export interface FieldActionResult {
+  /** Produced field value, when the action produces one. */
+  value: string | null;
+  /** `event.rc` decision (validate/keystroke). */
+  rc: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Classes
+// ---------------------------------------------------------------------------
+
+/**
+ * Incremental loader for streamed or range-fetched PDFs.  Feed bytes in any
+ * order (`append` / `append_at`), declare the total size with `set_length`
+ * (JS `File.size` or HTTP `Content-Length`), then `finish*` to parse.
+ */
+export class PdfLoader {
+  constructor();
+  free(): void;
+  [Symbol.dispose](): void;
+  /** Total bytes received so far. */
+  len(): number;
+  /** Whether the loader holds at least one byte. */
+  is_empty(): boolean;
+  /** Whether the declared byte range is fully received. */
+  is_complete(): boolean;
+  /** Total bytes received (alias of `len`, in received-range units). */
+  received_bytes(): number;
+  /** Missing byte ranges as `[[start, length], …]`, for diagnostics. */
+  missing_ranges(): MissingRange[];
+  /**
+   * Declares the final file size.  Without it a prefix alone looks
+   * complete: the loader cannot know that trailing bytes exist.
+   */
+  set_length(length: number): void;
+  /** Appends the next sequential chunk.  Returns the new total length. */
+  append(chunk: Uint8Array): number;
+  /** Appends bytes at an absolute offset (out-of-order range responses). */
+  append_at(offset: number, chunk: Uint8Array): void;
+  /** Parses the received bytes.  Throws if ranges are still missing. */
+  finish(): TorcularDocument;
+  /** `finish` for a password-protected document. */
+  finish_with_password(password: string): TorcularDocument;
+  /** `finish` keeping the bytes so form values can be written back. */
+  finish_for_editing(): TorcularDocument;
+  /** `finish_for_editing` for a password-protected document. */
+  finish_for_editing_with_password(password: string): TorcularDocument;
+  /**
+   * Parses only the shell (catalog + page tree); page objects are
+   * resolved from the held bytes on demand.
+   */
+  finish_lazy(): TorcularDocument;
+}
+
+/**
+ * A parsed document held across calls so workers can render tiles without
+ * re-parsing the file and without re-rasterising an unchanged page.
+ */
+export class TorcularDocument {
+  /**
+   * Parses the PDF once and keeps it for later tile renders (read-only).
+   */
+  constructor(bytes: Uint8Array);
+  free(): void;
+  [Symbol.dispose](): void;
+
+  /**
+   * Parses a password-protected PDF with the user or owner password.
+   * Tries an empty user password first, so unprotected files also open.
+   */
+  static open_with_password(bytes: Uint8Array, password: string): TorcularDocument;
+  /**
+   * Like the constructor, but keeps the original bytes so form values can
+   * be written back with `save_with_form_values`.  Costs one extra copy of
+   * the file in wasm memory; use the constructor for read-only viewing.
+   */
+  static open_for_editing(bytes: Uint8Array): TorcularDocument;
+  /** `open_for_editing` for a password-protected document. */
+  static open_for_editing_with_password(bytes: Uint8Array, password: string): TorcularDocument;
+  /**
+   * Opens a document lazily: only the catalog, page tree and page
+   * dictionaries are parsed; page content, fonts, images and annotations
+   * are fetched from the held bytes when a page is rendered or queried.
+   * Encrypted documents fall back to the eager loader.
+   */
+  static open_lazy(bytes: Uint8Array): TorcularDocument;
+  /**
+   * Opens a document through a synchronous random-access callback.
+   * The callback receives `(offset, length)` and must return exactly that
+   * many bytes.  Only the header, cross-reference tail, page tree and the
+   * objects a page needs are requested.  Must run where synchronous reads
+   * are allowed (a worker with sync XHR / FileReaderSync / in-memory
+   * ranges).  Encrypted documents are rejected — fall back to
+   * `open_lazy`/the constructor there.
+   */
+  static openRanged(length: number, read: (offset: number, length: number) => Uint8Array): TorcularDocument;
+
+  /**
+   * Drops the cached raster of a page and bumps its damage token.
+   */
+  invalidate(page: number): void;
+  /**
+   * Releases the display list and full-page raster of a page without
+   * changing its damage token.  Call this for pages that scrolled out of
+   * the bounded render window; rendering again rebuilds the display list.
+   */
+  forget_page(page: number): void;
+  /**
+   * Drops decoded images whose display lists are gone, so their pixels do
+   * not linger until the image-cache budget evicts them.
+   */
+  static pruneImageCache(): void;
+  /**
+   * Clears a named cache.  JS decides *when* to evict; this decides *how*.
+   */
+  clearCache(kind: CacheKind): void;
+  /**
+   * Configures cache budgets from JS.  Pass any subset of `CacheLimits`;
+   * omitted fields keep their current values.
+   */
+  setCacheLimits(limits: CacheLimits): void;
+  /**
+   * Diagnostics for the bounded-memory viewer: file size, fetched bytes,
+   * parse window, display-list pages, rasters and the current budgets.
+   */
+  debugStats(): CacheStats;
+  /** Current size of the wasm linear memory in bytes. */
+  static wasmMemoryBytes(): number;
+
+  /** Number of pages in the document. */
+  page_count(): number;
+  /** Raster size `[width, height]` of a page (1-based) at `dpi`. */
+  page_size(page: number, dpi: number): PixelSize;
+  /**
+   * Damage token for a page: changes when the page's cached raster is
+   * filled or dropped, so callers can keep their own tile copies.
+   */
+  page_version(page: number): number;
+  /** Tile grid `[columns, rows]` covering a page at `dpi`. */
+  tile_grid(page: number, dpi: number, tile: number): TileGrid;
+  /**
+   * Rasterises the tile at column `tx`, row `ty` (tile size `tile` device
+   * pixels) and returns straight-alpha RGBA bytes sized `tw*th*4` for the
+   * (possibly clipped) edge tiles.  The page raster comes from the cache
+   * when the page and dpi match; otherwise the page renders once.
+   */
+  render_tile(page: number, dpi: number, tx: number, ty: number, tile: number): Uint8Array;
+  /** Number of page display lists built (not tile blits). */
+  render_count(): number;
+  /**
+   * Small page preview for a thumbnail sidebar: `{width, height, data}`.
+   * `max_width` is clamped to 16..=1024 device pixels; the page keeps its
+   * aspect ratio and `/Rotate` is applied.
+   */
+  page_thumbnail(page: number, max_width: number): Thumbnail;
+  /**
+   * Text lines of a page for a DOM selection layer, in display-space
+   * points with the origin at the top-left; page `/Rotate` is applied.
+   * Invisible OCR text (render mode 3) is included — it is the selectable
+   * layer of a scanned document.
+   */
+  page_text_runs(page: number): TextLine[];
+
+  /**
+   * Case-insensitive text search.  One `SearchHit` per matching text line
+   * (display-space points).  Pass `page` to search one page; without it
+   * every page is extracted — intentionally synchronous, belongs in a
+   * worker for large documents.
+   */
+  search(query: string, page?: number | null): SearchHit[];
+
+  /**
+   * Page annotations as data.  `rect` and `quadPoints` are display-space
+   * points (`/Rotate` applied).  Appearance streams are already painted
+   * by `render_tile`.
+   */
+  annotations(page?: number | null): Annotation[];
+  /**
+   * Link annotations with display-space rectangles.  Pass `page` to
+   * restrict the result.
+   */
+  links(page?: number | null): LinkInfo[];
+  /** Nested outline (bookmark) tree. */
+  outline(): OutlineNode[];
+  /** Page labels (`/PageLabels`) with 1-based pages. */
+  page_labels(): PageLabel[];
+  /** Embedded files (`/EmbeddedFiles`): metadata only, no payload bytes. */
+  attachments(): AttachmentInfo[];
+  /** Document metadata. */
+  metadata(): MetadataInfo;
+  /** Tagged-PDF structure tree, when present. */
+  structure(): StructureTree | null;
+
+  /** AcroForm fields as plain objects. */
+  form_fields(): FormField[];
+  /**
+   * Writes the document with the given assignments, new widget
+   * appearances, optionally flattened.  `incremental` appends a revision
+   * instead of rewriting the whole file.  Requires
+   * `open_for_editing`/`open_for_editing_with_password`; returns the PDF
+   * bytes for download or storage.
+   */
+  save_with_form_values(
+    assignments: FormAssignment[],
+    flatten: boolean,
+    incremental: boolean,
+  ): Uint8Array;
+  /**
+   * Runs one `/AA` action through the host provider (or the built-in
+   * engine when the `js-qjs` feature is enabled).  Returns the produced
+   * field value for `calculate`/`format` and the `event.rc` decision for
+   * `validate`/`keystroke`.
+   */
+  run_field_action(field_name: string, action: string): FieldActionResult;
+  /**
+   * Runs a keystroke action with the edit the user is making.  Returns
+   * whether the keystroke is accepted (`event.rc`).
+   */
+  run_field_keystroke(
+    field_name: string,
+    change: string,
+    selection_start: number,
+    selection_end: number,
+  ): boolean;
+  /** Whether a JavaScript provider is installed. */
+  has_js_provider(): boolean;
+  /**
+   * Installs the host JavaScript realm.  `callback(program, action,
+   * fieldName)` must evaluate `program` and return its completion value.
+   * The program is self-contained: Torcular generated the AcroForm
+   * environment, so the host decides only *where* JavaScript runs, not
+   * what PDF semantics mean.  Do not call `eval` in the page realm for
+   * untrusted documents; use an isolated realm with resource limits.
+   */
+  set_js_provider(callback: (program: string, action: string, fieldName: string) => unknown): void;
+  clear_js_provider(): void;
+  /**
+   * Registers embedder-supplied fonts, replacing any previous set.  Host
+   * faces take precedence over bundled faces with the same family name.
+   * A wasm build has no system fonts, so a browser should feed its
+   * CJK-capable faces here; an empty array restores the bundled-only set.
+   * All page caches are dropped and every page version is bumped.
+   */
+  set_host_fonts(fonts: HostFont[]): void;
+}
+
+// ---------------------------------------------------------------------------
+// Module-level helpers
+// ---------------------------------------------------------------------------
+
+/** Page count of raw bytes without keeping a document alive. */
+export function page_count(bytes: Uint8Array): number;
+
+/** Renders a whole page straight onto a canvas (single-shot convenience). */
+export function render_page_to_canvas(
+  bytes: Uint8Array,
+  page: number,
+  dpi: number,
+  canvas: HTMLCanvasElement,
+): void;
+
+export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
+export type InitOutput = { memory: WebAssembly.Memory };
+
+/** Synchronous initialisation with a pre-provided module/bytes. */
+export function initSync(module?: InitInput | Promise<InitInput>): InitOutput;
+
+/** Default async initialisation (fetches/instantiates the wasm). */
+export default function init(
+  module_or_path?:
+    | { module_or_path: InitInput | Promise<InitInput> }
+    | InitInput
+    | Promise<InitInput>,
+): Promise<InitOutput>;
