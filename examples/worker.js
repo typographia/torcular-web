@@ -13,6 +13,8 @@
 //   {type: 'open-url',  id, url[, password, editing, ranged]}  fetched here
 //   {type: 'render', id, page, dpi[, canvas]}        canvas only on first render
 //   {type: 'text',   id, page}                        selectable line geometry
+//   {type: 'release', id, pages}                      free page bitmaps/caches
+//   {type: 'close',  id}                              drop the document
 //   {type: 'invalidate', id, page}
 // Messages out:
 //   {type: 'ready',      id, pages}
@@ -27,8 +29,9 @@ import { PdfFileRangeReader, PdfStreamLoader, PdfUrlRangeReader } from './loader
 
 let ready = null;
 const documents = new Map();
-// One transferred OffscreenCanvas per document page, so a continuous viewer
-// can keep every page on screen.
+// Transferred OffscreenCanvas per rendered page.  The viewer releases pages
+// outside its ~10-page window (`release`), which zeroes the bitmap here; the
+// handle stays so a later render can reuse it.
 const canvases = new Map();
 
 async function core() {
@@ -105,6 +108,7 @@ self.onmessage = async (event) => {
         break;
       }
       case 'open-file': {
+        let rangedFailed = false;
         if (message.ranged && typeof FileReaderSync === 'function') {
           try {
             const reader = new PdfFileRangeReader(message.file);
@@ -118,6 +122,7 @@ self.onmessage = async (event) => {
             // Encrypted files and damaged cross-reference tables are not
             // range-loadable; the streaming loader below is the fallback.
             console.warn('ranged file open failed, reading the whole file:', error);
+            rangedFailed = true;
           }
         }
         const loader = new PdfStreamLoader();
@@ -128,13 +133,17 @@ self.onmessage = async (event) => {
         const document = loader.finish({
           password: message.password,
           editing: message.editing,
-          lazy: message.lazy,
+          // A shell cannot open encrypted documents; when the range attempt
+          // failed, parse the already-read bytes eagerly instead of failing
+          // the lazy shell a second time.
+          lazy: message.lazy && !rangedFailed,
         });
         documents.set(message.id, document);
         self.postMessage(readyMessage(message.id, document));
         break;
       }
       case 'open-url': {
+        let rangedFailed = false;
         if (message.ranged) {
           try {
             const reader = await PdfUrlRangeReader.create(message.url, {
@@ -148,6 +157,7 @@ self.onmessage = async (event) => {
             // No Range support, no CORS, encryption or a damaged xref: fall
             // back to the streaming whole-file loader.
             console.warn('ranged URL open failed, streaming the whole file:', error);
+            rangedFailed = true;
           }
         }
         const loader = new PdfStreamLoader();
@@ -158,7 +168,7 @@ self.onmessage = async (event) => {
         const document = loader.finish({
           password: message.password,
           editing: message.editing,
-          lazy: message.lazy,
+          lazy: message.lazy && !rangedFailed,
         });
         documents.set(message.id, document);
         self.postMessage(readyMessage(message.id, document));
@@ -260,6 +270,32 @@ self.onmessage = async (event) => {
           !!message.incremental,
         );
         self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }
+      case 'release': {
+        const document = documents.get(message.id);
+        for (const page of message.pages || []) {
+          const key = `${message.id}:${page}`;
+          const canvas = canvases.get(key);
+          if (canvas) {
+            canvas.width = 0;
+            canvas.height = 0;
+            canvases.delete(key);
+          }
+          if (document) document.forget_page(page);
+        }
+        break;
+      }
+      case 'close': {
+        documents.delete(message.id);
+        const prefix = `${message.id}:`;
+        for (const [key, canvas] of canvases) {
+          if (key.startsWith(prefix)) {
+            canvas.width = 0;
+            canvas.height = 0;
+            canvases.delete(key);
+          }
+        }
         break;
       }
       case 'invalidate': {

@@ -2,7 +2,10 @@
 //
 // The worker owns the wasm document; this page owns layout, lazy page
 // rendering, the DOM text layer, links, thumbnails, outline and search.
-// Each page gets its own OffscreenCanvas transferred once per zoom level.
+// Only the pages near the viewport keep a bitmap, display list and text layer
+// (RENDER_WINDOW); thumbnails have their own bounded cache (THUMB_RETENTION).
+// A released page gets a fresh placeholder canvas and is re-rendered on
+// return.
 
 import { buildTextLayer } from './text-layer.js';
 
@@ -11,6 +14,12 @@ const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 6;
 const BASE_DPI = 96;
 const DPR = Math.max(1, window.devicePixelRatio || 1);
+// Pages kept rendered around the viewport.  Each page holds a full-page
+// OffscreenCanvas bitmap, a display list and a DOM text layer, so the working
+// set must not grow with the document.  Outline data is small and stored once;
+// thumbnails have their own bounded cache below.
+const RENDER_WINDOW = 10;
+const THUMB_RETENTION = 64;
 
 const statusEl = document.getElementById('status');
 const pagesEl = document.getElementById('pages');
@@ -30,6 +39,10 @@ const state = {
   sizes: [],
   rendered: new Set(),
   pending: new Set(),
+  visiblePages: new Set(),
+  drawnThumbs: [],
+  printing: false,
+  trimScheduled: false,
   pageEls: [],
   thumbEls: [],
   labels: [],
@@ -139,6 +152,8 @@ function onReady(message) {
   zoomEl.textContent = '100%';
   state.rendered.clear();
   state.pending.clear();
+  state.visiblePages.clear();
+  state.drawnThumbs = [];
   state.waiters.clear();
   state.formFields = [];
   state.assignments.clear();
@@ -163,9 +178,20 @@ function pageLabel(page) {
 }
 
 function buildPages() {
+  // A zoom/rotate rebuild creates fresh page canvases; drop the old bitmaps
+  // and caches instead of keeping a second window alive.
+  const stale = [];
+  for (let page = 1; page <= state.pageEls.length; page += 1) {
+    if (state.pageEls[page - 1].rendered) stale.push(page);
+  }
+  if (stale.length) {
+    post({ type: 'release', id: state.docId, pages: stale });
+  }
   state.renderGeneration += 1;
   state.rendered.clear();
   state.pending.clear();
+  state.visiblePages.clear();
+  state.drawnThumbs = [];
   state.waiters.clear();
   pagesEl.replaceChildren();
   thumbsEl.replaceChildren();
@@ -175,19 +201,25 @@ function buildPages() {
   const pageObserver = new IntersectionObserver(
     (entries) => {
       for (const entry of entries) {
+        const page = Number(entry.target.dataset.page);
         if (entry.isIntersecting) {
-          ensureRendered(Number(entry.target.dataset.page), generation);
+          state.visiblePages.add(page);
+          ensureRendered(page, generation);
+        } else {
+          state.visiblePages.delete(page);
         }
       }
+      scheduleTrim();
     },
-    { root: scroller, rootMargin: '400px 0px' },
+    { root: scroller, rootMargin: '300px 0px' },
   );
   const thumbObserver = new IntersectionObserver(
     (entries) => {
       for (const entry of entries) {
         if (entry.isIntersecting) {
+          // Keep observing: an evicted thumbnail is requested again when the
+          // user scrolls back to it.
           requestThumbnail(Number(entry.target.dataset.page));
-          thumbObserver.unobserve(entry.target);
         }
       }
     },
@@ -330,13 +362,116 @@ function onPageDone(message) {
   const entry = state.pageEls[message.page - 1];
   if (!entry) return;
   entry.rendered = true;
+  state.rendered.add(message.page);
+  entry.pageEl.dataset.rendered = '1';
   entry.pageEl.classList.remove('loading');
   setStatus(`page ${message.page} of ${state.pages} — ${Math.round(state.zoom * 100)}%`);
+  scheduleTrim();
+}
+
+function scheduleTrim() {
+  if (state.trimScheduled) return;
+  state.trimScheduled = true;
+  requestAnimationFrame(() => {
+    state.trimScheduled = false;
+    trimPageWindow();
+  });
+}
+
+function releasePage(page) {
+  const entry = state.pageEls[page - 1];
+  if (!entry || !entry.rendered) return false;
+  entry.rendered = false;
+  entry.pageEl.classList.add('loading');
+  delete entry.pageEl.dataset.rendered;
+  // The text layer and link layer are per-page DOM; dropping them keeps the
+  // working set bounded together with the bitmap.
+  entry.textLayer.replaceChildren();
+  entry.linkLayer.replaceChildren();
+  for (const hit of entry.pageEl.querySelectorAll('.search-hit')) hit.remove();
+  // Replace the transferred canvas with an empty placeholder: the worker
+  // drops the OffscreenCanvas, and re-rendering transfers this fresh element.
+  // A zero-sized bitmap here costs nothing; the worker sizes it when drawing.
+  const canvas = document.createElement('canvas');
+  canvas.width = 0;
+  canvas.height = 0;
+  canvas.style.cssText = entry.canvas.style.cssText;
+  canvas.setAttribute('aria-hidden', 'true');
+  entry.canvas.replaceWith(canvas);
+  entry.canvas = canvas;
+  state.rendered.delete(page);
+  return true;
+}
+
+/// Keeps at most RENDER_WINDOW pages rendered around the viewport.  Visible
+/// and in-flight pages are never released; everything else drops its bitmap
+/// (in the worker), display list and text layer.
+function trimPageWindow() {
+  if (state.printing) return;
+  const keep = new Set(state.visiblePages);
+  for (const page of state.pending) keep.add(page);
+  if (keep.size === 0) return;
+  let lo = Number.POSITIVE_INFINITY;
+  let hi = 0;
+  for (const page of keep) {
+    lo = Math.min(lo, page);
+    hi = Math.max(hi, page);
+  }
+  while (keep.size < RENDER_WINDOW) {
+    let grown = false;
+    if (lo > 1 && keep.size < RENDER_WINDOW) {
+      keep.add((lo -= 1));
+      grown = true;
+    }
+    if (hi < state.pages && keep.size < RENDER_WINDOW) {
+      keep.add((hi += 1));
+      grown = true;
+    }
+    if (!grown) break;
+  }
+  const released = [];
+  for (let page = 1; page <= state.pages; page += 1) {
+    const entry = state.pageEls[page - 1];
+    if (entry?.rendered && !keep.has(page) && releasePage(page)) {
+      released.push(page);
+    }
+  }
+  if (released.length) {
+    post({ type: 'release', id: state.docId, pages: released });
+  }
+}
+
+function trimThumbnails() {
+  if (state.drawnThumbs.length <= THUMB_RETENTION) return;
+  const aside = thumbsEl.closest('aside');
+  const view = aside?.getBoundingClientRect();
+  for (
+    let index = 0;
+    index < state.drawnThumbs.length && state.drawnThumbs.length > THUMB_RETENTION;
+
+  ) {
+    const page = state.drawnThumbs[index];
+    const entry = state.thumbEls[page - 1];
+    const rect = entry?.thumb.getBoundingClientRect();
+    const visible = !view || (rect && rect.bottom > view.top && rect.top < view.bottom);
+    if (!entry || visible) {
+      index += 1;
+      continue;
+    }
+    state.drawnThumbs.splice(index, 1);
+    entry.canvas.width = 0;
+    entry.canvas.height = 0;
+    entry.drawn = false;
+    entry.requested = false;
+    delete entry.thumb.dataset.drawn;
+  }
 }
 
 function onPageText(message) {
   const entry = state.pageEls[message.page - 1];
-  if (!entry) return;
+  // A page that was released while this response was in flight must not
+  // rebuild its text layer.
+  if (!entry || (!entry.rendered && !state.pending.has(message.page))) return;
   entry.pointWidth = message.width;
   entry.pointHeight = message.height;
   buildTextLayer(entry.textLayer, entry.canvas, message.lines, message.width, message.height);
@@ -344,7 +479,7 @@ function onPageText(message) {
 
 function onPageLinks(message) {
   const entry = state.pageEls[message.page - 1];
-  if (!entry) return;
+  if (!entry || (!entry.rendered && !state.pending.has(message.page))) return;
   const pageWidth = entry.canvas.clientWidth || 1;
   const pageHeight = entry.canvas.clientHeight || 1;
   // Link rects are in display points; the page's point size comes from the
@@ -425,6 +560,8 @@ function onThumbnail(message) {
   context.putImageData(new ImageData(pixels, message.width, message.height), 0, 0);
   entry.drawn = true;
   entry.thumb.dataset.drawn = '1';
+  state.drawnThumbs.push(message.page);
+  trimThumbnails();
 }
 
 function attachForms() {
@@ -649,7 +786,17 @@ function onWatchdog() {
   reopenSource();
 }
 
+function closeCurrentDocument() {
+  if (state.docId) {
+    post({ type: 'close', id: state.docId });
+  }
+  state.visiblePages.clear();
+  state.drawnThumbs = [];
+  state.printing = false;
+}
+
 function openFile(file, { reset = true } = {}) {
+  closeCurrentDocument();
   state.docId += 1;
   state.source = { kind: 'file', file };
   if (reset) state.restarts = 0;
@@ -662,6 +809,7 @@ function openFile(file, { reset = true } = {}) {
 }
 
 function openUrl(url, { reset = true } = {}) {
+  closeCurrentDocument();
   state.docId += 1;
   state.source = { kind: 'url', url };
   if (reset) state.restarts = 0;
@@ -704,14 +852,22 @@ document.getElementById('save').addEventListener('click', () => {
 document.getElementById('print').addEventListener('click', async () => {
   if (!state.pages) return;
   try {
+    // Print needs every page rendered at once; the normal page window is
+    // restored afterwards.
+    state.printing = true;
     await renderAllPages();
     setStatus('printing...');
     window.print();
     setStatus(`${state.pages} page(s) at ${Math.round(state.zoom * 100)}%`);
   } catch (error) {
     setStatus(`print failed: ${error}`);
+  } finally {
+    state.printing = false;
+    scheduleTrim();
   }
 });
+
+scroller.addEventListener('scroll', scheduleTrim, { passive: true });
 
 searchEl.addEventListener('keydown', (event) => {
   if (event.key !== 'Enter') return;

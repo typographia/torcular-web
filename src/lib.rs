@@ -1533,6 +1533,14 @@ impl TorcularDocument {
         self.invalidate_impl(page).map_err(js_error)
     }
 
+    /// Releases the display list and full-page raster of a page without
+    /// changing its damage token.  The viewer calls this for pages that
+    /// scrolled out of its bounded render window; rendering it again rebuilds
+    /// the same display list from the document.
+    pub fn forget_page(&mut self, page: u32) -> Result<(), JsValue> {
+        self.forget_page_impl(page).map_err(js_error)
+    }
+
     /// Small page preview for a thumbnail sidebar or page picker:
     /// `{width, height, data: Uint8Array}` with straight-alpha RGBA.
     /// `max_width` is clamped to 16..=1024 device pixels; the page keeps its
@@ -1615,6 +1623,19 @@ impl TorcularDocument {
         let page_index = self.page_info(page)?.index;
         self.versions[(page_index - 1) as usize] =
             self.versions[(page_index - 1) as usize].wrapping_add(1);
+        self.cache.retain(|cache| cache.page != page_index);
+        if self
+            .raster
+            .as_ref()
+            .is_some_and(|raster| raster.page == page_index)
+        {
+            self.raster = None;
+        }
+        Ok(())
+    }
+
+    fn forget_page_impl(&mut self, page: u32) -> Result<(), String> {
+        let page_index = self.page_info(page)?.index;
         self.cache.retain(|cache| cache.page != page_index);
         if self
             .raster
@@ -2865,6 +2886,23 @@ mod tests {
         assert!(!saved.is_empty());
         let reloaded = TorcularDocument::open(&saved).unwrap();
         assert_eq!(reloaded.page_count(), 1);
+    }
+
+    #[test]
+    fn forgetting_a_page_releases_its_caches_and_rebuilds() {
+        let mut document = TorcularDocument::open(&sample_pdf()).unwrap();
+        document.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        assert!(document.raster_cached());
+        assert!(!document.cache.is_empty());
+        document.forget_page(1).unwrap();
+        assert!(!document.raster_cached());
+        assert!(document.cache.is_empty());
+        // Re-rendering after a release rebuilds the display list and bumps
+        // the damage token exactly once, like any other cache miss.
+        let version = document.page_version_impl(1).unwrap();
+        document.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        assert_eq!(document.page_version_impl(1).unwrap(), version + 1);
+        assert!(document.raster_cached());
     }
 
     #[test]
