@@ -203,6 +203,8 @@ function buildPages() {
     pageEl.className = 'page loading';
     pageEl.dataset.page = String(page);
     pageEl.dataset.label = `page ${page}`;
+    pageEl.setAttribute('role', 'document');
+    pageEl.setAttribute('aria-label', `page ${page} of ${state.pages}`);
     pageEl.style.width = `${quarter ? cssHeight : cssWidth}px`;
     pageEl.style.height = `${quarter ? cssWidth : cssHeight}px`;
 
@@ -223,6 +225,7 @@ function buildPages() {
     canvas.height = height;
     canvas.style.width = `${cssWidth}px`;
     canvas.style.height = `${cssHeight}px`;
+    canvas.setAttribute('aria-hidden', 'true');
     inner.appendChild(canvas);
 
     const textLayer = document.createElement('div');
@@ -244,6 +247,15 @@ function buildPages() {
     const thumb = document.createElement('div');
     thumb.className = 'thumb';
     thumb.dataset.page = String(page);
+    thumb.setAttribute('role', 'button');
+    thumb.setAttribute('tabindex', '0');
+    thumb.setAttribute('aria-label', `go to page ${page}`);
+    thumb.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        scrollToPage(page);
+      }
+    });
     const thumbCanvas = document.createElement('canvas');
     const label = document.createElement('span');
     label.textContent = pageLabel(page);

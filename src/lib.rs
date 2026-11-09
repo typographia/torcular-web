@@ -17,6 +17,7 @@ use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::Clamped;
 
+use torcular_content::structure::{document_structure, StructureElement, StructureKid};
 use torcular_content::{
     document_annotations, document_attachments, document_form_fields, document_info,
     document_links, document_metadata, document_outlines, document_page_labels, FontSearch,
@@ -408,6 +409,62 @@ fn display_point(info: &PageInfo, x: i64, y: i64) -> (f64, f64) {
         180 => (right - x, y - bottom),
         270 => (top - y, right - x),
         _ => (x - left, top - y),
+    }
+}
+
+fn structure_page_number(page: Option<torcular_syntax::ObjectId>, pages: &[PageInfo]) -> JsValue {
+    page.and_then(|id| pages.iter().find(|info| info.object_id == id))
+        .map_or(JsValue::NULL, |info| {
+            JsValue::from_f64(f64::from(info.index))
+        })
+}
+
+fn structure_element_to_js(element: &StructureElement, pages: &[PageInfo]) -> JsValue {
+    let object = js_sys::Object::new();
+    set_property(&object, "type", &JsValue::from_str("element"));
+    set_property(
+        &object,
+        "structureType",
+        &JsValue::from_str(&element.structure_type),
+    );
+    set_optional_string(&object, "title", element.title.as_deref());
+    set_optional_string(&object, "language", element.language.as_deref());
+    set_optional_string(&object, "altText", element.alt_text.as_deref());
+    set_optional_string(&object, "actualText", element.actual_text.as_deref());
+    set_property(
+        &object,
+        "mcid",
+        &element
+            .mcid
+            .map_or(JsValue::NULL, |mcid| JsValue::from_f64(f64::from(mcid))),
+    );
+    set_property(&object, "page", &structure_page_number(element.page, pages));
+    let kids = js_sys::Array::new();
+    for kid in &element.kids {
+        kids.push(&structure_kid_to_js(kid, pages));
+    }
+    set_property(&object, "kids", &kids);
+    object.into()
+}
+
+fn structure_kid_to_js(kid: &StructureKid, pages: &[PageInfo]) -> JsValue {
+    match kid {
+        StructureKid::Element(element) => structure_element_to_js(element, pages),
+        StructureKid::MarkedContent { page, mcid } => {
+            let object = js_sys::Object::new();
+            set_property(&object, "type", &JsValue::from_str("markedContent"));
+            set_property(&object, "mcid", &JsValue::from_f64(f64::from(*mcid)));
+            set_property(&object, "page", &structure_page_number(*page, pages));
+            object.into()
+        }
+        StructureKid::ObjectReference { page, object: id } => {
+            let object = js_sys::Object::new();
+            set_property(&object, "type", &JsValue::from_str("objectReference"));
+            set_property(&object, "object", &JsValue::from_f64(f64::from(id.0)));
+            set_property(&object, "generation", &JsValue::from_f64(f64::from(id.1)));
+            set_property(&object, "page", &structure_page_number(*page, pages));
+            object.into()
+        }
     }
 }
 
@@ -992,16 +1049,8 @@ impl TorcularDocument {
                     set_property(&object, "top", &JsValue::from_f64(top));
                     set_property(&object, "width", &JsValue::from_f64(width.max(1.0)));
                     set_property(&object, "height", &JsValue::from_f64(height));
-                    set_property(
-                        &object,
-                        "matchStart",
-                        &JsValue::from_f64(start_chars),
-                    );
-                    set_property(
-                        &object,
-                        "matchLength",
-                        &JsValue::from_f64(match_chars),
-                    );
+                    set_property(&object, "matchStart", &JsValue::from_f64(start_chars));
+                    set_property(&object, "matchLength", &JsValue::from_f64(match_chars));
                     array.push(&object);
                 }
             }
@@ -1129,6 +1178,33 @@ impl TorcularDocument {
             array.push(&object);
         }
         array
+    }
+
+    /// Tagged-PDF structure tree, when present: `{kids, roleMap}`.  Elements
+    /// carry role, title, language, alt/actual text, page, mcid and nested
+    /// kids; marked-content and object references are leaves.  This is the
+    /// data a viewer needs for an accessibility tree or reading-order UI.
+    pub fn structure(&self) -> JsValue {
+        let lazy_document = self.lazy.as_ref().and_then(|lazy| {
+            lazy.catalog_document(&self.document, b"StructTreeRoot", &[])
+                .ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        let Some(tree) = document_structure(document) else {
+            return JsValue::NULL;
+        };
+        let object = js_sys::Object::new();
+        let kids = js_sys::Array::new();
+        for kid in &tree.kids {
+            kids.push(&structure_kid_to_js(kid, &self.pages));
+        }
+        set_property(&object, "kids", &kids);
+        let roles = js_sys::Object::new();
+        for (custom, standard) in &tree.role_map {
+            set_property(&roles, custom, &JsValue::from_str(standard));
+        }
+        set_property(&object, "roleMap", &roles);
+        object.into()
     }
 
     /// AcroForm fields as plain objects: `{name, fieldType, value,

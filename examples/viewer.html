@@ -140,24 +140,24 @@
   <body>
     <header>
       <h1>Torcular viewer</h1>
-      <input id="file" type="file" accept="application/pdf" />
-      <button id="zoom-out" type="button" title="Zoom out">&minus;</button>
+      <input id="file" type="file" accept="application/pdf" aria-label="Open a PDF" />
+      <button id="zoom-out" type="button" title="Zoom out" aria-label="Zoom out">&minus;</button>
       <span id="zoom">100%</span>
-      <button id="zoom-in" type="button" title="Zoom in">+</button>
+      <button id="zoom-in" type="button" title="Zoom in" aria-label="Zoom in">+</button>
       <button id="print" type="button">Print</button>
       <button id="save" type="button">Save</button>
       <button id="rotate" type="button" title="Rotate view">Rotate</button>
       <span class="spacer"></span>
-      <span id="status">choose a PDF</span>
+      <span id="status" role="status" aria-live="polite">choose a PDF</span>
     </header>
     <div class="app">
-      <aside>
+      <aside aria-label="Document navigation">
         <h2>Pages</h2>
         <div id="thumbs"></div>
         <h2>Outline</h2>
         <div id="outline"></div>
         <h2>Search</h2>
-        <input id="search" type="search" placeholder="find in document" />
+        <input id="search" type="search" placeholder="find in document" aria-label="Find in document" />
         <div id="results"></div>
         <p class="hint">Drag to select text. Ctrl/Cmd+C copies.</p>
       </aside>
