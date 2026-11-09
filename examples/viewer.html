@@ -106,6 +106,15 @@
         background: repeating-linear-gradient(45deg, #fafbfc, #fafbfc 12px, #f2f4f6 12px, #f2f4f6 24px);
       }
       .hint { color: #66707c; font-size: 0.78rem; padding: 0.4rem 0; }
+      @media print {
+        header, aside { display: none !important; }
+        body { background: #fff; height: auto; }
+        .app { display: block; }
+        main { overflow: visible; padding: 0; }
+        #pages { display: block; }
+        .page { box-shadow: none; margin: 0 auto; break-after: page; page-break-after: always; }
+        .page .link-layer, .page .search-hit { display: none; }
+      }
     </style>
   </head>
   <body>
@@ -115,6 +124,7 @@
       <button id="zoom-out" type="button" title="Zoom out">&minus;</button>
       <span id="zoom">100%</span>
       <button id="zoom-in" type="button" title="Zoom in">+</button>
+      <button id="print" type="button">Print</button>
       <span class="spacer"></span>
       <span id="status">choose a PDF</span>
     </header>

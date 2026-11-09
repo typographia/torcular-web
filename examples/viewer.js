@@ -34,6 +34,7 @@ const state = {
   thumbEls: [],
   labels: [],
   renderGeneration: 0,
+  waiters: new Map(),
 };
 
 function setStatus(text) {
@@ -120,6 +121,7 @@ function onReady(message) {
   zoomEl.textContent = '100%';
   state.rendered.clear();
   state.pending.clear();
+  state.waiters.clear();
   pagesEl.replaceChildren();
   thumbsEl.replaceChildren();
   state.pageEls = [];
@@ -142,6 +144,7 @@ function buildPages() {
   state.renderGeneration += 1;
   state.rendered.clear();
   state.pending.clear();
+  state.waiters.clear();
   pagesEl.replaceChildren();
   thumbsEl.replaceChildren();
   state.pageEls = [];
@@ -262,6 +265,11 @@ function ensureRendered(page, generation) {
 
 function onPageDone(message) {
   state.pending.delete(message.page);
+  const waiters = state.waiters.get(message.page);
+  if (waiters) {
+    state.waiters.delete(message.page);
+    for (const resolve of waiters) resolve();
+  }
   const entry = state.pageEls[message.page - 1];
   if (!entry) return;
   entry.rendered = true;
@@ -309,6 +317,37 @@ function onPageLinks(message) {
       anchor.addEventListener('click', (event) => event.preventDefault());
     }
     entry.linkLayer.appendChild(anchor);
+  }
+}
+
+function waitForPage(page, generation) {
+  const entry = state.pageEls[page - 1];
+  if (entry?.rendered) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const waiters = state.waiters.get(page) || [];
+    const timer = setTimeout(() => {
+      const list = state.waiters.get(page) || [];
+      state.waiters.set(page, list.filter((waiter) => waiter !== done));
+      reject(new Error(`page ${page} did not render`));
+    }, 30000);
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    waiters.push(done);
+    state.waiters.set(page, waiters);
+    ensureRendered(page, generation);
+  });
+}
+
+async function renderAllPages() {
+  const generation = state.renderGeneration;
+  for (let page = 1; page <= state.pages; page += 1) {
+    await waitForPage(page, generation);
+    if ((page & 3) === 0 || page === state.pages) {
+      setStatus(`preparing print: ${page}/${state.pages}`);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   }
 }
 
@@ -418,6 +457,17 @@ document.getElementById('file').addEventListener('change', (event) => {
 
 document.getElementById('zoom-in').addEventListener('click', () => setZoom(state.zoom * ZOOM_STEP));
 document.getElementById('zoom-out').addEventListener('click', () => setZoom(state.zoom / ZOOM_STEP));
+document.getElementById('print').addEventListener('click', async () => {
+  if (!state.pages) return;
+  try {
+    await renderAllPages();
+    setStatus('printing...');
+    window.print();
+    setStatus(`${state.pages} page(s) at ${Math.round(state.zoom * 100)}%`);
+  } catch (error) {
+    setStatus(`print failed: ${error}`);
+  }
+});
 
 searchEl.addEventListener('keydown', (event) => {
   if (event.key !== 'Enter') return;
