@@ -17,9 +17,9 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::Clamped;
 
 use torcular_content::{
-    document_attachments, document_form_fields, document_info, document_links, document_metadata,
-    document_outlines, document_page_labels, FontSearch, HostFont, Interpreter, LinkTarget,
-    OutlineItem, PageInfo,
+    document_annotations, document_attachments, document_form_fields, document_info,
+    document_links, document_metadata, document_outlines, document_page_labels, FontSearch,
+    HostFont, Interpreter, LinkTarget, OutlineItem, PageInfo,
 };
 use torcular_js as js;
 use torcular_render::{render, render_tile, DisplayList, Viewport};
@@ -283,6 +283,22 @@ fn link_target_to_js(target: &LinkTarget) -> JsValue {
         }
     }
     object.into()
+}
+
+fn display_point(info: &PageInfo, x: i64, y: i64) -> (f64, f64) {
+    let crop = &info.page_box.crop;
+    let left = crop.left as f64 / 1_000_000.0;
+    let bottom = crop.bottom as f64 / 1_000_000.0;
+    let right = crop.right as f64 / 1_000_000.0;
+    let top = crop.top as f64 / 1_000_000.0;
+    let x = x as f64 / 1_000_000.0;
+    let y = y as f64 / 1_000_000.0;
+    match info.page_box.rotate.rem_euclid(360) {
+        90 => (y - bottom, x - left),
+        180 => (right - x, y - bottom),
+        270 => (top - y, right - x),
+        _ => (x - left, top - y),
+    }
 }
 
 /// Maps a PDF user-space rectangle to display space in points
@@ -811,6 +827,76 @@ impl TorcularDocument {
                 "modificationDate",
                 attachment.modification_date.as_deref(),
             );
+            array.push(&object);
+        }
+        array
+    }
+
+    /// Page annotations as data: `{page, subtype, rect, quadPoints, contents,
+    /// author, name, flags, color, uri, modificationDate}`.  `rect` and
+    /// `quadPoints` are display-space points (top-left origin, `/Rotate`
+    /// applied).  Appearance streams are already painted by `render_tile`.
+    pub fn annotations(&self, page: Option<u32>) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        for annotation in document_annotations(&self.document) {
+            if page.is_some_and(|page| page != annotation.page) {
+                continue;
+            }
+            let Some(info) = self.pages.iter().find(|info| info.index == annotation.page) else {
+                continue;
+            };
+            let object = js_sys::Object::new();
+            set_property(
+                &object,
+                "page",
+                &JsValue::from_f64(f64::from(annotation.page)),
+            );
+            set_property(&object, "subtype", &JsValue::from_str(&annotation.subtype));
+            set_optional_string(&object, "contents", annotation.contents.as_deref());
+            set_optional_string(&object, "author", annotation.author.as_deref());
+            set_optional_string(&object, "name", annotation.name.as_deref());
+            set_optional_string(&object, "uri", annotation.uri.as_deref());
+            set_optional_string(
+                &object,
+                "modificationDate",
+                annotation.modification_date.as_deref(),
+            );
+            set_property(
+                &object,
+                "flags",
+                &JsValue::from_f64(f64::from(annotation.flags)),
+            );
+            match annotation.color {
+                Some([r, g, b]) => {
+                    let color = js_sys::Array::new();
+                    color.push(&JsValue::from_f64(f64::from(r)));
+                    color.push(&JsValue::from_f64(f64::from(g)));
+                    color.push(&JsValue::from_f64(f64::from(b)));
+                    set_property(&object, "color", &color);
+                }
+                None => set_property(&object, "color", &JsValue::NULL),
+            }
+            match annotation.rect {
+                Some(rect) => {
+                    let (left, top, width, height) = display_rect(info, rect);
+                    let rect_object = js_sys::Object::new();
+                    set_property(&rect_object, "left", &JsValue::from_f64(left));
+                    set_property(&rect_object, "top", &JsValue::from_f64(top));
+                    set_property(&rect_object, "width", &JsValue::from_f64(width));
+                    set_property(&rect_object, "height", &JsValue::from_f64(height));
+                    set_property(&object, "rect", &rect_object);
+                }
+                None => set_property(&object, "rect", &JsValue::NULL),
+            }
+            let quads = js_sys::Array::new();
+            for [x, y] in &annotation.quad_points {
+                let (x, y) = display_point(info, *x, *y);
+                let pair = js_sys::Array::new();
+                pair.push(&JsValue::from_f64(x));
+                pair.push(&JsValue::from_f64(y));
+                quads.push(&pair);
+            }
+            set_property(&object, "quadPoints", &quads);
             array.push(&object);
         }
         array
