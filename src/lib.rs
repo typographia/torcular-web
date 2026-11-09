@@ -24,6 +24,7 @@ use torcular_content::{
 use torcular_js as js;
 use torcular_render::{render, render_tile, DisplayList, Viewport};
 use torcular_syntax::{lopdf::Document, PdfFile};
+use torcular_write::formfill::{write_with_filled_form, FieldValue};
 
 /// Host-delegated JavaScript provider for the browser.
 ///
@@ -147,6 +148,9 @@ const MAX_TILE: u32 = 4096;
 #[wasm_bindgen]
 pub struct TorcularDocument {
     document: Document,
+    /// Original bytes, kept only by `open_for_editing` (form fill/save needs
+    /// the source revision for an incremental update).
+    source: Option<PdfFile>,
     pages: Vec<PageInfo>,
     cache: Option<DisplayCache>,
     raster: Option<RasterCache>,
@@ -282,7 +286,16 @@ impl TorcularDocument {
     pub fn open(bytes: &[u8]) -> Result<TorcularDocument, JsValue> {
         let file = PdfFile::from_bytes(bytes.to_vec());
         let document = file.document().map_err(js_error)?;
-        Self::from_document(document).map_err(js_error)
+        Self::from_document(document, None).map_err(js_error)
+    }
+
+    /// Like `open`, but keeps the original bytes so form values can be
+    /// written back with `save_with_form_values`.  Costs one copy of the
+    /// file in wasm memory; use plain `open` for read-only viewing.
+    pub fn open_for_editing(bytes: &[u8]) -> Result<TorcularDocument, JsValue> {
+        let file = PdfFile::from_bytes(bytes.to_vec());
+        let document = file.document().map_err(js_error)?;
+        Self::from_document(document, Some(file)).map_err(js_error)
     }
 
     /// Parses a password-protected PDF with the user or owner password.
@@ -295,14 +308,69 @@ impl TorcularDocument {
         let document = file
             .document_with_password(Some(password))
             .map_err(js_error)?;
-        Self::from_document(document).map_err(js_error)
+        Self::from_document(document, None).map_err(js_error)
     }
 
-    fn from_document(document: Document) -> Result<Self, String> {
+    /// `open_for_editing` for a password-protected document.
+    pub fn open_for_editing_with_password(
+        bytes: &[u8],
+        password: &str,
+    ) -> Result<TorcularDocument, JsValue> {
+        let file = PdfFile::from_bytes(bytes.to_vec());
+        let document = file
+            .document_with_password(Some(password))
+            .map_err(js_error)?;
+        Self::from_document(document, Some(file)).map_err(js_error)
+    }
+
+    /// Writes the document with the given `{name, value}` assignments, new
+    /// widget appearances, and optionally flattens it.  `incremental`
+    /// appends a revision instead of rewriting the whole file.  Requires
+    /// `open_for_editing`/`open_for_editing_with_password`; returns the PDF
+    /// bytes for download or storage.
+    pub fn save_with_form_values(
+        &self,
+        assignments: js_sys::Array,
+        flatten: bool,
+        incremental: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let mut values = Vec::with_capacity(assignments.length() as usize);
+        for index in 0..assignments.length() {
+            let item = assignments.get(index);
+            let name = js_sys::Reflect::get(&item, &JsValue::from_str("name"))
+                .ok()
+                .and_then(|value| value.as_string())
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| js_error(format!("assignment {index}: missing name")))?;
+            let value = js_sys::Reflect::get(&item, &JsValue::from_str("value"))
+                .ok()
+                .and_then(|value| value.as_string())
+                .ok_or_else(|| js_error(format!("assignment {index}: missing value")))?;
+            values.push(FieldValue { name, value });
+        }
+        self.save_with_values_impl(&values, flatten, incremental)
+            .map_err(js_error)
+    }
+
+    fn save_with_values_impl(
+        &self,
+        values: &[FieldValue],
+        flatten: bool,
+        incremental: bool,
+    ) -> Result<Vec<u8>, String> {
+        let source = self.source.as_ref().ok_or_else(|| {
+            "document was opened read-only; use open_for_editing to save".to_string()
+        })?;
+        write_with_filled_form(source, values, flatten, incremental)
+            .map_err(|error| error.to_string())
+    }
+
+    fn from_document(document: Document, source: Option<PdfFile>) -> Result<Self, String> {
         let info = document_info(&document).map_err(|error| error.to_string())?;
         let count = info.pages.len();
         Ok(Self {
             document,
+            source,
             pages: info.pages,
             cache: None,
             raster: None,
@@ -1179,7 +1247,9 @@ pub fn render_page_to_canvas(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use torcular_syntax::lopdf::{dictionary, Document as LopdfDocument, Object, Stream};
+    use torcular_syntax::lopdf::{
+        dictionary, Document as LopdfDocument, Object, Stream, StringFormat,
+    };
 
     fn sample_pdf() -> Vec<u8> {
         let mut document = LopdfDocument::new();
@@ -1204,6 +1274,74 @@ mod tests {
         let catalog_id = document.add_object(dictionary! {
             "Type" => "Catalog",
             "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// One page with a single text AcroForm field named `name`.
+    fn form_pdf() -> Vec<u8> {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let dr_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
+        });
+        let field_id = document.new_object_id();
+        let content_id =
+            document.add_object(Stream::new(dictionary! {}, b"0 0 400 300 re S".to_vec()));
+        document.objects.insert(
+            field_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "FT" => "Tx",
+                "T" => Object::String(b"name".to_vec(), StringFormat::Literal),
+                "Rect" => vec![
+                    Object::Integer(50),
+                    Object::Integer(200),
+                    Object::Integer(250),
+                    Object::Integer(230),
+                ],
+                "P" => Object::Reference(page_id),
+            }),
+        );
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => vec![Object::Reference(field_id)],
+            "DA" => Object::String(b"/Helv 10 Tf 0 g".to_vec(), StringFormat::Literal),
+            "DR" => Object::Reference(dr_id),
+        });
+        document.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(pages_id),
+                "Contents" => Object::Reference(content_id),
+                "Annots" => vec![Object::Reference(field_id)],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
+                },
+            }),
+        );
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+            "AcroForm" => Object::Reference(acroform_id),
         });
         document.trailer.set("Root", catalog_id);
         let mut bytes = Vec::new();
@@ -1433,6 +1571,41 @@ mod tests {
         let viewport = Viewport::from_page_box(&info.page_box, 72.0);
         let pixmap = render(&display_list, &viewport).unwrap();
         assert_eq!(stitched, straight_alpha(pixmap.data()));
+    }
+
+    #[test]
+    fn form_values_round_trip_through_save() {
+        let bytes = form_pdf();
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let saved = editing
+            .save_with_values_impl(
+                &[FieldValue {
+                    name: "name".to_string(),
+                    value: "hello".to_string(),
+                }],
+                false,
+                false,
+            )
+            .expect("fills and saves");
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let fields = torcular_content::document_form_fields(&reloaded.document);
+        let field = fields.iter().find(|field| field.name == "name").unwrap();
+        assert_eq!(field.value.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn editing_open_saves_and_read_only_open_refuses() {
+        let bytes = sample_pdf();
+        let read_only = TorcularDocument::open(&bytes).unwrap();
+        assert!(read_only.save_with_values_impl(&[], false, false).is_err());
+
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let saved = editing
+            .save_with_values_impl(&[], false, false)
+            .expect("saves");
+        assert!(!saved.is_empty());
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        assert_eq!(reloaded.page_count(), 1);
     }
 
     #[test]
