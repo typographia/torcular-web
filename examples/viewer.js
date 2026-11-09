@@ -191,7 +191,10 @@ function buildPages() {
         }
       }
     },
-    { root: thumbsEl, rootMargin: '200px' },
+    // The aside scrolls, not the grid: rooting at `thumbsEl` would make every
+    // thumbnail "intersect" its own full-height box and force a fetch of every
+    // page at open time (which defeats lazy ranged loading).
+    { root: thumbsEl.closest('aside') ?? scroller, rootMargin: '200px' },
   );
 
   for (let page = 1; page <= state.pages; page += 1) {
@@ -653,7 +656,9 @@ function openFile(file, { reset = true } = {}) {
   state.rendered.clear();
   clearWatchdog();
   setStatus(`opening ${file.name}...`);
-  post({ type: 'open-file', id: state.docId, file, lazy: true });
+  // Prefer true random access; the worker falls back to uploading the whole
+  // file if the bytes are encrypted or the xref cannot be read in ranges.
+  post({ type: 'open-file', id: state.docId, file, lazy: true, ranged: true });
 }
 
 function openUrl(url, { reset = true } = {}) {
@@ -663,7 +668,7 @@ function openUrl(url, { reset = true } = {}) {
   state.rendered.clear();
   clearWatchdog();
   setStatus(`opening ${url}...`);
-  post({ type: 'open-url', id: state.docId, url, lazy: true });
+  post({ type: 'open-url', id: state.docId, url, lazy: true, ranged: true });
 }
 
 document.getElementById('file').addEventListener('change', (event) => {

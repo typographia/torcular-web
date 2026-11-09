@@ -153,11 +153,71 @@ const FULL_RASTER_BUDGET: usize = 48 * 1024 * 1024;
 /// tile size must not be able to request a multi-gigabyte pixmap.
 const MAX_TILE: u32 = 4096;
 
+/// A browser callback `(offset, length) -> Uint8Array` used as the engine's
+/// random-access source.  The callback is synchronous by design: the parser
+/// asks for bytes in the middle of a parse, so a worker hands it sync-XHR or
+/// FileReaderSync results.
+#[cfg(target_arch = "wasm32")]
+struct JsRangeSource {
+    length: usize,
+    read: js_sys::Function,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl std::fmt::Debug for JsRangeSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("JsRangeSource")
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn js_value_message(value: &JsValue) -> String {
+    value
+        .as_string()
+        .or_else(|| {
+            js_sys::Reflect::get(value, &JsValue::from_str("message"))
+                .ok()
+                .and_then(|message| message.as_string())
+        })
+        .unwrap_or_else(|| format!("{value:?}"))
+}
+
+#[cfg(target_arch = "wasm32")]
+impl torcular_syntax::lopdf::RangeSource for JsRangeSource {
+    fn len(&self) -> usize {
+        self.length
+    }
+
+    fn read(&self, offset: usize, length: usize) -> Result<Vec<u8>, String> {
+        let result = self
+            .read
+            .call2(
+                &JsValue::NULL,
+                &JsValue::from_f64(offset as f64),
+                &JsValue::from_f64(length as f64),
+            )
+            .map_err(|error| js_value_message(&error))?;
+        if let Some(bytes) = result.dyn_ref::<js_sys::Uint8Array>() {
+            return Ok(bytes.to_vec());
+        }
+        if let Some(buffer) = result.dyn_ref::<js_sys::ArrayBuffer>() {
+            return Ok(js_sys::Uint8Array::new(buffer).to_vec());
+        }
+        Err(format!(
+            "range callback returned {}; expected a Uint8Array",
+            result.js_typeof().as_string().unwrap_or_default()
+        ))
+    }
+}
+
 /// A lazily loaded document: the catalog, page tree and page dictionaries
 /// live in `TorcularDocument::document`; every other object is fetched from
 /// this reader when a page or metadata call needs it.
 struct LazyReader {
-    reader: Reader<'static>,
+    reader: std::cell::RefCell<Reader<'static>>,
 }
 
 impl LazyReader {
@@ -169,15 +229,33 @@ impl LazyReader {
         seeds: &[torcular_syntax::ObjectId],
         skip: &[&[u8]],
     ) -> Result<Document, String> {
+        self.closure_with_pages(shell, seeds, skip, &HashSet::new())
+    }
+
+    /// Builds the closure but never fetches the page dictionaries in
+    /// `skip_pages`.  A catalog accessor only needs page object *ids* (to map
+    /// a destination), and following a page dictionary would pull in its
+    /// content stream, fonts and images - the whole document for an outline.
+    fn closure_with_pages(
+        &self,
+        shell: &Document,
+        seeds: &[torcular_syntax::ObjectId],
+        skip: &[&[u8]],
+        skip_pages: &HashSet<torcular_syntax::ObjectId>,
+    ) -> Result<Document, String> {
         let mut document = shell.clone();
         let mut queue: Vec<torcular_syntax::ObjectId> = seeds.to_vec();
         let mut visited: HashSet<torcular_syntax::ObjectId> = HashSet::new();
         while let Some(id) = queue.pop() {
+            if skip_pages.contains(&id) {
+                continue;
+            }
             if !visited.insert(id) || visited.len() > 100_000 {
                 continue;
             }
             if !document.objects.contains_key(&id) {
-                match self.reader.get_object(id, &mut HashSet::new()) {
+                let resolved = self.reader.borrow_mut().get_object(id, &mut HashSet::new());
+                match resolved {
                     Ok(object) => match document.objects.entry(id) {
                         std::collections::btree_map::Entry::Vacant(entry) => {
                             entry.insert(object);
@@ -212,18 +290,44 @@ impl LazyReader {
             .get(b"Root")
             .and_then(LopdfObject::as_reference)
             .map_err(|error| error.to_string())?;
-        let mut document = self.closure(shell, &[root], skip)?;
+        // Start from the already-loaded catalog and follow only the requested
+        // key.  Walking the catalog itself would collect /Pages, /Outlines,
+        // /Names and every other indirect entry, turning a metadata query into
+        // a whole-document fetch on a ranged reader.
+        let document = shell.clone();
         let Some(LopdfObject::Dictionary(catalog)) = document.objects.get(&root) else {
             return Ok(document);
         };
-        let seed = catalog
-            .get(key)
-            .ok()
-            .and_then(|value| value.as_reference().ok());
-        if let Some(seed) = seed {
-            document = self.closure(&document, &[seed], skip)?;
+        // A catalog entry may be an indirect object or written in place; an
+        // in-place one stays in the shell dictionary, but the references it
+        // contains still have to be fetched.
+        fn add_seed(value: &LopdfObject, seeds: &mut Vec<torcular_syntax::ObjectId>) {
+            match value {
+                LopdfObject::Reference(id) => seeds.push(*id),
+                LopdfObject::Array(_) | LopdfObject::Dictionary(_) => {
+                    collect_refs(value, &[], seeds);
+                }
+                _ => {}
+            }
         }
-        Ok(document)
+        let mut seeds = Vec::new();
+        if let Ok(value) = catalog.get(key) {
+            add_seed(value, &mut seeds);
+        }
+        // Outlines may name destinations through the catalog's old-style
+        // /Dests dictionary or the /Names /Dests name tree.
+        if key == b"Outlines" {
+            for extra in [b"Dests".as_slice(), b"Names"] {
+                if let Ok(value) = catalog.get(extra) {
+                    add_seed(value, &mut seeds);
+                }
+            }
+        }
+        if seeds.is_empty() {
+            return Ok(document);
+        }
+        let skip_pages: HashSet<_> = document.get_pages().values().copied().collect();
+        self.closure_with_pages(&document, &seeds, skip, &skip_pages)
     }
 }
 
@@ -578,6 +682,34 @@ impl TorcularDocument {
         let reader = Reader::owned_with_options(bytes, options)
             .read_shell()
             .map_err(js_error)?;
+        Self::from_shell_reader(reader)
+    }
+
+    /// Opens a document through a synchronous random-access callback.  The
+    /// callback receives `(offset, length)` and must return a `Uint8Array`
+    /// (or `ArrayBuffer`) of exactly that many bytes.  Only the header, the
+    /// cross-reference tail, the page tree and the objects a page needs are
+    /// requested; the rest of the file is never fetched.
+    ///
+    /// This must run where synchronous reads are allowed (a worker using
+    /// synchronous XMLHttpRequest, FileReaderSync or an in-memory range
+    /// reader).  Encrypted documents are rejected because the shell loader
+    /// cannot authenticate them; fall back to `open_lazy`/`open` there.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = openRanged)]
+    pub fn open_ranged(length: usize, read: js_sys::Function) -> Result<TorcularDocument, JsValue> {
+        let options = LoadOptions {
+            max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
+            ..LoadOptions::default()
+        };
+        let source = JsRangeSource { length, read };
+        let reader = Reader::with_range_source(Box::new(source), options)
+            .read_shell()
+            .map_err(js_error)?;
+        Self::from_shell_reader(reader)
+    }
+
+    fn from_shell_reader(reader: Reader<'static>) -> Result<TorcularDocument, JsValue> {
         let document = reader.document.clone();
         let info = document_info(&document).map_err(|error| js_error(error.to_string()))?;
         let count = info.pages.len();
@@ -588,7 +720,9 @@ impl TorcularDocument {
             cache: Vec::new(),
             raster: None,
             fonts: FontSearch::default(),
-            lazy: Some(LazyReader { reader }),
+            lazy: Some(LazyReader {
+                reader: std::cell::RefCell::new(reader),
+            }),
             versions: vec![0; count],
             renders: 0,
             js_provider: None,
@@ -632,6 +766,17 @@ impl TorcularDocument {
         flatten: bool,
         incremental: bool,
     ) -> Result<Vec<u8>, String> {
+        // A range-loaded document only holds the bytes a page needed; the
+        // rest of its buffer is zeroes, so saving it would produce a corrupt
+        // file.  Editing requires the whole-file (or editing) open paths.
+        if let Some(lazy) = &self.lazy {
+            if lazy.reader.borrow().is_sparse() {
+                return Err(
+                    "document was opened through a range source; reopen it with the full bytes to save"
+                        .to_string(),
+                );
+            }
+        }
         // A lazy document still owns the bytes in its reader; build the
         // PdfFile the writer needs on demand instead of keeping a second
         // whole-file copy for the lifetime of the handle.
@@ -641,7 +786,7 @@ impl TorcularDocument {
             .then(|| {
                 self.lazy
                     .as_ref()
-                    .map(|lazy| PdfFile::from_bytes(lazy.reader.buffer.to_vec()))
+                    .map(|lazy| PdfFile::from_bytes(lazy.reader.borrow().buffer.to_vec()))
             })
             .flatten();
         let source = self.source.as_ref().or(owned.as_ref()).ok_or_else(|| {
@@ -907,10 +1052,10 @@ impl TorcularDocument {
     /// instead.
     pub fn outline(&self) -> js_sys::Array {
         let array = js_sys::Array::new();
-        let lazy_document = self
-            .lazy
-            .as_ref()
-            .and_then(|lazy| lazy.catalog_document(&self.document, b"Outlines", &[]).ok());
+        let lazy_document = self.lazy.as_ref().and_then(|lazy| {
+            lazy.catalog_document(&self.document, b"Outlines", &[b"P", b"EF"])
+                .ok()
+        });
         let document = lazy_document.as_ref().unwrap_or(&self.document);
         if let Ok(items) = document_outlines(document) {
             for item in items {
@@ -1062,7 +1207,7 @@ impl TorcularDocument {
     pub fn page_labels(&self) -> js_sys::Array {
         let array = js_sys::Array::new();
         let lazy_document = self.lazy.as_ref().and_then(|lazy| {
-            lazy.catalog_document(&self.document, b"PageLabels", &[])
+            lazy.catalog_document(&self.document, b"PageLabels", &[b"P"])
                 .ok()
         });
         let document = lazy_document.as_ref().unwrap_or(&self.document);
@@ -1079,7 +1224,7 @@ impl TorcularDocument {
     pub fn attachments(&self) -> js_sys::Array {
         let array = js_sys::Array::new();
         let lazy_document = self.lazy.as_ref().and_then(|lazy| {
-            lazy.catalog_document(&self.document, b"Names", &[b"EF"])
+            lazy.catalog_document(&self.document, b"Names", &[b"EF", b"P"])
                 .ok()
         });
         let document = lazy_document.as_ref().unwrap_or(&self.document);
@@ -2472,6 +2617,188 @@ mod tests {
         let fields = torcular_content::document_form_fields(&reloaded.document);
         let field = fields.iter().find(|field| field.name == "name").unwrap();
         assert_eq!(field.value.as_deref(), Some("lazy"));
+    }
+
+    /// Outlines resolve named destinations through /Names /Dests; the lazy
+    /// closure must fetch that name tree and the page ids, but not the page
+    /// dictionaries (and therefore not their content streams).
+    /// Name trees nest through /Kids; the accessor must fetch those nodes
+    /// while still skipping the embedded file streams themselves.
+    #[test]
+    fn lazy_attachments_walk_nested_name_trees_without_file_bytes() {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let file_stream_id = document.add_object(Stream::new(
+            dictionary! { "Type" => "EmbeddedFile" },
+            b"hello".to_vec(),
+        ));
+        let spec_id = document.add_object(dictionary! {
+            "Type" => "Filespec",
+            "F" => Object::string_literal("a.txt"),
+            "UF" => Object::string_literal("a.txt"),
+            "EF" => dictionary! { "F" => Object::Reference(file_stream_id) },
+        });
+        let leaf_id = document.add_object(dictionary! {
+            "Names" => vec![Object::string_literal("a.txt"), Object::Reference(spec_id)],
+        });
+        let tree_id = document.add_object(dictionary! {
+            "Kids" => vec![Object::Reference(leaf_id)],
+        });
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+            "Names" => dictionary! { "EmbeddedFiles" => Object::Reference(tree_id) },
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let lazy = TorcularDocument::open_lazy(&bytes).unwrap();
+        let lazy_reader = lazy.lazy.as_ref().unwrap();
+        let document = lazy_reader
+            .catalog_document(&lazy.document, b"Names", &[b"EF", b"P"])
+            .unwrap();
+        let attachments = torcular_content::document_attachments(&document);
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].name, "a.txt");
+        assert!(!document.objects.contains_key(&file_stream_id));
+    }
+
+    #[test]
+    fn lazy_outline_resolves_named_destinations_without_page_content() {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 10 10 Td (body) Tj ET".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => Object::Reference(content_id),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let outlines_id = document.new_object_id();
+        let item_id = document.new_object_id();
+        let dests_id = document.new_object_id();
+        document.objects.insert(
+            outlines_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Outlines",
+                "First" => Object::Reference(item_id),
+                "Last" => Object::Reference(item_id),
+            }),
+        );
+        document.objects.insert(
+            item_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal("Chapter"),
+                "Parent" => Object::Reference(outlines_id),
+                "Dest" => Object::string_literal("D1"),
+            }),
+        );
+        document.objects.insert(
+            dests_id,
+            Object::Dictionary(dictionary! {
+                "Names" => vec![
+                    Object::string_literal("D1"),
+                    Object::Array(vec![
+                        Object::Reference(page_id),
+                        Object::Name(b"Fit".to_vec()),
+                    ]),
+                ],
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+            "Outlines" => Object::Reference(outlines_id),
+            "Names" => dictionary! { "Dests" => Object::Reference(dests_id) },
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let lazy = TorcularDocument::open_lazy(&bytes).unwrap();
+        let lazy_reader = lazy.lazy.as_ref().unwrap();
+        let document = lazy_reader
+            .catalog_document(&lazy.document, b"Outlines", &[b"P", b"EF"])
+            .unwrap();
+        let items = torcular_content::document_outlines(&document).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Chapter");
+        assert_eq!(items[0].page, Some(1));
+        assert!(!document.objects.contains_key(&content_id));
+    }
+
+    #[test]
+    fn ranged_shell_renders_like_eager_and_refuses_saving_holes() {
+        use torcular_syntax::lopdf::{LoadOptions, RangeSource, Reader};
+
+        #[derive(Debug)]
+        struct MemoryRange {
+            bytes: Vec<u8>,
+        }
+
+        impl RangeSource for MemoryRange {
+            fn len(&self) -> usize {
+                self.bytes.len()
+            }
+
+            fn read(&self, offset: usize, len: usize) -> Result<Vec<u8>, String> {
+                self.bytes
+                    .get(offset..offset + len)
+                    .map(<[u8]>::to_vec)
+                    .ok_or_else(|| format!("read {offset}+{len} past end"))
+            }
+        }
+
+        let bytes = sample_pdf();
+        let eager = TorcularDocument::open(&bytes).unwrap();
+        let reader = Reader::with_range_source(
+            Box::new(MemoryRange {
+                bytes: bytes.clone(),
+            }),
+            LoadOptions::default(),
+        )
+        .read_shell()
+        .unwrap();
+        assert!(reader.is_sparse());
+        let ranged = TorcularDocument::from_shell_reader(reader).unwrap();
+        assert_eq!(ranged.page_count(), eager.page_count());
+        let line_texts = |lines: &[TextLine]| {
+            lines
+                .iter()
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            line_texts(&ranged.page_text_lines_impl(1).unwrap()),
+            line_texts(&eager.page_text_lines_impl(1).unwrap())
+        );
+        let error = ranged
+            .save_with_values_impl(&[], false, false)
+            .expect_err("a sparse buffer must not be serialised");
+        assert!(error.contains("range source"), "{error}");
     }
 
     #[test]

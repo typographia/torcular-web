@@ -9,8 +9,8 @@
 //
 // Messages in:
 //   {type: 'open',   id, bytes}                      ArrayBuffer, transferred
-//   {type: 'open-file', id, file[, password, editing]}         File/Blob
-//   {type: 'open-url',  id, url[, password, editing]}          fetched here
+//   {type: 'open-file', id, file[, password, editing, ranged]} File/Blob
+//   {type: 'open-url',  id, url[, password, editing, ranged]}  fetched here
 //   {type: 'render', id, page, dpi[, canvas]}        canvas only on first render
 //   {type: 'text',   id, page}                        selectable line geometry
 //   {type: 'invalidate', id, page}
@@ -23,7 +23,7 @@
 //   {type: 'error',      id, message}
 
 import init, { TorcularDocument } from './pkg/torcular_web.js';
-import { PdfStreamLoader } from './loader.js';
+import { PdfFileRangeReader, PdfStreamLoader, PdfUrlRangeReader } from './loader.js';
 
 let ready = null;
 const documents = new Map();
@@ -105,6 +105,21 @@ self.onmessage = async (event) => {
         break;
       }
       case 'open-file': {
+        if (message.ranged && typeof FileReaderSync === 'function') {
+          try {
+            const reader = new PdfFileRangeReader(message.file);
+            const document = TorcularDocument.openRanged(reader.length, (offset, length) =>
+              reader.read(offset, length),
+            );
+            documents.set(message.id, document);
+            self.postMessage(readyMessage(message.id, document));
+            break;
+          } catch (error) {
+            // Encrypted files and damaged cross-reference tables are not
+            // range-loadable; the streaming loader below is the fallback.
+            console.warn('ranged file open failed, reading the whole file:', error);
+          }
+        }
         const loader = new PdfStreamLoader();
         await loader.readFile(message.file, {
           onProgress: (loaded, total) =>
@@ -120,6 +135,21 @@ self.onmessage = async (event) => {
         break;
       }
       case 'open-url': {
+        if (message.ranged) {
+          try {
+            const reader = await PdfUrlRangeReader.create(message.url, {
+              headers: message.headers,
+            });
+            const document = TorcularDocument.openRanged(reader.length, reader.read);
+            documents.set(message.id, document);
+            self.postMessage(readyMessage(message.id, document));
+            break;
+          } catch (error) {
+            // No Range support, no CORS, encryption or a damaged xref: fall
+            // back to the streaming whole-file loader.
+            console.warn('ranged URL open failed, streaming the whole file:', error);
+          }
+        }
         const loader = new PdfStreamLoader();
         await loader.readUrl(message.url, {
           onProgress: (loaded, total) =>
