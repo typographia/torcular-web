@@ -119,6 +119,54 @@ struct TextLine {
     orientation: i32,
     font_size: f64,
     rtl: bool,
+    /// Character ranges and display-space boxes for exact search highlights.
+    /// Empty for reordered (RTL) or otherwise unmappable text.
+    glyphs: Vec<LineGlyph>,
+}
+
+#[derive(Clone, Debug)]
+struct SearchHit {
+    page: u32,
+    text: String,
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+    match_start: f64,
+    match_length: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LineGlyph {
+    /// Character offsets into `TextLine::text`.
+    start: usize,
+    end: usize,
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+}
+
+/// Union of the glyph boxes covering `start..start+len` characters.
+fn glyph_span_rect(glyphs: &[LineGlyph], start: usize, len: usize) -> Option<(f64, f64, f64, f64)> {
+    if glyphs.is_empty() || len == 0 {
+        return None;
+    }
+    let end = start.saturating_add(len);
+    let (mut left, mut top) = (f64::INFINITY, f64::INFINITY);
+    let (mut right, mut bottom) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut found = false;
+    for glyph in glyphs {
+        if glyph.end <= start || glyph.start >= end {
+            continue;
+        }
+        found = true;
+        left = left.min(glyph.left);
+        top = top.min(glyph.top);
+        right = right.max(glyph.left + glyph.width);
+        bottom = bottom.max(glyph.top + glyph.height);
+    }
+    found.then_some((left, top, right - left, bottom - top))
 }
 
 fn set_property(object: &js_sys::Object, key: &str, value: &JsValue) {
@@ -1212,9 +1260,26 @@ impl TorcularDocument {
     /// documents.  Highlights are line-level, not character-level.
     pub fn search(&self, query: &str, page: Option<u32>) -> js_sys::Array {
         let array = js_sys::Array::new();
+        for hit in self.search_hits_impl(query, page) {
+            let object = js_sys::Object::new();
+            set_property(&object, "page", &JsValue::from_f64(f64::from(hit.page)));
+            set_property(&object, "text", &JsValue::from_str(&hit.text));
+            set_property(&object, "left", &JsValue::from_f64(hit.left));
+            set_property(&object, "top", &JsValue::from_f64(hit.top));
+            set_property(&object, "width", &JsValue::from_f64(hit.width));
+            set_property(&object, "height", &JsValue::from_f64(hit.height));
+            set_property(&object, "matchStart", &JsValue::from_f64(hit.match_start));
+            set_property(&object, "matchLength", &JsValue::from_f64(hit.match_length));
+            array.push(&object);
+        }
+        array
+    }
+
+    fn search_hits_impl(&self, query: &str, page: Option<u32>) -> Vec<SearchHit> {
+        let mut hits = Vec::new();
         let needle = query.trim().to_lowercase();
         if needle.is_empty() {
-            return array;
+            return hits;
         }
         let pages: Vec<u32> = match page {
             Some(page) => vec![page],
@@ -1233,43 +1298,51 @@ impl TorcularDocument {
                     let position = offset + position;
                     offset = position + needle.len();
                     let start_chars = haystack[..position].chars().count() as f64;
-                    // Highlights are proportional inside the line/run box:
-                    // exact glyph advances are not exposed for search.
-                    let (left, top, width, height) = if line.orientation.abs() == 90 {
-                        (
-                            line.left,
-                            line.top + line.height * start_chars / total,
-                            line.width,
-                            line.height * match_chars / total,
-                        )
+                    // Exact glyph boxes when the line text maps to glyphs;
+                    // otherwise fall back to proportional placement in the
+                    // line/run box (RTL reordering, exotic case folding).
+                    let exact = if line.rtl {
+                        None
                     } else {
-                        let fraction = start_chars / total;
-                        let fraction = if line.rtl {
-                            1.0 - fraction - match_chars / total
-                        } else {
-                            fraction
-                        };
-                        (
-                            line.left + line.width * fraction,
-                            line.top,
-                            line.width * match_chars / total,
-                            line.height,
-                        )
+                        glyph_span_rect(&line.glyphs, start_chars as usize, match_chars as usize)
                     };
-                    let object = js_sys::Object::new();
-                    set_property(&object, "page", &JsValue::from_f64(f64::from(page)));
-                    set_property(&object, "text", &JsValue::from_str(&line.text));
-                    set_property(&object, "left", &JsValue::from_f64(left));
-                    set_property(&object, "top", &JsValue::from_f64(top));
-                    set_property(&object, "width", &JsValue::from_f64(width.max(1.0)));
-                    set_property(&object, "height", &JsValue::from_f64(height));
-                    set_property(&object, "matchStart", &JsValue::from_f64(start_chars));
-                    set_property(&object, "matchLength", &JsValue::from_f64(match_chars));
-                    array.push(&object);
+                    let (left, top, width, height) = exact.unwrap_or_else(|| {
+                        if line.orientation.abs() == 90 {
+                            (
+                                line.left,
+                                line.top + line.height * start_chars / total,
+                                line.width,
+                                line.height * match_chars / total,
+                            )
+                        } else {
+                            let fraction = start_chars / total;
+                            let fraction = if line.rtl {
+                                1.0 - fraction - match_chars / total
+                            } else {
+                                fraction
+                            };
+                            (
+                                line.left + line.width * fraction,
+                                line.top,
+                                line.width * match_chars / total,
+                                line.height,
+                            )
+                        }
+                    });
+                    hits.push(SearchHit {
+                        page,
+                        text: line.text.clone(),
+                        left,
+                        top,
+                        width: width.max(1.0),
+                        height,
+                        match_start: start_chars,
+                        match_length: match_chars,
+                    });
                 }
             }
         }
-        array
+        hits
     }
 
     /// Page labels (`/PageLabels`): `[{page, label}]` with 1-based pages.
@@ -1919,6 +1992,76 @@ impl TorcularDocument {
                 _ => (x - crop_left, crop_top - y),
             }
         };
+        let map_rect = |bbox: torcular_layout::Rect| -> (f64, f64, f64, f64) {
+            let corners = [
+                map_point(
+                    bbox.left as f64 / 1_000_000.0,
+                    bbox.bottom as f64 / 1_000_000.0,
+                ),
+                map_point(
+                    bbox.left as f64 / 1_000_000.0,
+                    bbox.top as f64 / 1_000_000.0,
+                ),
+                map_point(
+                    bbox.right as f64 / 1_000_000.0,
+                    bbox.bottom as f64 / 1_000_000.0,
+                ),
+                map_point(
+                    bbox.right as f64 / 1_000_000.0,
+                    bbox.top as f64 / 1_000_000.0,
+                ),
+            ];
+            let left = corners
+                .iter()
+                .map(|(x, _)| *x)
+                .fold(f64::INFINITY, f64::min);
+            let right = corners
+                .iter()
+                .map(|(x, _)| *x)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let top = corners
+                .iter()
+                .map(|(_, y)| *y)
+                .fold(f64::INFINITY, f64::min);
+            let bottom = corners
+                .iter()
+                .map(|(_, y)| *y)
+                .fold(f64::NEG_INFINITY, f64::max);
+            (left, top, right - left, bottom - top)
+        };
+        // Character ranges for exact search highlights.  A run's text and
+        // glyph list normally line up one-to-one; when a synthetic space or a
+        // reordered line breaks that mapping the caller falls back to the
+        // proportional line box.
+        let glyph_boxes = |run: &torcular_layout::TextRun| -> Vec<LineGlyph> {
+            let total = run.text.chars().count();
+            let mut cursor = 0usize;
+            let mut boxes = Vec::with_capacity(run.glyphs.len());
+            for index in &run.glyphs {
+                let Some(glyph) = layout.glyphs.get(*index) else {
+                    return Vec::new();
+                };
+                let chars = glyph.text.chars().count();
+                if chars == 0 {
+                    continue;
+                }
+                let (left, top, width, height) = map_rect(glyph.bbox_tight);
+                boxes.push(LineGlyph {
+                    start: cursor,
+                    end: cursor + chars,
+                    left,
+                    top,
+                    width,
+                    height,
+                });
+                cursor += chars;
+            }
+            if cursor == total {
+                boxes
+            } else {
+                Vec::new()
+            }
+        };
         for block in &layout.blocks {
             for line in &block.lines {
                 let first = line.runs.first();
@@ -1930,52 +2073,69 @@ impl TorcularDocument {
                 // its own span so table cells and newspaper columns do not
                 // merge into one selectable block.  Line grouping in the
                 // layout IR still keeps them on one baseline for text flow.
-                let runs: Vec<(String, torcular_layout::Rect, torcular_layout::Point, f64)> =
-                    if line.runs.len() > 1 && !line_rtl {
-                        line.runs
-                            .iter()
-                            .filter(|run| !run.text.trim().is_empty())
-                            .map(|run| {
-                                let mut bbox: Option<torcular_layout::Rect> = None;
-                                for index in &run.glyphs {
-                                    if let Some(glyph) = layout.glyphs.get(*index) {
-                                        bbox = Some(match bbox {
-                                            Some(current) => current.union(glyph.bbox_tight),
-                                            None => glyph.bbox_tight,
-                                        });
-                                    }
+                let runs: Vec<(
+                    String,
+                    torcular_layout::Rect,
+                    torcular_layout::Point,
+                    f64,
+                    Vec<LineGlyph>,
+                )> = if line.runs.len() > 1 && !line_rtl {
+                    line.runs
+                        .iter()
+                        .filter(|run| !run.text.trim().is_empty())
+                        .map(|run| {
+                            let mut bbox: Option<torcular_layout::Rect> = None;
+                            for index in &run.glyphs {
+                                if let Some(glyph) = layout.glyphs.get(*index) {
+                                    bbox = Some(match bbox {
+                                        Some(current) => current.union(glyph.bbox_tight),
+                                        None => glyph.bbox_tight,
+                                    });
                                 }
-                                let bbox = bbox.unwrap_or_else(|| {
-                                    let x0 = run.origin.x.min(run.origin.x + run.advance.x);
-                                    let x1 = run.origin.x.max(run.origin.x + run.advance.x);
-                                    let y0 = run.origin.y.min(run.origin.y + run.advance.y);
-                                    let y1 = run.origin.y.max(run.origin.y + run.advance.y);
-                                    torcular_layout::Rect::new(x0, y0, x1, y1)
-                                });
-                                (
-                                    run.text.clone(),
-                                    bbox,
-                                    run.origin,
-                                    run.font_size as f64 / 1_000_000.0,
-                                )
-                            })
-                            .collect()
+                            }
+                            let bbox = bbox.unwrap_or_else(|| {
+                                let x0 = run.origin.x.min(run.origin.x + run.advance.x);
+                                let x1 = run.origin.x.max(run.origin.x + run.advance.x);
+                                let y0 = run.origin.y.min(run.origin.y + run.advance.y);
+                                let y1 = run.origin.y.max(run.origin.y + run.advance.y);
+                                torcular_layout::Rect::new(x0, y0, x1, y1)
+                            });
+                            (
+                                run.text.clone(),
+                                bbox,
+                                run.origin,
+                                run.font_size as f64 / 1_000_000.0,
+                                glyph_boxes(run),
+                            )
+                        })
+                        .collect()
+                } else {
+                    let glyphs = if !line_rtl && line.runs.len() == 1 {
+                        let run = &line.runs[0];
+                        if run.text == line.text {
+                            glyph_boxes(run)
+                        } else {
+                            Vec::new()
+                        }
                     } else {
-                        vec![(
-                            line.text.clone(),
-                            line.bbox,
-                            first
-                                .map(|run| run.origin)
-                                .unwrap_or(torcular_layout::Point::new(
-                                    line.bbox.left,
-                                    line.bbox.bottom,
-                                )),
-                            first
-                                .map(|run| run.font_size as f64 / 1_000_000.0)
-                                .unwrap_or(0.0),
-                        )]
+                        Vec::new()
                     };
-                for (text, bbox, origin, font_size) in runs {
+                    vec![(
+                        line.text.clone(),
+                        line.bbox,
+                        first
+                            .map(|run| run.origin)
+                            .unwrap_or(torcular_layout::Point::new(
+                                line.bbox.left,
+                                line.bbox.bottom,
+                            )),
+                        first
+                            .map(|run| run.font_size as f64 / 1_000_000.0)
+                            .unwrap_or(0.0),
+                        glyphs,
+                    )]
+                };
+                for (text, bbox, origin, font_size, glyphs) in runs {
                     if text.trim().is_empty() {
                         continue;
                     }
@@ -2030,6 +2190,7 @@ impl TorcularDocument {
                         orientation,
                         font_size,
                         rtl: line_rtl,
+                        glyphs,
                     });
                 }
             }
@@ -2366,6 +2527,45 @@ mod tests {
         bytes
     }
 
+    /// One page showing `text` in Helvetica.
+    fn text_pdf(text: &str) -> Vec<u8> {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            format!("BT /F1 12 Tf 20 100 Td ({text}) Tj ET").into_bytes(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+            },
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
     /// One page with a single text AcroForm field named `name`.
     fn form_pdf() -> Vec<u8> {
         let mut document = LopdfDocument::new();
@@ -2679,6 +2879,33 @@ mod tests {
         assert_eq!(field.page, Some(1));
         assert!(field.rect.is_some());
         assert_eq!(field.widgets.len(), 1);
+    }
+
+    #[test]
+    fn search_highlights_the_exact_glyph_span() {
+        let document = TorcularDocument::open(&text_pdf("iiii WWWW")).unwrap();
+        let lines = document.page_text_lines_impl(1).unwrap();
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert!(!line.glyphs.is_empty(), "line has no glyph boxes");
+        let hits = document.search_hits_impl("WWWW", Some(1));
+        assert_eq!(hits.len(), 1);
+        let hit = &hits[0];
+        // Helvetica: WWWW is about 73% of `iiii WWWW` and starts near 27%.
+        // The old proportional highlight would be 44% wide at 44%.
+        assert!(
+            hit.left > line.left + line.width * 0.2,
+            "left {} line {} width {}",
+            hit.left,
+            line.left,
+            line.width
+        );
+        assert!(
+            hit.width > line.width * 0.6 && hit.width < line.width * 0.9,
+            "width {} line width {}",
+            hit.width,
+            line.width
+        );
     }
 
     #[test]
