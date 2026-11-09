@@ -138,12 +138,29 @@ function handleMessage(message) {
       renderSearchResults(message.hits);
       setStatus(`${message.hits.length} hit(s) for ${JSON.stringify(message.query)}`);
       break;
+    case 'cancelled': {
+      // The worker stopped a render the viewer no longer needs (it scrolled
+      // out of the window).  The page stays unrendered and is re-requested on
+      // return.
+      state.pending.delete(message.page);
+      const entry = state.pageEls[message.page - 1];
+      if (entry) {
+        entry.rendered = false;
+        entry.pageEl.classList.add('loading');
+        entry.textLayer.replaceChildren();
+        entry.linkLayer.replaceChildren();
+        for (const hit of entry.pageEl.querySelectorAll('.search-hit')) hit.remove();
+      }
+      break;
+    }
     case 'stats':
       state.statsResolve?.({
         ...message,
         renderedPages: document.querySelectorAll('.page[data-rendered]').length,
         thumbnailCanvases: document.querySelectorAll('.thumb[data-drawn]').length,
         textSpans: document.querySelectorAll('.page .text-layer span').length,
+        pendingPages: [...state.pending],
+        visiblePages: [...state.visiblePages],
       });
       state.statsResolve = null;
       break;
@@ -362,6 +379,9 @@ function ensureRendered(page, generation) {
 }
 
 function onPageDone(message) {
+  // A cancelled or superseded render may finish after its page was dropped
+  // from the queue; ignore it instead of resurrecting the page.
+  if (!state.pending.has(message.page)) return;
   state.pending.delete(message.page);
   armWatchdog();
   const waiters = state.waiters.get(message.page);
@@ -386,6 +406,19 @@ function scheduleTrim() {
     state.trimScheduled = false;
     trimPageWindow();
   });
+}
+
+function cancelPendingPage(page) {
+  if (!state.pending.has(page)) return false;
+  state.pending.delete(page);
+  const entry = state.pageEls[page - 1];
+  if (entry) {
+    entry.pageEl.classList.add('loading');
+    entry.textLayer.replaceChildren();
+    entry.linkLayer.replaceChildren();
+    for (const hit of entry.pageEl.querySelectorAll('.search-hit')) hit.remove();
+  }
+  return true;
 }
 
 function releasePage(page) {
@@ -419,7 +452,6 @@ function releasePage(page) {
 function trimPageWindow() {
   if (state.printing) return;
   const keep = new Set(state.visiblePages);
-  for (const page of state.pending) keep.add(page);
   if (keep.size === 0) return;
   let lo = Number.POSITIVE_INFINITY;
   let hi = 0;
@@ -438,6 +470,16 @@ function trimPageWindow() {
       grown = true;
     }
     if (!grown) break;
+  }
+  // A page whose render is still queued but scrolled far away is not needed
+  // any more: cancelling it frees the worker before it starts (or between
+  // tiles) and keeps rapid jumps from building a long queue.
+  const cancelled = [];
+  for (const page of [...state.pending]) {
+    if (!keep.has(page) && cancelPendingPage(page)) cancelled.push(page);
+  }
+  if (cancelled.length) {
+    post({ type: 'cancel', id: state.docId, pages: cancelled });
   }
   const released = [];
   for (let page = 1; page <= state.pages; page += 1) {

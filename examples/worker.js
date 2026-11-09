@@ -14,6 +14,7 @@
 //   {type: 'render', id, page, dpi[, canvas]}        canvas only on first render
 //   {type: 'text',   id, page}                        selectable line geometry
 //   {type: 'release', id, pages}                      free page bitmaps/caches
+//   {type: 'cancel',  id, pages}                      stop queued renders
 //   {type: 'close',  id}                              drop the document
 //   {type: 'invalidate', id, page}
 // Messages out:
@@ -33,6 +34,9 @@ const documents = new Map();
 // outside its ~10-page window (`release`), which zeroes the bitmap here; the
 // handle stays so a later render can reuse it.
 const canvases = new Map();
+// Render jobs the viewer no longer needs (the page scrolled away before its
+// turn).  The tile loop checks this between yields and frees the bitmap.
+const cancelled = new Set();
 
 async function core() {
   if (!ready) {
@@ -51,6 +55,7 @@ async function renderTiles(id, document, message) {
   if (!canvas) {
     throw new Error(`no canvas for document ${id} page ${message.page}`);
   }
+  cancelled.delete(key);
   const context = canvas.getContext('2d');
   const [width, height] = document.page_size(message.page, message.dpi);
   canvas.width = width;
@@ -61,6 +66,13 @@ async function renderTiles(id, document, message) {
   let done = 0;
   for (let ty = 0; ty < rows; ty++) {
     for (let tx = 0; tx < cols; tx++) {
+      if (cancelled.has(key)) {
+        cancelled.delete(key);
+        canvas.width = 0;
+        canvas.height = 0;
+        self.postMessage({ type: 'cancelled', id, page: message.page });
+        return;
+      }
       const pixels = document.render_tile(message.page, message.dpi, tx, ty, tile);
       const tw = Math.min(tile, width - tx * tile);
       const th = Math.min(tile, height - ty * tile);
@@ -73,6 +85,13 @@ async function renderTiles(id, document, message) {
         await new Promise((resolve) => setTimeout(resolve, 0));
       }
     }
+  }
+  if (cancelled.has(key)) {
+    cancelled.delete(key);
+    canvas.width = 0;
+    canvas.height = 0;
+    self.postMessage({ type: 'cancelled', id, page: message.page });
+    return;
   }
   self.postMessage({
     type: 'done',
@@ -272,6 +291,12 @@ self.onmessage = async (event) => {
         self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
         break;
       }
+      case 'cancel': {
+        for (const page of message.pages || []) {
+          cancelled.add(`${message.id}:${page}`);
+        }
+        break;
+      }
       case 'release': {
         const document = documents.get(message.id);
         for (const page of message.pages || []) {
@@ -296,6 +321,9 @@ self.onmessage = async (event) => {
         }
         TorcularDocument.pruneImageCache();
         const prefix = `${message.id}:`;
+        for (const key of cancelled) {
+          if (key.startsWith(prefix)) cancelled.delete(key);
+        }
         for (const [key, canvas] of canvases) {
           if (key.startsWith(prefix)) {
             canvas.width = 0;

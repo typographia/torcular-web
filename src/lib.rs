@@ -129,12 +129,18 @@ fn set_property(object: &js_sys::Object, key: &str, value: &JsValue) {
 struct DisplayCache {
     page: u32,
     display: Arc<DisplayList>,
+    bytes: usize,
 }
 
 /// How many page display lists stay parsed.  A viewer scrolls across a few
 /// pages at a time; keeping a handful avoids re-interpreting on every page
 /// turn without letting a 1000-page document pin memory.
 const DISPLAY_CACHE_PAGES: usize = 4;
+
+/// Byte budget for the parsed page display lists.  `DISPLAY_CACHE_PAGES`
+/// alone lets four image-heavy pages pin hundreds of megabytes; this keeps
+/// the cache at a bounded working set even when individual pages are large.
+const DISPLAY_CACHE_BUDGET: usize = 48 * 1024 * 1024;
 
 /// A full-page raster kept for pages small enough to afford one.  Large
 /// pages (high dpi, poster sizes) bypass it and rasterise tile by tile, so
@@ -735,6 +741,16 @@ impl TorcularDocument {
             &object,
             "displayPages",
             &JsValue::from_f64(self.cache.len() as f64),
+        );
+        set_property(
+            &object,
+            "displayBytes",
+            &JsValue::from_f64(self.cache.iter().map(|entry| entry.bytes).sum::<usize>() as f64),
+        );
+        set_property(
+            &object,
+            "imageCacheBytes",
+            &JsValue::from_f64(torcular_render::image_cache_bytes() as f64),
         );
         set_property(
             &object,
@@ -1749,9 +1765,30 @@ impl TorcularDocument {
                 if self.cache.len() == DISPLAY_CACHE_PAGES {
                     self.cache.remove(0);
                 }
+                let bytes = display.estimated_bytes();
+                let mut evicted = false;
+                while !self.cache.is_empty()
+                    && (self.cache.len() >= DISPLAY_CACHE_PAGES
+                        || self
+                            .cache
+                            .iter()
+                            .map(|entry| entry.bytes)
+                            .sum::<usize>()
+                            .saturating_add(bytes)
+                            > DISPLAY_CACHE_BUDGET)
+                {
+                    self.cache.remove(0);
+                    evicted = true;
+                }
+                if evicted {
+                    // The evicted lists' images are now dead; do not wait for
+                    // the decoded-image budget to reclaim them.
+                    torcular_render::prune_image_cache();
+                }
                 self.cache.push(DisplayCache {
                     page: info.index,
                     display: display.clone(),
+                    bytes,
                 });
                 self.renders += 1;
                 let slot = (info.index - 1) as usize;
