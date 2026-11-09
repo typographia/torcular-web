@@ -15,6 +15,7 @@
 //   {type: 'text',   id, page}                        selectable line geometry
 //   {type: 'release', id, pages}                      free page bitmaps/caches
 //   {type: 'cancel',  id, pages}                      stop queued renders
+//   {type: 'cache-clear', id, kind}                   clear a named cache
 //   {type: 'close',  id}                              drop the document
 //   {type: 'invalidate', id, page}
 // Messages out:
@@ -295,6 +296,11 @@ self.onmessage = async (event) => {
         for (const page of message.pages || []) {
           cancelled.add(`${message.id}:${page}`);
         }
+        break;
+      }
+      case 'cache-clear': {
+        const document = documents.get(message.id);
+        if (document) document.clearCache(message.kind || 'all');
         break;
       }
       case 'release': {

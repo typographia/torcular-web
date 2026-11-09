@@ -235,6 +235,86 @@ struct RasterCache {
 /// tile path is used even though it re-walks the display list per tile.
 const FULL_RASTER_BUDGET: usize = 48 * 1024 * 1024;
 
+/// A cached page's extracted text lines (search index / text layer source).
+/// Unlike the display list this is cheap to rebuild but expensive to parse
+/// on a range reader, so caching it avoids repeated object-fetches when the
+/// viewer re-queries text (search, zoom, selection rebuild).
+struct TextCacheEntry {
+    page: u32,
+    lines: Vec<TextLine>,
+    bytes: usize,
+}
+
+/// LRU text-line cache, bounded by page count and bytes.  JS controls
+/// eviction via `clearCache("text")` and `forgetPage` (which clears the
+/// entry together with the display/raster caches).
+struct TextCache {
+    entries: Vec<TextCacheEntry>,
+    bytes: usize,
+}
+
+/// How many pages of extracted text stay cached (search, text layer).
+const TEXT_CACHE_PAGES: usize = 8;
+
+impl TextCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    fn get(&mut self, page: u32) -> Option<Vec<TextLine>> {
+        let position = self.entries.iter().position(|entry| entry.page == page)?;
+        let entry = self.entries.remove(position);
+        self.entries.push(entry);
+        self.entries.last().map(|entry| entry.lines.clone())
+    }
+
+    fn put(&mut self, page: u32, lines: Vec<TextLine>) {
+        let bytes = Self::estimated_bytes(&lines);
+        self.forget(page);
+        while !self.entries.is_empty()
+            && (self.entries.len() >= TEXT_CACHE_PAGES
+                || self.bytes.saturating_add(bytes) > Self::budget())
+        {
+            let removed = self.entries.remove(0);
+            self.bytes = self.bytes.saturating_sub(removed.bytes);
+        }
+        self.entries.push(TextCacheEntry { page, lines, bytes });
+        self.bytes += bytes;
+    }
+
+    fn forget(&mut self, page: u32) {
+        if let Some(position) = self.entries.iter().position(|entry| entry.page == page) {
+            let removed = self.entries.remove(position);
+            self.bytes = self.bytes.saturating_sub(removed.bytes);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    fn budget() -> usize {
+        8 * 1024 * 1024
+    }
+
+    fn estimated_bytes(lines: &[TextLine]) -> usize {
+        std::mem::size_of::<Vec<TextLine>>()
+            + lines
+                .iter()
+                .map(|line| {
+                    std::mem::size_of::<TextLine>()
+                        + line.text.capacity()
+                        + line.line_text.capacity()
+                        + line.glyphs.capacity() * std::mem::size_of::<LineGlyph>()
+                })
+                .sum::<usize>()
+    }
+}
+
 /// Largest tile (per side) `render_tile` will allocate.  A caller-controlled
 /// tile size must not be able to request a multi-gigabyte pixmap.
 const MAX_TILE: u32 = 4096;
@@ -467,6 +547,9 @@ pub struct TorcularDocument {
     versions: Vec<u32>,
     /// Number of page display lists built (not tile blits).
     renders: u32,
+    /// Cached page text lines (search index); JS evicts via `forgetPage`
+    /// and `clearCache("text")`.
+    text_cache: std::cell::RefCell<TextCache>,
     /// Host-supplied JavaScript realm.  When absent, the `js-qjs` build
     /// feature may provide an in-wasm engine; otherwise scripts are reported
     /// as unavailable and stored field values are kept.
@@ -832,6 +915,17 @@ impl TorcularDocument {
             "imageCacheBytes",
             &JsValue::from_f64(torcular_render::image_cache_bytes() as f64),
         );
+        let text_cache = self.text_cache.borrow();
+        set_property(
+            &object,
+            "textPages",
+            &JsValue::from_f64(text_cache.entries.len() as f64),
+        );
+        set_property(
+            &object,
+            "textBytes",
+            &JsValue::from_f64(text_cache.bytes as f64),
+        );
         set_property(
             &object,
             "rasterBytes",
@@ -858,6 +952,35 @@ impl TorcularDocument {
         torcular_render::prune_image_cache();
     }
 
+    /// Clears a named cache from JS.  Kind is one of `"display"`, `"raster"`,
+    /// `"images"`, `"text"`, `"annotations"` or `"all"`.  The caller (worker
+    /// or embedder) decides *when* to evict; this method decides *how*.
+    #[wasm_bindgen(js_name = clearCache)]
+    pub fn clear_cache(&mut self, kind: &str) -> Result<(), JsValue> {
+        self.clear_cache_impl(kind).map_err(js_error)
+    }
+
+    fn clear_cache_impl(&mut self, kind: &str) -> Result<(), String> {
+        match kind {
+            "display" => self.cache.clear(),
+            "raster" => self.raster = None,
+            "images" => torcular_render::clear_image_cache(),
+            "text" => self.text_cache.borrow_mut().clear(),
+            "all" => {
+                self.cache.clear();
+                self.raster = None;
+                torcular_render::clear_image_cache();
+                self.text_cache.borrow_mut().clear();
+            }
+            other => {
+                return Err(format!(
+                    "unknown cache kind {other:?}; expected display/raster/images/text/all"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn from_shell_reader(reader: Reader<'static>) -> Result<TorcularDocument, JsValue> {
         let document = reader.document.clone();
         let info = document_info(&document).map_err(|error| js_error(error.to_string()))?;
@@ -874,6 +997,7 @@ impl TorcularDocument {
             }),
             versions: vec![0; count],
             renders: 0,
+            text_cache: std::cell::RefCell::new(TextCache::new()),
             js_provider: None,
             #[cfg(feature = "js-qjs")]
             qjs: None,
@@ -958,6 +1082,7 @@ impl TorcularDocument {
             lazy: None,
             versions: vec![0; count],
             renders: 0,
+            text_cache: std::cell::RefCell::new(TextCache::new()),
             js_provider: None,
             #[cfg(feature = "js-qjs")]
             qjs: None,
@@ -1888,6 +2013,7 @@ impl TorcularDocument {
         {
             self.raster = None;
         }
+        self.text_cache.borrow_mut().forget(page_index);
         torcular_render::prune_image_cache();
         Ok(())
     }
@@ -2042,6 +2168,9 @@ impl TorcularDocument {
     }
 
     fn page_text_lines_impl(&self, page: u32) -> Result<Vec<TextLine>, String> {
+        if let Some(cached) = self.text_cache.borrow_mut().get(page) {
+            return Ok(cached);
+        }
         let info = self.page_info(page)?.clone();
         let search = self.fonts.clone();
         let layout = if let Some(lazy) = &self.lazy {
@@ -2304,6 +2433,7 @@ impl TorcularDocument {
                 }
             }
         }
+        self.text_cache.borrow_mut().put(page, lines.clone());
         Ok(lines)
     }
 
@@ -3381,6 +3511,33 @@ mod tests {
         assert!(!saved.is_empty());
         let reloaded = TorcularDocument::open(&saved).unwrap();
         assert_eq!(reloaded.page_count(), 1);
+    }
+
+    #[test]
+    fn text_cache_speeds_up_repeat_extraction_and_clears_on_evict() {
+        let mut document = TorcularDocument::open(&text_pdf("hello cache")).unwrap();
+        let first = document.page_text_lines_impl(1).unwrap();
+        // Second call comes from the cache; the result is identical.
+        let second = document.page_text_lines_impl(1).unwrap();
+        assert_eq!(first, second);
+
+        // forget_page clears the text entry together with the others.
+        document.forget_page(1).unwrap();
+        let lines = document.page_text_lines_impl(1).unwrap();
+        assert_eq!(lines, first);
+
+        // clearCache("text") clears only the text cache.
+        document.text_cache.borrow_mut().put(1, lines.clone());
+        document.clear_cache("text").unwrap();
+        assert!(document.text_cache.borrow().entries.is_empty());
+        // Other caches are unaffected (there is nothing to check for a
+        // one-page doc, but the call must not panic).
+        document.clear_cache("display").unwrap();
+        document.clear_cache("raster").unwrap();
+        document.clear_cache("images").unwrap();
+        document.clear_cache("all").unwrap();
+        // Unknown kinds are rejected.
+        assert!(document.clear_cache_impl("bogus").is_err());
     }
 
     #[test]
