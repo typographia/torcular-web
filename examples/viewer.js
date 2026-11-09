@@ -430,11 +430,56 @@ function attachForms() {
   for (const entry of state.pageEls) {
     entry.formLayer.replaceChildren();
   }
+  const place = (control, rect) => {
+    control.style.left = `${rect.left * scale}px`;
+    control.style.top = `${rect.top * scale}px`;
+    control.style.width = `${Math.max(14, rect.width * scale)}px`;
+    control.style.height = `${Math.max(14, rect.height * scale)}px`;
+  };
   for (const field of state.formFields) {
-    if (!field.page || !field.displayRect || field.readOnly) continue;
-    if (field.fieldType !== 'text' && field.fieldType !== 'choice') continue;
+    if (!field.page || field.displayRect === undefined || field.readOnly) continue;
     const entry = state.pageEls[field.page - 1];
     if (!entry) continue;
+    const flags = Number(field.flags || 0);
+    if (field.fieldType === 'button') {
+      if (flags & (1 << 16)) continue; // push button
+      const widgets = field.widgets || [];
+      if (flags & (1 << 15)) {
+        // Radio group: one control per widget, same HTML name.
+        for (const widget of widgets) {
+          if (!widget.displayRect) continue;
+          const input = document.createElement('input');
+          input.type = 'radio';
+          input.name = `field-${field.name}`;
+          input.checked =
+            !!widget.currentState &&
+            widget.currentState !== 'Off' &&
+            widget.currentState === widget.onState;
+          input.setAttribute('aria-label', field.name);
+          input.addEventListener('change', () => {
+            if (input.checked) {
+              state.assignments.set(field.name, widget.onState || 'On');
+            }
+          });
+          place(input, widget.displayRect);
+          entry.formLayer.appendChild(input);
+        }
+      } else {
+        const widget = widgets[0];
+        if (!widget?.displayRect) continue;
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.checked = !!widget.currentState && widget.currentState !== 'Off';
+        input.setAttribute('aria-label', field.name);
+        input.addEventListener('change', () => {
+          state.assignments.set(field.name, input.checked ? widget.onState || 'On' : 'Off');
+        });
+        place(input, widget.displayRect);
+        entry.formLayer.appendChild(input);
+      }
+      continue;
+    }
+    if (field.fieldType !== 'text' && field.fieldType !== 'choice') continue;
     const rect = field.displayRect;
     let control;
     if (field.fieldType === 'choice') {
@@ -472,10 +517,7 @@ function attachForms() {
         state.assignments.set(field.name, control.value);
       });
     }
-    control.style.left = `${rect.left * scale}px`;
-    control.style.top = `${rect.top * scale}px`;
-    control.style.width = `${Math.max(24, rect.width * scale)}px`;
-    control.style.height = `${Math.max(14, rect.height * scale)}px`;
+    place(control, rect);
     entry.formLayer.appendChild(control);
   }
 }

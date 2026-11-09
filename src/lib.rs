@@ -1268,6 +1268,58 @@ impl TorcularDocument {
             set_optional_string(&actions, "validate", field.actions.validate.as_deref());
             set_optional_string(&actions, "keystroke", field.actions.keystroke.as_deref());
             set_property(&object, "actions", &actions);
+            let widgets = js_sys::Array::new();
+            for widget in &field.widgets {
+                let item = js_sys::Object::new();
+                set_property(
+                    &item,
+                    "page",
+                    &widget
+                        .page
+                        .map_or(JsValue::NULL, |page| JsValue::from_f64(f64::from(page))),
+                );
+                set_optional_string(&item, "onState", widget.on_state.as_deref());
+                set_optional_string(&item, "currentState", widget.current_state.as_deref());
+                if let Some(rect) = widget.rect {
+                    let raw = js_sys::Object::new();
+                    set_property(
+                        &raw,
+                        "left",
+                        &JsValue::from_f64(rect.left as f64 / 1_000_000.0),
+                    );
+                    set_property(
+                        &raw,
+                        "bottom",
+                        &JsValue::from_f64(rect.bottom as f64 / 1_000_000.0),
+                    );
+                    set_property(
+                        &raw,
+                        "right",
+                        &JsValue::from_f64(rect.right as f64 / 1_000_000.0),
+                    );
+                    set_property(
+                        &raw,
+                        "top",
+                        &JsValue::from_f64(rect.top as f64 / 1_000_000.0),
+                    );
+                    set_property(&item, "rect", &raw);
+                    if let Some(page) = widget.page {
+                        if let Some(info) = self.pages.iter().find(|info| info.index == page) {
+                            let (left, top, width, height) = display_rect(info, rect);
+                            let display = js_sys::Object::new();
+                            set_property(&display, "left", &JsValue::from_f64(left));
+                            set_property(&display, "top", &JsValue::from_f64(top));
+                            set_property(&display, "width", &JsValue::from_f64(width));
+                            set_property(&display, "height", &JsValue::from_f64(height));
+                            set_property(&item, "displayRect", &display);
+                        }
+                    }
+                } else {
+                    set_property(&item, "rect", &JsValue::NULL);
+                }
+                widgets.push(&item);
+            }
+            set_property(&object, "widgets", &widgets);
             set_property(
                 &object,
                 "page",
@@ -2362,6 +2414,7 @@ mod tests {
         assert_eq!(field.value.as_deref(), Some("hello"));
         assert_eq!(field.page, Some(1));
         assert!(field.rect.is_some());
+        assert_eq!(field.widgets.len(), 1);
     }
 
     #[test]
