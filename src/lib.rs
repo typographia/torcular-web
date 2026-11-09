@@ -126,6 +126,11 @@ struct DisplayCache {
     display: Arc<DisplayList>,
 }
 
+/// How many page display lists stay parsed.  A viewer scrolls across a few
+/// pages at a time; keeping a handful avoids re-interpreting on every page
+/// turn without letting a 1000-page document pin memory.
+const DISPLAY_CACHE_PAGES: usize = 4;
+
 /// A full-page raster kept for pages small enough to afford one.  Large
 /// pages (high dpi, poster sizes) bypass it and rasterise tile by tile, so
 /// the working set stays bounded.
@@ -152,7 +157,8 @@ pub struct TorcularDocument {
     /// the source revision for an incremental update).
     source: Option<PdfFile>,
     pages: Vec<PageInfo>,
-    cache: Option<DisplayCache>,
+    /// Parsed pages, least-recently-used first.
+    cache: Vec<DisplayCache>,
     raster: Option<RasterCache>,
     /// Bundled faces plus embedder-supplied fonts (wasm has no filesystem).
     fonts: FontSearch,
@@ -372,7 +378,7 @@ impl TorcularDocument {
             document,
             source,
             pages: info.pages,
-            cache: None,
+            cache: Vec::new(),
             raster: None,
             fonts: FontSearch::default(),
             versions: vec![0; count],
@@ -439,7 +445,7 @@ impl TorcularDocument {
         } else {
             FontSearch::with_host_fonts(hosts)
         };
-        self.cache = None;
+        self.cache.clear();
         self.raster = None;
         for version in &mut self.versions {
             *version = version.wrapping_add(1);
@@ -922,13 +928,7 @@ impl TorcularDocument {
         let page_index = self.page_info(page)?.index;
         self.versions[(page_index - 1) as usize] =
             self.versions[(page_index - 1) as usize].wrapping_add(1);
-        if self
-            .cache
-            .as_ref()
-            .is_some_and(|cache| cache.page == page_index)
-        {
-            self.cache = None;
-        }
+        self.cache.retain(|cache| cache.page != page_index);
         if self
             .raster
             .as_ref()
@@ -967,17 +967,28 @@ impl TorcularDocument {
             return Err(format!("tile ({tx},{ty}) outside the {cols}x{rows} grid"));
         }
 
-        if !matches!(&self.cache, Some(cache) if cache.page == info.index) {
-            let display = self.page_display_list(&info)?;
-            self.cache = Some(DisplayCache {
-                page: info.index,
-                display: Arc::new(display),
-            });
-            self.renders += 1;
-            let slot = (info.index - 1) as usize;
-            self.versions[slot] = self.versions[slot].wrapping_add(1);
-        }
-        let display = &self.cache.as_ref().expect("filled above").display;
+        let display =
+            if let Some(position) = self.cache.iter().position(|cache| cache.page == info.index) {
+                // Touch the entry so eviction always drops the least recently
+                // rendered page.
+                let entry = self.cache.remove(position);
+                let display = entry.display.clone();
+                self.cache.push(entry);
+                display
+            } else {
+                let display = Arc::new(self.page_display_list(&info)?);
+                if self.cache.len() == DISPLAY_CACHE_PAGES {
+                    self.cache.remove(0);
+                }
+                self.cache.push(DisplayCache {
+                    page: info.index,
+                    display: display.clone(),
+                });
+                self.renders += 1;
+                let slot = (info.index - 1) as usize;
+                self.versions[slot] = self.versions[slot].wrapping_add(1);
+                display
+            };
 
         let x0 = tx * tile;
         let y0 = ty * tile;
@@ -995,7 +1006,7 @@ impl TorcularDocument {
                 Some(raster) if raster.page == info.index && raster.dpi == dpi
             );
             if fresh {
-                let pixmap = render(display, &viewport).map_err(|error| error.message)?;
+                let pixmap = render(&display, &viewport).map_err(|error| error.message)?;
                 self.raster = Some(RasterCache {
                     page: info.index,
                     dpi,
@@ -1014,7 +1025,7 @@ impl TorcularDocument {
         }
 
         let pixmap =
-            render_tile(display, &viewport, x0, y0, tw, th).map_err(|error| error.message)?;
+            render_tile(&display, &viewport, x0, y0, tw, th).map_err(|error| error.message)?;
         Ok(straight_alpha(pixmap.data()))
     }
 
@@ -1705,11 +1716,12 @@ mod tests {
         document.render_tile_impl(1, 72.0, 1, 0, 256).unwrap();
         assert_eq!(document.render_count(), renders_after_first);
 
-        // Tiles at another dpi reuse the display list; a different page
-        // evicts it.
+        // Tiles at another dpi and another page reuse their display lists.
         document.render_tile_impl(1, 144.0, 0, 0, 256).unwrap();
         assert_eq!(document.render_count(), renders_after_first);
         document.render_tile_impl(2, 144.0, 0, 0, 256).unwrap();
+        assert_eq!(document.render_count(), renders_after_first + 1);
+        document.render_tile_impl(1, 144.0, 0, 0, 256).unwrap();
         assert_eq!(document.render_count(), renders_after_first + 1);
 
         // Damage: invalidate bumps only that page's version and forces a
