@@ -53,6 +53,10 @@
       #results a { display: block; font-size: 0.82rem; color: #1a4d8f; text-decoration: none; padding: 0.15rem 0; cursor: pointer; }
       #results a:hover { background: #e4ecf7; }
       #results .page { color: #66707c; font-size: 0.72rem; margin-right: 0.3rem; }
+      #field-list a { display: block; font-size: 0.82rem; color: #1a4d8f; text-decoration: none; padding: 0.12rem 0; cursor: pointer; }
+      #field-list a:hover { background: #e4ecf7; }
+      #field-list a.filled { color: #0a7d32; }
+      #field-list a:focus { outline: 2px solid rgba(26,115,232,0.5); background: #e8f0fe; }
       main { flex: 1; overflow: auto; padding: 1.2rem 0 3rem; }
       #pages { display: flex; flex-direction: column; align-items: center; gap: 1.1rem; }
       .page {
@@ -159,6 +163,8 @@
         <h2>Search</h2>
         <input id="search" type="search" placeholder="find in document" aria-label="Find in document" />
         <div id="results"></div>
+        <h2 id="fields-heading" hidden>Fields</h2>
+        <div id="field-list" role="list" aria-labelledby="fields-heading"></div>
         <p class="hint">Drag to select text. Ctrl/Cmd+C copies.</p>
       </aside>
       <main id="scroller">

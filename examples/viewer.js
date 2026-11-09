@@ -29,6 +29,8 @@ const outlineEl = document.getElementById('outline');
 const resultsEl = document.getElementById('results');
 const searchEl = document.getElementById('search');
 const zoomEl = document.getElementById('zoom');
+const fieldsHeadingEl = document.getElementById('fields-heading');
+const fieldListEl = document.getElementById('field-list');
 
 const state = {
   worker: null,
@@ -51,6 +53,7 @@ const state = {
   waiters: new Map(),
   formFields: [],
   assignments: new Map(),
+  focusedField: null,
   rotation: 0,
   source: null,
   restarts: 0,
@@ -129,9 +132,12 @@ function handleMessage(message) {
     case 'form-fields':
       state.formFields = message.fields || [];
       attachForms();
+      renderFieldList();
       break;
     case 'saved':
       downloadBytes(message.bytes);
+      state.assignments.clear();
+      renderFieldList();
       setStatus('saved');
       break;
     case 'search':
@@ -628,6 +634,19 @@ function attachForms() {
     control.style.width = `${Math.max(14, rect.width * scale)}px`;
     control.style.height = `${Math.max(14, rect.height * scale)}px`;
   };
+  // Every control announces itself on focus and tracks the focused field so
+  // the sidebar and screen readers know where the user is.
+  const wire = (control, field) => {
+    control.dataset.fieldName = field.name;
+    control.setAttribute('aria-label', field.name);
+    control.addEventListener('focus', () => {
+      state.focusedField = field.name;
+      setStatus(`field: ${field.name}${field.value ? ` — ${field.value}` : ''}`);
+    });
+    control.addEventListener('blur', () => {
+      if (state.focusedField === field.name) state.focusedField = null;
+    });
+  };
   for (const field of state.formFields) {
     if (!field.page || field.displayRect === undefined || field.readOnly) continue;
     const entry = state.pageEls[field.page - 1];
@@ -647,10 +666,11 @@ function attachForms() {
             !!widget.currentState &&
             widget.currentState !== 'Off' &&
             widget.currentState === widget.onState;
-          input.setAttribute('aria-label', field.name);
+          wire(input, field);
           input.addEventListener('change', () => {
             if (input.checked) {
               state.assignments.set(field.name, widget.onState || 'On');
+              markFieldFilled(field.name);
             }
           });
           place(input, widget.displayRect);
@@ -662,9 +682,10 @@ function attachForms() {
         const input = document.createElement('input');
         input.type = 'checkbox';
         input.checked = !!widget.currentState && widget.currentState !== 'Off';
-        input.setAttribute('aria-label', field.name);
+        wire(input, field);
         input.addEventListener('change', () => {
           state.assignments.set(field.name, input.checked ? widget.onState || 'On' : 'Off');
+          markFieldFilled(field.name);
         });
         place(input, widget.displayRect);
         entry.formLayer.appendChild(input);
@@ -691,12 +712,15 @@ function attachForms() {
         const index = exports.indexOf(field.value);
         if (index >= 0) control.selectedIndex = index;
       }
+      wire(control, field);
       control.addEventListener('change', () => {
         state.assignments.set(field.name, control.value);
+        markFieldFilled(field.name);
       });
     } else if (Number(field.flags || 0) & (1 << 12)) {
       control = document.createElement('textarea');
       control.value = field.value ?? '';
+      wire(control, field);
       control.addEventListener('input', () => {
         state.assignments.set(field.name, control.value);
       });
@@ -705,12 +729,50 @@ function attachForms() {
       control.type = 'text';
       control.value = field.value ?? '';
       if (field.maxLen) control.maxLength = field.maxLen;
+      wire(control, field);
       control.addEventListener('input', () => {
         state.assignments.set(field.name, control.value);
       });
+      control.addEventListener('change', () => markFieldFilled(field.name));
     }
     place(control, rect);
     entry.formLayer.appendChild(control);
+  }
+}
+
+/// Renders the sidebar field list: one link per fillable field.  Clicking
+/// scrolls to the page and focuses the control.  Filled fields show a green
+/// tint.  Re-run after form fields arrive and after a save.
+function markFieldFilled(name) {
+  const link = fieldListEl.querySelector(`[data-field-name="${CSS.escape(name)}"]`);
+  if (link) link.classList.add('filled');
+}
+
+function renderFieldList() {
+  const fillable = state.formFields.filter(
+    (field) => !field.readOnly && field.page && field.displayRect !== undefined,
+  );
+  fieldsHeadingEl.hidden = fillable.length === 0;
+  fieldListEl.replaceChildren();
+  for (const field of fillable) {
+    const link = document.createElement('a');
+    link.setAttribute('role', 'listitem');
+    link.textContent = field.name;
+    link.dataset.fieldName = field.name;
+    if (state.assignments.has(field.name)) link.classList.add('filled');
+    link.addEventListener('click', () => {
+      const entry = state.pageEls[field.page - 1];
+      if (entry) entry.pageEl.scrollIntoView({ block: 'start' });
+      const control = entry?.formLayer.querySelector(
+        `[data-field-name="${CSS.escape(field.name)}"]`,
+      );
+      if (control) {
+        control.focus();
+      } else {
+        setStatus(`field ${field.name} on page ${field.page} (not visible)`);
+      }
+    });
+    fieldListEl.appendChild(link);
   }
 }
 
