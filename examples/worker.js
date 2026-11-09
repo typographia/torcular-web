@@ -113,6 +113,7 @@ self.onmessage = async (event) => {
         const document = loader.finish({
           password: message.password,
           editing: message.editing,
+          lazy: message.lazy,
         });
         documents.set(message.id, document);
         self.postMessage(readyMessage(message.id, document));
@@ -127,6 +128,7 @@ self.onmessage = async (event) => {
         const document = loader.finish({
           password: message.password,
           editing: message.editing,
+          lazy: message.lazy,
         });
         documents.set(message.id, document);
         self.postMessage(readyMessage(message.id, document));

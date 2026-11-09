@@ -401,14 +401,14 @@ function openFile(file) {
   state.docId += 1;
   state.rendered.clear();
   setStatus(`opening ${file.name}...`);
-  post({ type: 'open-file', id: state.docId, file });
+  post({ type: 'open-file', id: state.docId, file, lazy: true });
 }
 
 function openUrl(url) {
   state.docId += 1;
   state.rendered.clear();
   setStatus(`opening ${url}...`);
-  post({ type: 'open-url', id: state.docId, url });
+  post({ type: 'open-url', id: state.docId, url, lazy: true });
 }
 
 document.getElementById('file').addEventListener('change', (event) => {

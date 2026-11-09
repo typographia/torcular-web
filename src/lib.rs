@@ -11,6 +11,7 @@
 //! `OffscreenCanvas` glue builds on the same core entry points without
 //! changing this API's contract (`examples/worker.js`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use wasm_bindgen::prelude::*;
@@ -23,7 +24,10 @@ use torcular_content::{
 };
 use torcular_js as js;
 use torcular_render::{render, render_tile, DisplayList, Viewport};
-use torcular_syntax::{lopdf::Document, PdfFile};
+use torcular_syntax::{
+    lopdf::{Document, LoadOptions, Object as LopdfObject, Reader},
+    PdfFile, DEFAULT_MAX_DECOMPRESSED_SIZE,
+};
 use torcular_write::formfill::{write_with_filled_form, FieldValue};
 
 /// Host-delegated JavaScript provider for the browser.
@@ -148,6 +152,110 @@ const FULL_RASTER_BUDGET: usize = 48 * 1024 * 1024;
 /// tile size must not be able to request a multi-gigabyte pixmap.
 const MAX_TILE: u32 = 4096;
 
+/// A lazily loaded document: the catalog, page tree and page dictionaries
+/// live in `TorcularDocument::document`; every other object is fetched from
+/// this reader when a page or metadata call needs it.
+struct LazyReader {
+    reader: Reader<'static>,
+}
+
+impl LazyReader {
+    /// Builds a temporary document containing the shell plus the transitive
+    /// closure of `seeds`, skipping structural keys such as `/Parent`/`/Kids`.
+    fn closure(
+        &self,
+        shell: &Document,
+        seeds: &[torcular_syntax::ObjectId],
+        skip: &[&[u8]],
+    ) -> Result<Document, String> {
+        let mut document = shell.clone();
+        let mut queue: Vec<torcular_syntax::ObjectId> = seeds.to_vec();
+        let mut visited: HashSet<torcular_syntax::ObjectId> = HashSet::new();
+        while let Some(id) = queue.pop() {
+            if !visited.insert(id) || visited.len() > 100_000 {
+                continue;
+            }
+            if !document.objects.contains_key(&id) {
+                match self.reader.get_object(id, &mut HashSet::new()) {
+                    Ok(object) => match document.objects.entry(id) {
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(object);
+                        }
+                        std::collections::btree_map::Entry::Occupied(_) => {}
+                    },
+                    // Eager loading also skips malformed objects; the page
+                    // still renders with whatever resolved.
+                    Err(_) => continue,
+                }
+            }
+            let Some(object) = document.objects.get(&id) else {
+                continue;
+            };
+            collect_refs(object, skip, &mut queue);
+        }
+        Ok(document)
+    }
+
+    fn page_document(&self, shell: &Document, page: &PageInfo) -> Result<Document, String> {
+        self.closure(shell, &[page.object_id], &[b"Kids", b"P"])
+    }
+
+    fn catalog_document(
+        &self,
+        shell: &Document,
+        key: &[u8],
+        skip: &[&[u8]],
+    ) -> Result<Document, String> {
+        let root = shell
+            .trailer
+            .get(b"Root")
+            .and_then(LopdfObject::as_reference)
+            .map_err(|error| error.to_string())?;
+        let mut document = self.closure(shell, &[root], skip)?;
+        let Some(LopdfObject::Dictionary(catalog)) = document.objects.get(&root) else {
+            return Ok(document);
+        };
+        let seed = catalog
+            .get(key)
+            .ok()
+            .and_then(|value| value.as_reference().ok());
+        if let Some(seed) = seed {
+            document = self.closure(&document, &[seed], skip)?;
+        }
+        Ok(document)
+    }
+}
+
+/// Collects indirect references from one object, skipping dictionary keys in
+/// `skip` (structural links that would pull in the whole document).
+fn collect_refs(object: &LopdfObject, skip: &[&[u8]], out: &mut Vec<torcular_syntax::ObjectId>) {
+    match object {
+        LopdfObject::Reference(id) => out.push(*id),
+        LopdfObject::Array(array) => {
+            for value in array {
+                collect_refs(value, skip, out);
+            }
+        }
+        LopdfObject::Dictionary(dict) => {
+            for (key, value) in dict.iter() {
+                if skip.contains(&key.as_slice()) {
+                    continue;
+                }
+                collect_refs(value, skip, out);
+            }
+        }
+        LopdfObject::Stream(stream) => {
+            for (key, value) in stream.dict.iter() {
+                if skip.contains(&key.as_slice()) {
+                    continue;
+                }
+                collect_refs(value, skip, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A parsed document held across calls so workers can render tiles without
 /// re-parsing the file and without re-rasterising an unchanged page.
 #[wasm_bindgen]
@@ -162,6 +270,8 @@ pub struct TorcularDocument {
     raster: Option<RasterCache>,
     /// Bundled faces plus embedder-supplied fonts (wasm has no filesystem).
     fonts: FontSearch,
+    /// Present for `open_lazy`; on-demand object resolver.
+    lazy: Option<LazyReader>,
     /// Per-page damage counters; bumped on fill and by `invalidate`.
     versions: Vec<u32>,
     /// Number of page display lists built (not tile blits).
@@ -393,6 +503,43 @@ impl TorcularDocument {
         Self::from_document(document, Some(file)).map_err(js_error)
     }
 
+    /// Opens a document lazily: only the catalog, page tree and page
+    /// dictionaries are parsed; page content, fonts, images and annotations
+    /// are fetched from the held bytes when a page is rendered or queried.
+    /// Encrypted documents fall back to the eager loader.
+    pub fn open_lazy(bytes: &[u8]) -> Result<TorcularDocument, JsValue> {
+        Self::open_lazy_owned(bytes.to_vec())
+    }
+
+    /// `open_lazy` for an owned buffer, avoiding one whole-file copy when the
+    /// bytes come straight from `PdfLoader`.
+    fn open_lazy_owned(bytes: Vec<u8>) -> Result<TorcularDocument, JsValue> {
+        let options = LoadOptions {
+            max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
+            ..LoadOptions::default()
+        };
+        let reader = Reader::owned_with_options(bytes, options)
+            .read_shell()
+            .map_err(js_error)?;
+        let document = reader.document.clone();
+        let info = document_info(&document).map_err(|error| js_error(error.to_string()))?;
+        let count = info.pages.len();
+        Ok(Self {
+            document,
+            source: None,
+            pages: info.pages,
+            cache: Vec::new(),
+            raster: None,
+            fonts: FontSearch::default(),
+            lazy: Some(LazyReader { reader }),
+            versions: vec![0; count],
+            renders: 0,
+            js_provider: None,
+            #[cfg(feature = "js-qjs")]
+            qjs: None,
+        })
+    }
+
     /// Writes the document with the given `{name, value}` assignments, new
     /// widget appearances, and optionally flattens it.  `incremental`
     /// appends a revision instead of rewriting the whole file.  Requires
@@ -445,6 +592,7 @@ impl TorcularDocument {
             cache: Vec::new(),
             raster: None,
             fonts: FontSearch::default(),
+            lazy: None,
             versions: vec![0; count],
             renders: 0,
             js_provider: None,
@@ -577,7 +725,12 @@ impl TorcularDocument {
             "keystroke" => js::ActionKind::Keystroke,
             other => return Err(format!("unknown field action {other:?}")),
         };
-        let fields = document_form_fields(&self.document);
+        let lazy_form = self.lazy.as_ref().and_then(|lazy| {
+            lazy.catalog_document(&self.document, b"AcroForm", &[b"P"])
+                .ok()
+        });
+        let form_document = lazy_form.as_ref().unwrap_or(&self.document);
+        let fields = document_form_fields(form_document);
         let field = fields
             .iter()
             .find(|field| field.name == field_name)
@@ -685,7 +838,12 @@ impl TorcularDocument {
     /// instead.
     pub fn outline(&self) -> js_sys::Array {
         let array = js_sys::Array::new();
-        if let Ok(items) = document_outlines(&self.document) {
+        let lazy_document = self
+            .lazy
+            .as_ref()
+            .and_then(|lazy| lazy.catalog_document(&self.document, b"Outlines", &[]).ok());
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        if let Ok(items) = document_outlines(document) {
             for item in items {
                 array.push(&outline_item_to_js(&item));
             }
@@ -697,7 +855,12 @@ impl TorcularDocument {
     /// origin, page `/Rotate` applied).  Pass `page` to restrict the result.
     pub fn links(&self, page: Option<u32>) -> js_sys::Array {
         let array = js_sys::Array::new();
-        for link in document_links(&self.document) {
+        let lazy_document = page.and_then(|page| {
+            let info = self.pages.iter().find(|info| info.index == page)?;
+            self.lazy.as_ref()?.page_document(&self.document, info).ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        for link in document_links(document) {
             if page.is_some_and(|page| page != link.page) {
                 continue;
             }
@@ -798,7 +961,12 @@ impl TorcularDocument {
     /// Page labels (`/PageLabels`): `[{page, label}]` with 1-based pages.
     pub fn page_labels(&self) -> js_sys::Array {
         let array = js_sys::Array::new();
-        for label in document_page_labels(&self.document) {
+        let lazy_document = self.lazy.as_ref().and_then(|lazy| {
+            lazy.catalog_document(&self.document, b"PageLabels", &[])
+                .ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        for label in document_page_labels(document) {
             let object = js_sys::Object::new();
             set_property(&object, "page", &JsValue::from_f64(f64::from(label.page)));
             set_property(&object, "label", &JsValue::from_str(&label.label));
@@ -810,7 +978,12 @@ impl TorcularDocument {
     /// Embedded files (`/EmbeddedFiles`): metadata only, no payload bytes.
     pub fn attachments(&self) -> js_sys::Array {
         let array = js_sys::Array::new();
-        for attachment in document_attachments(&self.document) {
+        let lazy_document = self.lazy.as_ref().and_then(|lazy| {
+            lazy.catalog_document(&self.document, b"Names", &[b"EF"])
+                .ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        for attachment in document_attachments(document) {
             let object = js_sys::Object::new();
             set_property(&object, "name", &JsValue::from_str(&attachment.name));
             set_optional_string(&object, "description", attachment.description.as_deref());
@@ -838,7 +1011,12 @@ impl TorcularDocument {
     /// applied).  Appearance streams are already painted by `render_tile`.
     pub fn annotations(&self, page: Option<u32>) -> js_sys::Array {
         let array = js_sys::Array::new();
-        for annotation in document_annotations(&self.document) {
+        let lazy_document = page.and_then(|page| {
+            let info = self.pages.iter().find(|info| info.index == page)?;
+            self.lazy.as_ref()?.page_document(&self.document, info).ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        for annotation in document_annotations(document) {
             if page.is_some_and(|page| page != annotation.page) {
                 continue;
             }
@@ -910,7 +1088,12 @@ impl TorcularDocument {
     /// exposed yet.
     pub fn form_fields(&self) -> js_sys::Array {
         let array = js_sys::Array::new();
-        for field in document_form_fields(&self.document) {
+        let lazy_document = self.lazy.as_ref().and_then(|lazy| {
+            lazy.catalog_document(&self.document, b"AcroForm", &[b"P"])
+                .ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        for field in document_form_fields(document) {
             let object = js_sys::Object::new();
             set_property(&object, "name", &JsValue::from_str(&field.name));
             set_property(
@@ -1250,17 +1433,32 @@ impl TorcularDocument {
     fn page_text_lines_impl(&self, page: u32) -> Result<Vec<TextLine>, String> {
         let info = self.page_info(page)?.clone();
         let search = self.fonts.clone();
-        let mut interpreter = Interpreter::for_page_with_search(
-            &self.document,
-            info.object_id,
-            info.index,
-            info.page_box.clone(),
-            &search,
-        );
-        interpreter
-            .run_page(&self.document, info.object_id)
-            .map_err(|error| error.message)?;
-        let (layout, _display_list) = interpreter.finish_page();
+        let layout = if let Some(lazy) = &self.lazy {
+            let page_document = lazy.page_document(&self.document, &info)?;
+            let mut interpreter = Interpreter::for_page_with_search(
+                &page_document,
+                info.object_id,
+                info.index,
+                info.page_box.clone(),
+                &search,
+            );
+            interpreter
+                .run_page(&page_document, info.object_id)
+                .map_err(|error| error.message)?;
+            interpreter.finish_page().0
+        } else {
+            let mut interpreter = Interpreter::for_page_with_search(
+                &self.document,
+                info.object_id,
+                info.index,
+                info.page_box.clone(),
+                &search,
+            );
+            interpreter
+                .run_page(&self.document, info.object_id)
+                .map_err(|error| error.message)?;
+            interpreter.finish_page().0
+        };
         let mut lines = Vec::new();
         let crop = &info.page_box.crop;
         let crop_left = crop.left as f64 / 1_000_000.0;
@@ -1405,6 +1603,22 @@ impl TorcularDocument {
 
     fn page_display_list(&mut self, info: &PageInfo) -> Result<DisplayList, String> {
         let search = self.fonts.clone();
+        if let Some(lazy) = &self.lazy {
+            let page_document = lazy.page_document(&self.document, info)?;
+            let mut interpreter = Interpreter::for_page_with_search(
+                &page_document,
+                info.object_id,
+                info.index,
+                info.page_box.clone(),
+                &search,
+            );
+            interpreter
+                .run_page(&page_document, info.object_id)
+                .map_err(|error| error.message)?;
+            let _ = interpreter.run_annotations(&page_document, info.object_id, &search);
+            let (_layout, display_list) = interpreter.finish_page();
+            return Ok(display_list);
+        }
         let mut interpreter = Interpreter::for_page_with_search(
             &self.document,
             info.object_id,
@@ -1586,6 +1800,18 @@ impl PdfLoader {
 
     pub fn finish_with_password(self, password: &str) -> Result<TorcularDocument, JsValue> {
         self.parse(Some(password), false).map_err(js_error)
+    }
+
+    /// Parses a shell document; page objects load on demand while the bytes
+    /// stay in the loader.  Encrypted documents must use `finish`.
+    pub fn finish_lazy(mut self) -> Result<TorcularDocument, JsValue> {
+        if let Some((start, end)) = self.missing_ranges_impl().into_iter().next() {
+            return Err(js_error(format!(
+                "PDF loader is missing bytes {start}..{end}; feed the remaining ranges before finish"
+            )));
+        }
+        let bytes = std::mem::take(&mut self.bytes);
+        TorcularDocument::open_lazy_owned(bytes)
     }
 
     /// Parses and keeps the source bytes so form values can be saved later.
@@ -2023,6 +2249,44 @@ mod tests {
         assert!(!lines
             .iter()
             .any(|line| line.text.to_lowercase().contains("absent")));
+    }
+
+    #[test]
+    fn lazy_open_renders_and_extracts_like_eager() {
+        let bytes = sample_pdf();
+        let mut eager = TorcularDocument::open(&bytes).unwrap();
+        let mut lazy = TorcularDocument::open_lazy(&bytes).unwrap();
+        assert_eq!(lazy.page_count(), eager.page_count());
+        let eager_tile = eager.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        let lazy_tile = lazy.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        assert_eq!(eager_tile, lazy_tile);
+
+        let eager_lines = eager.page_text_lines_impl(1).unwrap();
+        let lazy_lines = lazy.page_text_lines_impl(1).unwrap();
+        let texts = |lines: &[TextLine]| {
+            lines
+                .iter()
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(texts(&eager_lines), texts(&lazy_lines));
+        // The shell holds page dictionaries but not the content stream.
+        assert!(lazy.document.objects.len() < eager.document.objects.len());
+    }
+
+    #[test]
+    fn lazy_open_resolves_forms_on_demand() {
+        let bytes = form_pdf();
+        let lazy = TorcularDocument::open_lazy(&bytes).unwrap();
+        let form_document = lazy
+            .lazy
+            .as_ref()
+            .unwrap()
+            .catalog_document(&lazy.document, b"AcroForm", &[b"P"])
+            .unwrap();
+        let fields = torcular_content::document_form_fields(&form_document);
+        let field = fields.iter().find(|field| field.name == "name").unwrap();
+        assert_eq!(field.page, Some(1));
     }
 
     #[test]

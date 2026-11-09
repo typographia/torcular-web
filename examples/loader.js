@@ -156,8 +156,13 @@ export class PdfStreamLoader {
     return this.sink;
   }
 
-  /** Parses the assembled bytes.  `password` may be empty/undefined. */
-  finish({ password, editing = false } = {}) {
+  /** Parses the assembled bytes.  `password` may be empty/undefined.
+   *  `lazy` keeps only the shell parsed and resolves page objects on demand;
+   *  `editing`/`password` require the eager path. */
+  finish({ password, editing = false, lazy = false } = {}) {
+    if (lazy && !editing && !password) {
+      return this.sink.finish_lazy();
+    }
     if (editing) {
       return password
         ? this.sink.finish_for_editing_with_password(password)
