@@ -19,9 +19,9 @@ use wasm_bindgen::Clamped;
 
 use torcular_content::structure::{document_structure, StructureElement, StructureKid};
 use torcular_content::{
-    document_annotations, document_attachments, document_form_fields, document_info,
-    document_links, document_metadata, document_outlines, document_page_labels, FontSearch,
-    HostFont, Interpreter, LinkTarget, OutlineItem, PageInfo,
+    build_submit_request, document_annotations, document_attachments, document_form_fields,
+    document_info, document_links, document_metadata, document_outlines, document_page_labels,
+    FontSearch, HostFont, Interpreter, LinkTarget, OutlineItem, PageInfo,
 };
 use torcular_js as js;
 use std::time::{Duration, Instant};
@@ -1234,6 +1234,22 @@ impl TorcularDocument {
         self.js_provider.is_some()
     }
 
+    /// Builds a submit-form request from a `/S /SubmitForm` action
+    /// (ISO 32000-1 Table 238) carried by the named field's `/A` (or the
+    /// document-level `/AcroForm` submit action when `field_name` is
+    /// null).  Returns `{url, contentType, body}` — the engine encodes the
+    /// field values (FDF by default, HTML or XFDF per `/Format`); the JS
+    /// side performs the actual POST and decides where the result goes.
+    #[wasm_bindgen(js_name = buildSubmitFormRequest)]
+    pub fn build_submit_form_request(
+        &self,
+        field_name: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        self.build_submit_form_request_impl(field_name.as_deref())
+            .map(JsValue::from)
+            .map_err(js_error)
+    }
+
     /// Runs one `/AA` action through the host provider (or the built-in
     /// engine when the `js-qjs` feature is enabled).
     ///
@@ -1267,6 +1283,68 @@ impl TorcularDocument {
             )
             .map_err(js_error)?;
         Ok(result.accepted)
+    }
+
+    /// Resolves the named field's `/A` `/SubmitForm` action (or the
+    /// document-level AcroForm submit action when `field_name` is None)
+    /// and builds the submit request payload.
+    fn build_submit_form_request_impl(
+        &self,
+        field_name: Option<&str>,
+    ) -> Result<js_sys::Object, String> {
+        let lazy_form = self.lazy.as_ref().and_then(|lazy| {
+            lazy.catalog_document(&self.document, b"AcroForm", &[b"P"])
+                .ok()
+        });
+        let form_document = lazy_form.as_ref().unwrap_or(&self.document);
+        let action_from = |id: torcular_syntax::ObjectId| -> Option<torcular_syntax::Object> {
+            Some(form_document.get_object(id).ok()?.clone())
+        };
+        let action_object = match field_name {
+            Some(field_name) => {
+                let fields = document_form_fields(form_document);
+                let field = fields
+                    .iter()
+                    .find(|field| field.name == field_name)
+                    .ok_or_else(|| format!("no field named {field_name:?}"))?;
+                field.activate_action.and_then(action_from)
+            }
+            None => None,
+        };
+        let action_object = action_object.or_else(|| {
+            form_document
+                .trailer
+                .get(b"Root")
+                .ok()
+                .and_then(|object| form_document.dereference(object).ok())
+                .map(|(_, object)| object)
+                .and_then(|object| object.as_dict().ok())
+                .and_then(|catalog| catalog.get(b"AcroForm").ok())
+                .and_then(|object| form_document.dereference(object).ok())
+                .map(|(_, object)| object)
+                .and_then(|object| object.as_dict().ok())
+                .and_then(|acroform| acroform.get(b"A").ok())
+                .and_then(|object| form_document.dereference(object).ok())
+                .map(|(_, object)| object.clone())
+        });
+        let action_object = action_object.ok_or_else(|| {
+            "no submit-form action on the field or the AcroForm".to_string()
+        })?;
+        let request = build_submit_request(form_document, &action_object)
+            .ok_or_else(|| "the action is not /SubmitForm".to_string())?;
+        let object = js_sys::Object::new();
+        set_property(&object, "url", &JsValue::from_str(&request.url));
+        set_property(
+            &object,
+            "contentType",
+            &JsValue::from_str(&request.content_type),
+        );
+        set_property(
+            &object,
+            "body",
+            &js_sys::Uint8Array::from(request.body.as_slice()),
+        );
+        Ok(object)
     }
 
     fn run_field_action_impl(
