@@ -394,6 +394,20 @@ export class TorcularDocument {
    * when the page and dpi match; otherwise the page renders once.
    */
   render_tile(page: number, dpi: number, tx: number, ty: number, tile: number): Uint8Array;
+  /**
+   * `render_tile` with a wall-clock deadline: a pathological page (a huge
+   * image, a degenerate path) aborts with a cancellation error once
+   * `maxMs` elapses instead of blocking the worker.  Fast pages finish
+   * inside the budget and never see it.
+   */
+  renderTileWithDeadline(
+    page: number,
+    dpi: number,
+    tx: number,
+    ty: number,
+    tile: number,
+    maxMs: number,
+  ): Uint8Array;
   /** Number of page display lists built (not tile blits). */
   render_count(): number;
   /**

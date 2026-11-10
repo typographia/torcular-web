@@ -60,6 +60,13 @@ console.log(loader.missing_ranges());        // [[start, length], ...]
 const [width, height] = doc.page_size(1, 72.0);      // points at 72 dpi
 const [cols, rows] = doc.tile_grid(1, 72.0, 256);    // tile grid
 const pixels = doc.render_tile(1, 72.0, 0, 0, 256);  // straight-alpha RGBA
+
+// Bound a pathological page (huge image, degenerate path):
+try {
+  doc.renderTileWithDeadline(1, 72.0, 0, 0, 256, 2000);  // 2 s budget
+} catch {
+  // deadline hit — show a placeholder or retry at a lower dpi
+}
 doc.forget_page(1);          // viewer released the page
 doc.invalidate(1);           // force a re-render (bumps page_version)
 ```
