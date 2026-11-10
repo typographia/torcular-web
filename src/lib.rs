@@ -24,7 +24,10 @@ use torcular_content::{
     HostFont, Interpreter, LinkTarget, OutlineItem, PageInfo,
 };
 use torcular_js as js;
-use torcular_render::{render, render_tile, DisplayList, Viewport};
+use std::time::{Duration, Instant};
+use torcular_render::{
+    render, render_tile, with_render_deadline, DisplayList, Viewport,
+};
 use torcular_syntax::{
     lopdf::{Document, LoadOptions, Object as LopdfObject, Reader},
     PdfFile, DEFAULT_MAX_DECOMPRESSED_SIZE,
@@ -2025,6 +2028,32 @@ impl TorcularDocument {
     ) -> Result<Vec<u8>, JsValue> {
         self.render_tile_impl(page, dpi, tx, ty, tile)
             .map_err(js_error)
+    }
+
+    /// [`render_tile`](Self::render_tile) with a wall-clock deadline.
+    ///
+    /// A pathological page (a huge image, a degenerate path) aborts with a
+    /// cancellation error once `max_ms` elapses instead of blocking the
+    /// worker; the JS side can then show a placeholder or retry at a lower
+    /// dpi.  Fast pages finish well inside the budget and never see it.
+    #[wasm_bindgen(js_name = renderTileWithDeadline)]
+    pub fn render_tile_with_deadline(
+        &mut self,
+        page: u32,
+        dpi: f32,
+        tx: u32,
+        ty: u32,
+        tile: u32,
+        max_ms: f64,
+    ) -> Result<Vec<u8>, JsValue> {
+        if !max_ms.is_finite() || max_ms <= 0.0 {
+            return Err(js_error("max_ms must be a positive finite number"));
+        }
+        let deadline = Instant::now() + Duration::from_secs_f64(max_ms / 1000.0);
+        with_render_deadline(Some(deadline), || {
+            self.render_tile_impl(page, dpi, tx, ty, tile)
+        })
+        .map_err(js_error)
     }
 
     /// Raster size of a page at `dpi`; shared by the wasm surface and tests.
