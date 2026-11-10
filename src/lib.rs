@@ -2076,10 +2076,19 @@ impl TorcularDocument {
         // Bypass the decoded-image cache: a sidebar sweep of 500 thumbnails
         // would otherwise evict the page-render working set with
         // full-resolution pixmaps nobody looks at twice.
+        //
+        // Also cap the decoded images at twice the thumbnail width: a page
+        // with a 4000x3000 photograph decodes to 48 MB only to be drawn
+        // into a 100-pixel sidebar tile.  Twice the width keeps a device
+        // pixel of headroom; page renders never set the cap, so their
+        // pixels are unchanged.
+        let decode_cap = (max_width * 2).clamp(256, 1024);
         let pixels = torcular_render::with_image_cache_disabled(|| {
-            render(&display, &viewport)
-                .map(|pixmap| straight_alpha(pixmap.data()))
-                .map_err(|error| error.message)
+            torcular_render::with_image_decode_cap(Some(decode_cap), || {
+                render(&display, &viewport)
+                    .map(|pixmap| straight_alpha(pixmap.data()))
+                    .map_err(|error| error.message)
+            })
         })?;
         torcular_render::prune_image_cache();
         Ok((width, height, pixels))
