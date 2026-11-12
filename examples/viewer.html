@@ -54,6 +54,8 @@
       #results a:hover { background: #e4ecf7; }
       #results .page { color: #66707c; font-size: 0.72rem; margin-right: 0.3rem; }
       #field-list a { display: block; font-size: 0.82rem; color: #1a4d8f; text-decoration: none; padding: 0.12rem 0; cursor: pointer; }
+      #submit-form { margin-top: 0.4rem; font-size: 0.82rem; padding: 0.2rem 0.5rem; cursor: pointer; }
+      #submit-form[hidden] { display: none; }
       #field-list a:hover { background: #e4ecf7; }
       #field-list a.filled { color: #0a7d32; }
       #field-list a:focus { outline: 2px solid rgba(26,115,232,0.5); background: #e8f0fe; }
@@ -165,6 +167,7 @@
         <div id="results"></div>
         <h2 id="fields-heading" hidden>Fields</h2>
         <div id="field-list" role="list" aria-labelledby="fields-heading"></div>
+        <button id="submit-form" type="button" hidden>Submit form</button>
         <p class="hint">Drag to select text. Ctrl/Cmd+C copies.</p>
       </aside>
       <main id="scroller">

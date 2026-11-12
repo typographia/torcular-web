@@ -31,6 +31,7 @@ const searchEl = document.getElementById('search');
 const zoomEl = document.getElementById('zoom');
 const fieldsHeadingEl = document.getElementById('fields-heading');
 const fieldListEl = document.getElementById('field-list');
+const submitBtn = document.getElementById('submit-form');
 
 const state = {
   worker: null,
@@ -773,6 +774,69 @@ function renderFieldList() {
       }
     });
     fieldListEl.appendChild(link);
+  }
+  if (submitBtn) {
+    submitBtn.hidden = fillable.length === 0;
+  }
+}
+
+// The sidebar's submit button: posts the AcroForm /SubmitForm action
+// (document-level, no field name).
+if (submitBtn) {
+  submitBtn.addEventListener('click', () => submitForm(null));
+}
+
+/// Requests the submit payload from the worker and performs the POST.
+/// The response (usually an FDF or HTML acknowledgement) is surfaced as a
+/// download because a worker cannot drive navigation.
+async function submitForm(fieldName) {
+  const id = state.docId;
+  const reply = await new Promise((resolve, reject) => {
+    const handler = (event) => {
+      const message = event.data;
+      if (message.type === 'submit-form' && message.id === id) {
+        state.worker.removeEventListener('message', handler);
+        resolve(message);
+      } else if (message.type === 'error' && message.id === id) {
+        state.worker.removeEventListener('message', handler);
+        reject(new Error(message.message));
+      }
+    };
+    state.worker.addEventListener('message', handler);
+    post({ type: 'submit-form', id, fieldName: fieldName ?? null });
+  });
+  const body = reply.body; // already a Uint8Array transferred from the worker
+  try {
+    const response = await fetch(reply.url, {
+      method: 'POST',
+      headers: { 'Content-Type': reply.contentType },
+      body,
+    });
+    setStatus(`submit → ${reply.url}: HTTP ${response.status}`);
+    const blob = new Blob([await response.arrayBuffer()], {
+      type: response.headers.get('Content-Type') || 'application/octet-stream',
+    });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'submit-response';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch (error) {
+    // No HTTP server to talk to (file:// or cross-origin without CORS):
+    // surface the payload as a download so the submission isn't lost.
+    setStatus(`submit → ${reply.url} failed (${error.message}); saved payload`);
+    const blob = new Blob([body], { type: reply.contentType });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'form-submit.fdf';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
   }
 }
 

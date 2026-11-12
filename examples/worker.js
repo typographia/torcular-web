@@ -282,6 +282,25 @@ self.onmessage = async (event) => {
         });
         break;
       }
+      case 'submit-form': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const request = document.buildSubmitFormRequest(message.fieldName ?? null);
+        // body is a Uint8Array view over wasm memory — copy it out before
+        // transferring (the backing buffer must not be neutered).
+        const body = new Uint8Array(request.body);
+        self.postMessage(
+          {
+            type: 'submit-form',
+            id: message.id,
+            url: request.url,
+            contentType: request.contentType,
+            body,
+          },
+          [body.buffer],
+        );
+        break;
+      }
       case 'save': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);

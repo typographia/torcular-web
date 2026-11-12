@@ -140,7 +140,13 @@ export interface WidgetInfo {
 }
 
 /** An AcroForm field. */
-export interface FormField {
+export interface SubmitFormRequest {
+  url: string;
+  contentType: string;
+  body: Uint8Array;
+}
+
+interface FormField {
   name: string;
   fieldType: string;
   value: string;
@@ -456,6 +462,17 @@ export class TorcularDocument {
 
   /** AcroForm fields as plain objects. */
   form_fields(): FormField[];
+  /**
+   * Builds a submit-form request from a `/S /SubmitForm` action carried
+   * by the named field's `/A`, or the document-level AcroForm submit
+   * action when `field_name` is null (ISO 32000-1 Table 238).  Returns
+   * `{ url, contentType, body }`; the caller performs the POST — the
+   * engine only encodes the field values (FDF by default, HTML or XFDF
+   * per the action's /Format).
+   */
+  buildSubmitFormRequest(
+    field_name: string | null,
+  ): SubmitFormRequest;
   /**
    * Writes the document with the given assignments, new widget
    * appearances, optionally flattened.  `incremental` appends a revision
