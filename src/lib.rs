@@ -3553,7 +3553,7 @@ mod tests {
                     Object::string_literal("D1"),
                     Object::Array(vec![
                         Object::Reference(page_id),
-                        Object::Name(b"Fit".to_vec()),
+                        Object::Name(b"Fit".to_vec().into()),
                     ]),
                 ],
             }),
