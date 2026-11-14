@@ -2354,7 +2354,7 @@ impl TorcularDocument {
         let search = self.fonts.clone();
         let layout = if let Some(lazy) = &self.lazy {
             let page_document = lazy.page_document(&self.document, &info)?;
-            let mut interpreter = Interpreter::for_page_with_search(
+            let mut interpreter = Interpreter::for_text_with_search(
                 &page_document,
                 info.object_id,
                 info.index,
@@ -2364,9 +2364,9 @@ impl TorcularDocument {
             interpreter
                 .run_page(&page_document, info.object_id)
                 .map_err(|error| error.message)?;
-            interpreter.finish_page().0
+            interpreter.finish()
         } else {
-            let mut interpreter = Interpreter::for_page_with_search(
+            let mut interpreter = Interpreter::for_text_with_search(
                 &self.document,
                 info.object_id,
                 info.index,
@@ -2376,7 +2376,7 @@ impl TorcularDocument {
             interpreter
                 .run_page(&self.document, info.object_id)
                 .map_err(|error| error.message)?;
-            interpreter.finish_page().0
+            interpreter.finish()
         };
         let mut lines = Vec::new();
         let crop = &info.page_box.crop;
