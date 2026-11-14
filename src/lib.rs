@@ -3047,7 +3047,7 @@ mod tests {
                 "Type" => "Annot",
                 "Subtype" => "Widget",
                 "FT" => "Tx",
-                "T" => Object::String(b"name".to_vec(), StringFormat::Literal),
+                "T" => Object::String(b"name".to_vec().into(), StringFormat::Literal),
                 "Rect" => vec![
                     Object::Integer(50),
                     Object::Integer(200),
@@ -3059,7 +3059,7 @@ mod tests {
         );
         let acroform_id = document.add_object(dictionary! {
             "Fields" => vec![Object::Reference(field_id)],
-            "DA" => Object::String(b"/Helv 10 Tf 0 g".to_vec(), StringFormat::Literal),
+            "DA" => Object::String(b"/Helv 10 Tf 0 g".to_vec().into(), StringFormat::Literal),
             "DR" => Object::Reference(dr_id),
         });
         document.objects.insert(
