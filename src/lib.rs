@@ -853,6 +853,7 @@ impl TorcularDocument {
     fn open_lazy_owned(bytes: Vec<u8>) -> Result<TorcularDocument, JsValue> {
         let options = LoadOptions {
             max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
+            intern_dictionaries: true,
             ..LoadOptions::default()
         };
         let reader = Reader::owned_with_options(bytes, options)
@@ -876,6 +877,7 @@ impl TorcularDocument {
     pub fn open_ranged(length: usize, read: js_sys::Function) -> Result<TorcularDocument, JsValue> {
         let options = LoadOptions {
             max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
+            intern_dictionaries: true,
             ..LoadOptions::default()
         };
         let source = JsRangeSource { length, read };
