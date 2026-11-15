@@ -426,12 +426,11 @@ impl LazyReader {
             if !document.objects.contains_key(&id) {
                 let resolved = self.reader.borrow_mut().get_object(id, &mut HashSet::new());
                 match resolved {
-                    Ok(object) => match document.objects.entry(id) {
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            entry.insert(object);
+                    Ok(object) => {
+                        if !document.objects.contains_key(&id) {
+                            document.objects.insert(id, object);
                         }
-                        std::collections::btree_map::Entry::Occupied(_) => {}
-                    },
+                    }
                     // Eager loading also skips malformed objects; the page
                     // still renders with whatever resolved.
                     Err(_) => continue,
