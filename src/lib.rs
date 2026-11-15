@@ -2445,7 +2445,7 @@ impl TorcularDocument {
                 let Some(glyph) = layout.glyphs.get(*index) else {
                     return Vec::new();
                 };
-                let chars = glyph.text.chars().count();
+                let chars = layout.text_char_count(glyph);
                 if chars == 0 {
                     continue;
                 }
