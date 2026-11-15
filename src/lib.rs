@@ -2440,9 +2440,9 @@ impl TorcularDocument {
         // proportional line box.
         let glyph_boxes = |run: &torcular_layout::TextRun| -> Vec<LineGlyph> {
             let mut cursor = 0usize;
-            let mut boxes = Vec::with_capacity(run.glyphs.len());
-            for index in &run.glyphs {
-                let Some(glyph) = layout.glyphs.get(*index) else {
+            let mut boxes = Vec::with_capacity(run.glyph_count());
+            for index in run.glyphs() {
+                let Some(glyph) = layout.glyphs.get(index) else {
                     return Vec::new();
                 };
                 let chars = layout.text_char_count(glyph);
@@ -2490,8 +2490,8 @@ impl TorcularDocument {
                         .filter(|run| !run.text.trim().is_empty())
                         .map(|run| {
                             let mut bbox: Option<torcular_layout::Rect> = None;
-                            for index in &run.glyphs {
-                                if let Some(glyph) = layout.glyphs.get(*index) {
+                            for index in run.glyphs() {
+                                if let Some(glyph) = layout.glyphs.get(index) {
                                     bbox = Some(match bbox {
                                         Some(current) => current.union(glyph.bbox_tight),
                                         None => glyph.bbox_tight,
