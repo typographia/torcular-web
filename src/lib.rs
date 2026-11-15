@@ -2442,10 +2442,10 @@ impl TorcularDocument {
             let mut cursor = 0usize;
             let mut boxes = Vec::with_capacity(run.glyph_count());
             for index in run.glyphs() {
-                let Some(glyph) = layout.glyphs.get(index) else {
+                let Some(glyph) = layout.glyph(index) else {
                     return Vec::new();
                 };
-                let chars = layout.text_char_count(glyph);
+                let chars = layout.text_char_count(glyph.glyph.text);
                 if chars == 0 {
                     continue;
                 }
@@ -2469,9 +2469,9 @@ impl TorcularDocument {
         for block in &layout.blocks {
             for line in &block.lines {
                 line_id += 1;
-                let first = line.runs.first();
-                let line_rtl = line
-                    .runs
+                let line_runs = layout.line_runs(line);
+                let first = line_runs.first();
+                let line_rtl = line_runs
                     .iter()
                     .any(|run| run.dir == torcular_layout::TextDirection::Rtl);
                 // RTL lines keep the logical line text; otherwise each run is
@@ -2484,14 +2484,14 @@ impl TorcularDocument {
                     torcular_layout::Point,
                     f64,
                     Vec<LineGlyph>,
-                )> = if line.runs.len() > 1 && !line_rtl {
-                    line.runs
+                )> = if line_runs.len() > 1 && !line_rtl {
+                    line_runs
                         .iter()
                         .filter(|run| !run.text.trim().is_empty())
                         .map(|run| {
                             let mut bbox: Option<torcular_layout::Rect> = None;
                             for index in run.glyphs() {
-                                if let Some(glyph) = layout.glyphs.get(index) {
+                                if let Some(glyph) = layout.glyph(index) {
                                     bbox = Some(match bbox {
                                         Some(current) => current.union(glyph.bbox_tight),
                                         None => glyph.bbox_tight,
@@ -2515,8 +2515,8 @@ impl TorcularDocument {
                         })
                         .collect()
                 } else {
-                    let glyphs = if !line_rtl && line.runs.len() == 1 {
-                        let run = &line.runs[0];
+                    let glyphs = if !line_rtl && line_runs.len() == 1 {
+                        let run = &line_runs[0];
                         if run.text == line.text {
                             glyph_boxes(run)
                         } else {
