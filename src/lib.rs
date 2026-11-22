@@ -391,17 +391,6 @@ struct LazyReader {
 }
 
 impl LazyReader {
-    /// Builds a temporary document containing the shell plus the transitive
-    /// closure of `seeds`, skipping structural keys such as `/Parent`/`/Kids`.
-    fn closure(
-        &self,
-        shell: &Document,
-        seeds: &[torcular_syntax::ObjectId],
-        skip: &[&[u8]],
-    ) -> Result<Document, String> {
-        self.closure_with_pages(shell, seeds, skip, &HashSet::new())
-    }
-
     /// Builds the closure but never fetches the page dictionaries in
     /// `skip_pages`.  A catalog accessor only needs page object *ids* (to map
     /// a destination), and following a page dictionary would pull in its
@@ -444,8 +433,18 @@ impl LazyReader {
         Ok(document)
     }
 
+    /// One page plus everything it references.  Every other page object is
+    /// excluded by id, so following /Parent or /Kids cannot pull in siblings.
+    /// Skipping dictionary keys named `P` would also drop a resource whose
+    /// name is `P` (a tiling pattern is commonly named that way).
     fn page_document(&self, shell: &Document, page: &PageInfo) -> Result<Document, String> {
-        self.closure(shell, &[page.object_id], &[b"Kids", b"P"])
+        let skip_pages: HashSet<_> = shell
+            .get_pages()
+            .values()
+            .copied()
+            .filter(|id| *id != page.object_id)
+            .collect();
+        self.closure_with_pages(shell, &[page.object_id], &[], &skip_pages)
     }
 
     fn catalog_document(
@@ -500,6 +499,31 @@ impl LazyReader {
     }
 }
 
+fn collect_dict_refs(
+    dict: &torcular_syntax::lopdf::Dictionary,
+    skip: &[&[u8]],
+    out: &mut Vec<torcular_syntax::ObjectId>,
+) {
+    // /Parent and /Kids are structural only on page-tree nodes.  Matching
+    // those names everywhere would also drop a resource whose name happens to
+    // be "P" (resource names are arbitrary).
+    let page_tree_node = dict
+        .get(b"Type")
+        .and_then(LopdfObject::as_name)
+        .map(|name| name == b"Page" || name == b"Pages")
+        .unwrap_or(false);
+    for (key, value) in dict.iter() {
+        let name = key.as_slice();
+        if skip.contains(&name) {
+            continue;
+        }
+        if page_tree_node && (name == b"Parent" || name == b"Kids") {
+            continue;
+        }
+        collect_refs(value, skip, out);
+    }
+}
+
 /// Collects indirect references from one object, skipping dictionary keys in
 /// `skip` (structural links that would pull in the whole document).
 fn collect_refs(object: &LopdfObject, skip: &[&[u8]], out: &mut Vec<torcular_syntax::ObjectId>) {
@@ -511,20 +535,10 @@ fn collect_refs(object: &LopdfObject, skip: &[&[u8]], out: &mut Vec<torcular_syn
             }
         }
         LopdfObject::Dictionary(dict) => {
-            for (key, value) in dict.iter() {
-                if skip.contains(&key.as_slice()) {
-                    continue;
-                }
-                collect_refs(value, skip, out);
-            }
+            collect_dict_refs(dict, skip, out);
         }
         LopdfObject::Stream(stream) => {
-            for (key, value) in stream.dict.iter() {
-                if skip.contains(&key.as_slice()) {
-                    continue;
-                }
-                collect_refs(value, skip, out);
-            }
+            collect_dict_refs(&stream.dict, skip, out);
         }
         _ => {}
     }
