@@ -2361,6 +2361,89 @@ impl TorcularDocument {
         Ok(array)
     }
 
+    /// Item-level text layer.  Unlike [`Self::page_text_runs`], each entry is
+    /// one shaped text item with its full matrix: slanted/sheared text keeps
+    /// its angle, and mixed horizontal/vertical runs are returned separately.
+    /// Geometry is in display-space points with the origin at the top-left of
+    /// the page; page `/Rotate` is applied.
+    pub fn page_text_items(&self, page: u32) -> Result<js_sys::Array, JsValue> {
+        let info = self.page_info(page).map_err(js_error)?.clone();
+        let search = self.fonts.clone();
+        let layout = if let Some(lazy) = &self.lazy {
+            let page_document = lazy.page_document(&self.document, &info).map_err(js_error)?;
+            let mut interpreter = Interpreter::for_text_with_search(
+                &page_document,
+                info.object_id,
+                info.index,
+                info.page_box.clone(),
+                &search,
+            );
+            interpreter
+                .run_page(&page_document, info.object_id)
+                .map_err(|error| error.message)
+                .map_err(js_error)?;
+            interpreter.finish()
+        } else {
+            let mut interpreter = Interpreter::for_text_with_search(
+                &self.document,
+                info.object_id,
+                info.index,
+                info.page_box.clone(),
+                &search,
+            );
+            interpreter
+                .run_page(&self.document, info.object_id)
+                .map_err(|error| error.message)
+                .map_err(js_error)?;
+            interpreter.finish()
+        };
+        let crop = &info.page_box.crop;
+        let crop_left = crop.left as f64 / 1_000_000.0;
+        let crop_bottom = crop.bottom as f64 / 1_000_000.0;
+        let crop_right = crop.right as f64 / 1_000_000.0;
+        let crop_top = crop.top as f64 / 1_000_000.0;
+        let rotate = info.page_box.rotate.rem_euclid(360);
+        let map_point = |x: f64, y: f64| -> (f64, f64) {
+            match rotate {
+                90 => (y - crop_bottom, x - crop_left),
+                180 => (crop_right - x, y - crop_bottom),
+                270 => (crop_top - y, crop_right - x),
+                _ => (x - crop_left, crop_top - y),
+            }
+        };
+        let array = js_sys::Array::new();
+        for item in layout.text_items() {
+            let (origin_x, origin_y) = map_point(item.origin[0], item.origin[1]);
+            let (end_x, end_y) = map_point(
+                item.origin[0] + item.advance[0],
+                item.origin[1] + item.advance[1],
+            );
+            let advance_x = end_x - origin_x;
+            let advance_y = end_y - origin_y;
+            let angle = advance_y.atan2(advance_x).to_degrees();
+            let object = js_sys::Object::new();
+            set_property(&object, "text", &JsValue::from_str(&item.text));
+            set_property(&object, "originX", &JsValue::from_f64(origin_x));
+            set_property(&object, "originY", &JsValue::from_f64(origin_y));
+            set_property(&object, "advanceX", &JsValue::from_f64(advance_x));
+            set_property(&object, "advanceY", &JsValue::from_f64(advance_y));
+            set_property(&object, "angle", &JsValue::from_f64(angle));
+            set_property(&object, "fontSize", &JsValue::from_f64(item.font_size));
+            set_property(&object, "fontName", &JsValue::from_str(&item.font));
+            set_property(&object, "vertical", &JsValue::from_bool(item.vertical));
+            set_property(&object, "rtl", &JsValue::from_bool(item.dir == torcular_layout::TextDirection::Rtl));
+            set_property(&object, "textObject", &JsValue::from_f64(f64::from(item.text_object)));
+            set_property(&object, "showObject", &JsValue::from_f64(f64::from(item.show_object)));
+            set_property(&object, "glyphStart", &JsValue::from_f64(f64::from(item.glyph_start)));
+            set_property(&object, "glyphLen", &JsValue::from_f64(f64::from(item.glyph_len)));
+            if let Some(mcid) = item.mcid {
+                set_property(&object, "mcid", &JsValue::from_f64(f64::from(mcid)));
+            }
+            array.push(&object);
+        }
+        Ok(array)
+    }
+
     fn page_text_lines_impl(&self, page: u32) -> Result<Vec<TextLine>, String> {
         if let Some(cached) = self.text_cache.borrow_mut().get(page) {
             return Ok(cached);
