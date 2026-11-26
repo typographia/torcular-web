@@ -32,62 +32,100 @@ function widthOf(text, fontSize) {
   return measure.measureText(text).width;
 }
 
-export function buildTextLayer(layer, canvas, lines, pageWidth, pageHeight) {
+function groupItems(items) {
+  // The item array is paint order; line numbers are baseline-bucket order.
+  // Group in first-seen order (reading order), then order each line by the
+  // logical column the core assigned.
+  const groups = new Map();
+  for (const item of items) {
+    const line = item.line ?? 0;
+    let group = groups.get(line);
+    if (!group) {
+      group = [];
+      groups.set(line, group);
+    }
+    group.push(item);
+  }
+  const ordered = [];
+  for (const group of groups.values()) {
+    group.sort((a, b) => (a.column || 0) - (b.column || 0));
+    ordered.push(...group);
+  }
+  return ordered;
+}
+
+export function buildTextLayer(layer, canvas, items, pageWidth, pageHeight) {
   layer.replaceChildren();
-  if (!lines || lines.length === 0) return 0;
+  if (!items || items.length === 0) return 0;
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
   if (!width || !height || !pageWidth || !pageHeight) return 0;
   const sx = width / pageWidth;
   const sy = height / pageHeight;
+  // The core attaches each item's logical line and column.  Paint order is
+  // not reading order for RTL or mixed-direction lines, so sort by those.
+  const ordered = groupItems(items);
   let count = 0;
-  for (const line of lines) {
-    if (!line.text || !line.text.trim()) continue;
-    const span = document.createElement('span');
-    span.textContent = line.text;
-    const fontSize = (line.fontSize > 0 ? line.fontSize : line.top - line.bottom) * sy;
-    const ascent = useFont(fontSize);
-    const baselineX = line.originX * sx;
-    const baselineY = line.originY * sy;
-    const angle = (-line.orientation * Math.PI) / 180;
-    // Place the span's top-left so its baseline starts at the PDF origin.
-    span.style.left = `${baselineX + ascent * Math.sin(angle)}px`;
-    span.style.top = `${baselineY - ascent * Math.cos(angle)}px`;
-    span.style.fontFamily = FONT_FAMILY;
-    span.style.fontSize = `${fontSize}px`;
-    const transforms = [];
-    if (line.orientation) {
-      transforms.push(`rotate(${-line.orientation}deg)`);
+  let lastLine = null;
+  for (const item of ordered) {
+    if (!item.text || !item.text.trim()) continue;
+    if (lastLine !== null && item.line !== lastLine) {
+      // A real element, not CSS: selection copy keeps the line break.
+      layer.appendChild(document.createElement('br'));
     }
-    if (line.rtl && line.orientation === 0) {
-      // The baseline origin is the right edge for an RTL line; the span is
-      // anchored at the line's left box edge and right-aligned inside it.
-      span.style.left = `${line.left * sx}px`;
-      span.style.width = `${line.width * sx}px`;
+    lastLine = item.line;
+    const span = document.createElement('span');
+    span.textContent = item.text;
+    const fontSize = (item.fontSize > 0 ? item.fontSize : 10) * sy;
+    const ascent = useFont(fontSize);
+    const originX = item.originX * sx;
+    const originY = item.originY * sy;
+    const targetWidth = Math.hypot(item.advanceX * sx, item.advanceY * sy);
+    const measuredWidth = widthOf(item.text, fontSize);
+    const scaleX = targetWidth > 0 && measuredWidth > 0 ? targetWidth / measuredWidth : 1;
+    const angle = item.angle || 0;
+    if (item.rtl && Math.abs(angle) < 1) {
+      // The item origin is the visual left edge of the run; the logical
+      // text is right-aligned inside the advance box.
+      span.style.left = originX + 'px';
+      span.style.top = originY - ascent + 'px';
+      span.style.width = targetWidth + 'px';
       span.style.textAlign = 'right';
       span.style.direction = 'rtl';
     } else {
-      // The substitute face has different advances from the PDF font.  Scale
-      // along the text axis so the last glyph lands on the PDF line's end.
-      const targetWidth =
-        line.orientation % 180 === 0 ? line.width * sx : line.height * sy;
-      const measuredWidth = widthOf(line.text, fontSize);
-      if (targetWidth > 0 && measuredWidth > 0) {
-        const scaleX = targetWidth / measuredWidth;
-        if (Math.abs(scaleX - 1) > 0.01) {
-          transforms.push(`scaleX(${scaleX})`);
-        }
-      }
+      const radians = (angle * Math.PI) / 180;
+      span.style.left = originX + ascent * Math.sin(radians) + 'px';
+      span.style.top = originY - ascent * Math.cos(radians) + 'px';
+      const transforms = [];
+      if (angle !== 0) transforms.push('rotate(' + angle + 'deg)');
+      if (Math.abs(scaleX - 1) > 0.01) transforms.push('scaleX(' + scaleX + ')');
+      if (transforms.length) span.style.transform = transforms.join(' ');
+      span.style.transformOrigin = '0 0';
     }
-    if (transforms.length) {
-      span.style.transform = transforms.join(' ');
-    }
+    span.style.fontFamily = FONT_FAMILY;
+    span.style.fontSize = fontSize + 'px';
     layer.appendChild(span);
     count += 1;
   }
   return count;
 }
 
-export function pageText(lines) {
-  return (lines || []).map((line) => line.text).join('\n');
+export function pageText(items) {
+  const groups = new Map();
+  for (const item of items || []) {
+    const line = item.line ?? 0;
+    let group = groups.get(line);
+    if (!group) {
+      group = [];
+      groups.set(line, group);
+    }
+    group.push(item);
+  }
+  const lines = [];
+  for (const group of groups.values()) {
+    group.sort((a, b) => (a.column || 0) - (b.column || 0));
+    const first = group[0];
+    lines.push(first.lineText ?? first.text ?? '');
+  }
+  return lines.join('\n');
 }

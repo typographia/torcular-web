@@ -213,7 +213,7 @@ self.onmessage = async (event) => {
           page: message.page,
           width,
           height,
-          lines: document.page_text_runs(message.page),
+          items: document.page_text_items(message.page),
         });
         break;
       }

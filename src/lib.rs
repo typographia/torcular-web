@@ -2411,8 +2411,25 @@ impl TorcularDocument {
                 _ => (x - crop_left, crop_top - y),
             }
         };
+        let items = layout.text_items();
+        let lines = layout.text_item_lines_for(&items);
+        let mut line_metadata: std::collections::HashMap<u32, (u32, u32, bool, Option<String>)> =
+            std::collections::HashMap::new();
+        for (line_index, line) in lines.iter().enumerate() {
+            for (column, item_index) in line.items.iter().enumerate() {
+                line_metadata.insert(
+                    *item_index,
+                    (
+                        line_index as u32,
+                        column as u32,
+                        column + 1 == line.items.len(),
+                        (column == 0).then(|| line.text.clone()),
+                    ),
+                );
+            }
+        }
         let array = js_sys::Array::new();
-        for item in layout.text_items() {
+        for (index, item) in items.iter().enumerate() {
             let (origin_x, origin_y) = map_point(item.origin[0], item.origin[1]);
             let (end_x, end_y) = map_point(
                 item.origin[0] + item.advance[0],
@@ -2436,6 +2453,16 @@ impl TorcularDocument {
             set_property(&object, "showObject", &JsValue::from_f64(f64::from(item.show_object)));
             set_property(&object, "glyphStart", &JsValue::from_f64(f64::from(item.glyph_start)));
             set_property(&object, "glyphLen", &JsValue::from_f64(f64::from(item.glyph_len)));
+            let (line, column, eol, line_text) = line_metadata
+                .get(&(index as u32))
+                .cloned()
+                .unwrap_or((0, 0, item.eol, None));
+            set_property(&object, "line", &JsValue::from_f64(f64::from(line)));
+            set_property(&object, "column", &JsValue::from_f64(f64::from(column)));
+            set_property(&object, "eol", &JsValue::from_bool(eol));
+            if let Some(text) = line_text {
+                set_property(&object, "lineText", &JsValue::from_str(&text));
+            }
             if let Some(mcid) = item.mcid {
                 set_property(&object, "mcid", &JsValue::from_f64(f64::from(mcid)));
             }

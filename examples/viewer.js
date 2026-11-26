@@ -533,7 +533,7 @@ function onPageText(message) {
   if (!entry || (!entry.rendered && !state.pending.has(message.page))) return;
   entry.pointWidth = message.width;
   entry.pointHeight = message.height;
-  buildTextLayer(entry.textLayer, entry.canvas, message.lines, message.width, message.height);
+  buildTextLayer(entry.textLayer, entry.canvas, message.items, message.width, message.height);
 }
 
 function onPageLinks(message) {

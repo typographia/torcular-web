@@ -38,14 +38,30 @@ function clearTextLayer() {
   textLayer.replaceChildren();
 }
 
-function buildTextLayer(lines, page_width, page_height) {
-  fillTextLayer(textLayer, canvas, lines, page_width, page_height);
-  last_text = { lines, page_width, page_height };
+function buildTextLayer(items, page_width, page_height) {
+  fillTextLayer(textLayer, canvas, items, page_width, page_height);
+  last_text = { items, page_width, page_height };
+  selectionSelfTest();
+}
+
+// Headless-test hook: select the whole text layer and leave the selected
+// string in the DOM.  `?selftest=1` keeps normal demos unchanged.
+function selectionSelfTest() {
+  if (!new URLSearchParams(location.search).has('selftest')) return;
+  const range = document.createRange();
+  range.selectNodeContents(textLayer);
+  const selection = window.getSelection();
+  selection.removeAllRanges();
+  selection.addRange(range);
+  const out = document.createElement('pre');
+  out.id = 'selection-selftest';
+  out.textContent = selection.toString();
+  document.body.appendChild(out);
 }
 
 function rebuildTextLayer() {
   if (last_text) {
-    buildTextLayer(last_text.lines, last_text.page_width, last_text.page_height);
+    buildTextLayer(last_text.items, last_text.page_width, last_text.page_height);
   }
 }
 
@@ -81,8 +97,8 @@ function handleMessage(message) {
       break;
     case 'text':
       if (message.id === current && message.page === current_page) {
-        buildTextLayer(message.lines, message.width, message.height);
-        const count = message.lines.length;
+        buildTextLayer(message.items, message.width, message.height);
+        const count = message.items.length;
         setStatus(
           `page ${message.page} at ${message.width}x${message.height} — ${count} text line${count === 1 ? '' : 's'}`,
         );
@@ -139,9 +155,9 @@ async function renderOnMainThread(bytes, page, dpi) {
       if (done % 8 === 0) setStatus(`tile ${done}/${total}`);
     }
   }
-  const lines = document.page_text_runs(page);
+  const items = document.page_text_items(page);
   const [page_width, page_height] = document.page_size(page, 72);
-  buildTextLayer(lines, page_width, page_height);
+  buildTextLayer(items, page_width, page_height);
   setStatus(`page ${page} at ${width}x${height} (main thread)`);
 }
 
@@ -244,11 +260,11 @@ if (autoFile) {
 dpiInput.addEventListener('change', render);
 
 copyButton.addEventListener('click', async () => {
-  if (!last_text || last_text.lines.length === 0) {
+  if (!last_text || last_text.items.length === 0) {
     setStatus('no text on this page (a scanned PDF needs an OCR layer)');
     return;
   }
-  const text = pageText(last_text.lines);
+  const text = pageText(last_text.items);
   try {
     await navigator.clipboard.writeText(text);
     setStatus(`copied ${text.length} characters`);
