@@ -63,6 +63,8 @@ const state = {
   restarts: 0,
   watchdog: null,
   watchdogMs: Math.max(1, Number(new URLSearchParams(location.search).get('watchdog')) || 20000),
+  renderer:
+    new URLSearchParams(location.search).get('renderer') === 'webgl' ? 'webgl' : 'canvas2d',
 };
 
 function setStatus(text) {
@@ -122,6 +124,9 @@ function handleMessage(message) {
       setStatus(`rendering page (${message.done}/${message.total})`);
       break;
     case 'done':
+      if (message.renderer) {
+        document.documentElement.dataset.renderer = message.renderer;
+      }
       onPageDone(message);
       break;
     case 'text':
@@ -387,6 +392,7 @@ function ensureRendered(page, generation) {
     id: state.docId,
     page,
     dpi: state.dpi,
+    renderer: state.renderer,
   };
   if (canvas) {
     // An OffscreenCanvas is only cloneable through the transfer list.

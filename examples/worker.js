@@ -55,6 +55,84 @@ async function core() {
   await ready;
 }
 
+function webglSurface(canvas) {
+  if (canvas.__torcularGl !== undefined) {
+    return canvas.__torcularGl;
+  }
+  let gl = null;
+  try {
+    gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: false });
+  } catch (error) {
+    gl = null;
+  }
+  if (!gl) {
+    canvas.__torcularGl = null;
+    return null;
+  }
+  const vertexSource = [
+    '#version 300 es',
+    'in vec2 a_pos;',
+    'in vec2 a_uv;',
+    'out vec2 v_uv;',
+    'void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }',
+  ].join('\n');
+  const fragmentSource = [
+    '#version 300 es',
+    'precision mediump float;',
+    'in vec2 v_uv;',
+    'uniform sampler2D u_tex;',
+    'out vec4 outColor;',
+    'void main() { outColor = texture(u_tex, v_uv); }',
+  ].join('\n');
+  const compile = (type, source) => {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(shader) || 'shader compile failed');
+    }
+    return shader;
+  };
+  try {
+    const program = gl.createProgram();
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, vertexSource));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, fragmentSource));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(program) || 'program link failed');
+    }
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, 1, 1, 1, 1]),
+      gl.STATIC_DRAW,
+    );
+    const stride = 4 * 4;
+    const position = gl.getAttribLocation(program, 'a_pos');
+    const uv = gl.getAttribLocation(program, 'a_uv');
+    gl.enableVertexAttribArray(position);
+    gl.vertexAttribPointer(position, 2, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(uv);
+    gl.vertexAttribPointer(uv, 2, gl.FLOAT, false, stride, 2 * 4);
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.useProgram(program);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    const surface = { gl, texture };
+    canvas.__torcularGl = surface;
+    return surface;
+  } catch (error) {
+    console.warn('WebGL2 unavailable, using Canvas2D:', error);
+    canvas.__torcularGl = null;
+    return null;
+  }
+}
+
 async function renderTiles(id, document, message) {
   const key = `${id}:${message.page}`;
   if (message.canvas) {
@@ -65,10 +143,16 @@ async function renderTiles(id, document, message) {
     throw new Error(`no canvas for document ${id} page ${message.page}`);
   }
   cancelled.delete(key);
-  const context = canvas.getContext('2d');
+  const surface = message.renderer === 'webgl' ? webglSurface(canvas) : null;
+  const context = surface ? null : canvas.getContext('2d');
   const [width, height] = document.page_size(message.page, message.dpi);
   canvas.width = width;
   canvas.height = height;
+  if (surface) {
+    surface.gl.viewport(0, 0, width, height);
+    surface.gl.clearColor(0, 0, 0, 0);
+    surface.gl.clear(surface.gl.COLOR_BUFFER_BIT);
+  }
   const tile = 256;
   const [cols, rows] = document.tile_grid(message.page, message.dpi, tile);
   const total = cols * rows;
@@ -85,8 +169,26 @@ async function renderTiles(id, document, message) {
       const pixels = document.render_tile(message.page, message.dpi, tx, ty, tile);
       const tw = Math.min(tile, width - tx * tile);
       const th = Math.min(tile, height - ty * tile);
-      const image = new ImageData(new Uint8ClampedArray(pixels), tw, th);
-      context.putImageData(image, tx * tile, ty * tile);
+      if (surface) {
+        const gl = surface.gl;
+        gl.bindTexture(gl.TEXTURE_2D, surface.texture);
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.RGBA,
+          tw,
+          th,
+          0,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          new Uint8Array(pixels),
+        );
+        gl.viewport(tx * tile, height - ty * tile - th, tw, th);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      } else {
+        const image = new ImageData(new Uint8ClampedArray(pixels), tw, th);
+        context.putImageData(image, tx * tile, ty * tile);
+      }
       done += 1;
       if (done % 8 === 0 || done === total) {
         self.postMessage({ type: 'progress', id, done, total });
@@ -109,6 +211,7 @@ async function renderTiles(id, document, message) {
     version: document.page_version(message.page),
     width,
     height,
+    renderer: surface ? 'webgl' : 'canvas2d',
   });
 }
 
