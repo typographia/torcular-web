@@ -48,6 +48,11 @@ export class PdfStreamLoader {
     this.concurrency = Math.max(1, concurrency);
   }
 
+  /** Signature report for the bytes assembled so far. */
+  verifySignatures() {
+    return this.sink.verify_signatures();
+  }
+
   /** Reads a `File`/`Blob` sequentially. */
   async readFile(file, { onProgress, signal } = {}) {
     this.sink.set_length(file.size);

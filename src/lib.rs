@@ -810,6 +810,75 @@ fn display_rect(info: &PageInfo, rect: torcular_layout::Rect) -> (f64, f64, f64,
 }
 
 #[wasm_bindgen]
+pub fn verify_signatures(bytes: &[u8]) -> Result<js_sys::Array, JsValue> {
+    let file = PdfFile::from_bytes(bytes.to_vec());
+    let document = file.document().map_err(js_error)?;
+    let signatures = torcular_content::document_signatures(&document);
+    let array = js_sys::Array::new();
+    for signature in signatures {
+        let verification = signature.verify(bytes);
+        let object = js_sys::Object::new();
+        let range = js_sys::Array::new();
+        for value in &signature.byte_range {
+            range.push(&JsValue::from_f64(*value as f64));
+        }
+        set_property(&object, "name", &JsValue::from_str(&signature.name));
+        set_property(&object, "signed", &JsValue::from_bool(signature.signed));
+        set_property(
+            &object,
+            "coversDocument",
+            &JsValue::from_bool(torcular_content::byte_range_covers_document(
+                &signature.byte_range,
+                bytes.len() as u64,
+            )),
+        );
+        set_property(&object, "byteRange", &range);
+        set_optional_string(&object, "subFilter", signature.sub_filter.as_deref());
+        set_optional_string(&object, "filter", signature.filter.as_deref());
+        set_optional_string(&object, "signerName", signature.signer_name.as_deref());
+        set_optional_string(&object, "signingTime", signature.signing_time.as_deref());
+        set_optional_string(&object, "reason", signature.reason.as_deref());
+        set_optional_string(&object, "location", signature.location.as_deref());
+        set_optional_string(&object, "contactInfo", signature.contact_info.as_deref());
+        set_property(
+            &object,
+            "contentsLength",
+            &JsValue::from_f64(signature.contents_len as f64),
+        );
+        set_property(&object, "verified", &JsValue::from_bool(verification.verified));
+        set_property(&object, "status", &JsValue::from_str(&verification.status));
+        set_optional_string(&object, "error", verification.error.as_deref());
+        set_optional_string(
+            &object,
+            "signerSubject",
+            verification.signer_subject.as_deref(),
+        );
+        set_optional_string(
+            &object,
+            "signerIssuer",
+            verification.signer_issuer.as_deref(),
+        );
+        set_optional_string(
+            &object,
+            "digestAlgorithm",
+            verification.digest_algorithm.as_deref(),
+        );
+        set_property(
+            &object,
+            "signedAttributes",
+            &JsValue::from_bool(verification.signed_attributes),
+        );
+        set_property(
+            &object,
+            "trusted",
+            &JsValue::from_bool(verification.certificate_trusted),
+        );
+        array.push(&object);
+    }
+    Ok(array)
+}
+
+#[wasm_bindgen]
 impl TorcularDocument {
     /// Parses the PDF once and keeps it for later tile renders.
     #[wasm_bindgen(constructor)]
@@ -2972,6 +3041,12 @@ impl PdfLoader {
     /// Total assembled length (may include not-yet-received gaps).
     pub fn len(&self) -> u32 {
         self.bytes.len() as u32
+    }
+
+    /// Verifies the signatures over the bytes assembled so far.  Call after
+    /// the reader reports complete; a partial buffer cannot verify.
+    pub fn verify_signatures(&self) -> Result<js_sys::Array, JsValue> {
+        verify_signatures(&self.bytes)
     }
 
     /// Bytes actually received so far (progress).

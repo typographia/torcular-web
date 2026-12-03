@@ -59,6 +59,18 @@
       #field-list a:hover { background: #e4ecf7; }
       #field-list a.filled { color: #0a7d32; }
       #field-list a:focus { outline: 2px solid rgba(26,115,232,0.5); background: #e8f0fe; }
+      #signature-list .signature {
+        border-left: 3px solid #9aa4af;
+        padding: 0.25rem 0.45rem;
+        margin: 0.3rem 0;
+        background: #f7f9fb;
+        font-size: 0.78rem;
+      }
+      #signature-list .signature[data-status="verified"] { border-left-color: #1a8f4c; }
+      #signature-list .signature[data-status="failed"] { border-left-color: #c62828; }
+      #signature-list .signature[data-status="unsupported"] { border-left-color: #c77700; }
+      #signature-list .signature strong { display: block; font-size: 0.82rem; }
+      #signature-list .signature .sig-detail { color: #56616d; overflow-wrap: anywhere; }
       main { flex: 1; overflow: auto; padding: 1.2rem 0 3rem; }
       #pages { display: flex; flex-direction: column; align-items: center; gap: 1.1rem; }
       .page {
@@ -168,6 +180,8 @@
         <h2 id="fields-heading" hidden>Fields</h2>
         <div id="field-list" role="list" aria-labelledby="fields-heading"></div>
         <button id="submit-form" type="button" hidden>Submit form</button>
+        <h2 id="signatures-heading" hidden>Signatures</h2>
+        <div id="signature-list" role="list" aria-labelledby="signatures-heading"></div>
         <p class="hint">Drag to select text. Ctrl/Cmd+C copies.</p>
       </aside>
       <main id="scroller">

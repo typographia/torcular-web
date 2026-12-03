@@ -32,6 +32,8 @@ const zoomEl = document.getElementById('zoom');
 const fieldsHeadingEl = document.getElementById('fields-heading');
 const fieldListEl = document.getElementById('field-list');
 const submitBtn = document.getElementById('submit-form');
+const signaturesHeadingEl = document.getElementById('signatures-heading');
+const signatureListEl = document.getElementById('signature-list');
 
 const state = {
   worker: null,
@@ -53,6 +55,7 @@ const state = {
   renderGeneration: 0,
   waiters: new Map(),
   formFields: [],
+  signatures: [],
   assignments: new Map(),
   focusedField: null,
   rotation: 0,
@@ -135,6 +138,10 @@ function handleMessage(message) {
       attachForms();
       renderFieldList();
       break;
+    case 'signatures':
+      state.signatures = message.signatures || [];
+      renderSignatures();
+      break;
     case 'saved':
       downloadBytes(message.bytes);
       state.assignments.clear();
@@ -190,6 +197,7 @@ function onReady(message) {
   state.drawnThumbs = [];
   state.waiters.clear();
   state.formFields = [];
+  state.signatures = message.signatures || [];
   state.assignments.clear();
   state.rotation = 0;
   pagesEl.replaceChildren();
@@ -197,11 +205,15 @@ function onReady(message) {
   state.pageEls = [];
   state.thumbEls = [];
   renderOutline(message.outline || []);
+  renderSignatures();
   const title = message.metadata?.title;
   document.title = title ? `${title} — Torcular` : 'Torcular viewer';
   if (typeof message.pages === 'number' && message.pages > 0) {
     post({ type: 'sizes', id: state.docId, dpi: 72, fit: true });
     post({ type: 'form-fields', id: state.docId });
+    if (message.signatures === undefined) {
+      post({ type: 'signatures', id: state.docId });
+    }
   }
   const total = message.pages;
   setStatus(total ? `${total} page(s) — ${title || 'untitled'}` : 'empty document');
@@ -851,6 +863,59 @@ function downloadBytes(bytes) {
   anchor.click();
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+function renderSignatures() {
+  const signatures = state.signatures || [];
+  signaturesHeadingEl.hidden = signatures.length === 0;
+  signatureListEl.replaceChildren();
+  for (const signature of signatures) {
+    const row = document.createElement('div');
+    row.className = 'signature';
+    row.setAttribute('role', 'listitem');
+    let status = 'unsigned';
+    let label = 'unsigned';
+    if (signature.signed) {
+      if (signature.status === 'verified') {
+        status = 'verified';
+        label = signature.trusted
+          ? 'signature valid · certificate trusted'
+          : 'signature valid · certificate untrusted';
+      } else if (signature.status === 'unsupported') {
+        status = 'unsupported';
+        label = 'unsupported';
+      } else {
+        status = 'failed';
+        label = 'invalid signature';
+      }
+    }
+    row.dataset.status = status;
+    const name = document.createElement('strong');
+    name.textContent = signature.name || 'Signature';
+    row.appendChild(name);
+    const details = [
+      label,
+      signature.signerSubject,
+      signature.signerName,
+      signature.reason,
+      signature.signingTime,
+      signature.subFilter,
+      signature.coversDocument ? 'covers whole document' : 'partial / malformed range',
+    ].filter(Boolean);
+    for (const text of details) {
+      const detail = document.createElement('div');
+      detail.className = 'sig-detail';
+      detail.textContent = text;
+      row.appendChild(detail);
+    }
+    if (signature.error) {
+      const error = document.createElement('div');
+      error.className = 'sig-detail';
+      error.textContent = signature.error;
+      row.appendChild(error);
+    }
+    signatureListEl.appendChild(row);
+  }
 }
 
 function renderOutline(items) {

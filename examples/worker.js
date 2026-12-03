@@ -27,11 +27,13 @@
 //   {type: 'text',       id, page, width, height, lines}
 //   {type: 'error',      id, message}
 
-import init, { TorcularDocument } from './pkg/torcular_web.js';
+import init, { TorcularDocument, verify_signatures } from './pkg/torcular_web.js';
 import { PdfFileRangeReader, PdfStreamLoader, PdfUrlRangeReader } from './loader.js';
 
 let ready = null;
 const documents = new Map();
+// Where a document came from, for the on-demand signature report.
+const sources = new Map();
 // Transferred OffscreenCanvas per rendered page.  The viewer releases pages
 // outside its ~10-page window (`release`), which zeroes the bitmap here; the
 // handle stays so a later render can reuse it.
@@ -105,7 +107,7 @@ async function renderTiles(id, document, message) {
   });
 }
 
-function readyMessage(id, document) {
+function readyMessage(id, document, signatures) {
   return {
     type: 'ready',
     id,
@@ -113,7 +115,17 @@ function readyMessage(id, document) {
     metadata: document.metadata(),
     outline: document.outline(),
     labels: document.page_labels(),
+    signatures,
   };
+}
+
+function signatureReport(bytes) {
+  try {
+    return verify_signatures(bytes);
+  } catch (error) {
+    console.warn('signature verification failed:', error);
+    return [];
+  }
 }
 
 self.onmessage = async (event) => {
@@ -123,9 +135,10 @@ self.onmessage = async (event) => {
     switch (message.type) {
       case 'open': {
         // wasm-bindgen slices take a Uint8Array view, not the ArrayBuffer.
-        const document = new TorcularDocument(new Uint8Array(message.bytes));
+        const bytes = new Uint8Array(message.bytes);
+        const document = new TorcularDocument(bytes);
         documents.set(message.id, document);
-        self.postMessage(readyMessage(message.id, document));
+        self.postMessage(readyMessage(message.id, document, signatureReport(bytes)));
         break;
       }
       case 'open-file': {
@@ -137,6 +150,7 @@ self.onmessage = async (event) => {
               reader.read(offset, length),
             );
             documents.set(message.id, document);
+            sources.set(message.id, { kind: 'file', file: message.file });
             self.postMessage(readyMessage(message.id, document));
             break;
           } catch (error) {
@@ -151,6 +165,7 @@ self.onmessage = async (event) => {
           onProgress: (loaded, total) =>
             self.postMessage({ type: 'read', id: message.id, loaded, total }),
         });
+        const signatures = loader.verifySignatures();
         const document = loader.finish({
           password: message.password,
           editing: message.editing,
@@ -159,8 +174,9 @@ self.onmessage = async (event) => {
           // the lazy shell a second time.
           lazy: message.lazy && !rangedFailed,
         });
+        sources.set(message.id, { kind: 'file', file: message.file });
         documents.set(message.id, document);
-        self.postMessage(readyMessage(message.id, document));
+        self.postMessage(readyMessage(message.id, document, signatures));
         break;
       }
       case 'open-url': {
@@ -172,6 +188,7 @@ self.onmessage = async (event) => {
             });
             const document = TorcularDocument.openRanged(reader.length, reader.read);
             documents.set(message.id, document);
+            sources.set(message.id, { kind: 'url', url: message.url });
             self.postMessage(readyMessage(message.id, document));
             break;
           } catch (error) {
@@ -186,13 +203,47 @@ self.onmessage = async (event) => {
           onProgress: (loaded, total) =>
             self.postMessage({ type: 'read', id: message.id, loaded, total }),
         });
+        const signatures = loader.verifySignatures();
         const document = loader.finish({
           password: message.password,
           editing: message.editing,
           lazy: message.lazy && !rangedFailed,
         });
+        sources.set(message.id, { kind: 'url', url: message.url });
         documents.set(message.id, document);
-        self.postMessage(readyMessage(message.id, document));
+        self.postMessage(readyMessage(message.id, document, signatures));
+        break;
+      }
+      case 'signatures': {
+        const source = sources.get(message.id);
+        if (!source) {
+          self.postMessage({ type: 'signatures', id: message.id, signatures: [] });
+          break;
+        }
+        try {
+          let bytes;
+          if (source.kind === 'file') {
+            bytes = new Uint8Array(
+              typeof FileReaderSync === 'function'
+                ? new FileReaderSync().readAsArrayBuffer(source.file)
+                : await source.file.arrayBuffer(),
+            );
+          } else {
+            bytes = new Uint8Array(await (await fetch(source.url)).arrayBuffer());
+          }
+          self.postMessage({
+            type: 'signatures',
+            id: message.id,
+            signatures: signatureReport(bytes),
+          });
+        } catch (error) {
+          self.postMessage({
+            type: 'signatures',
+            id: message.id,
+            signatures: [],
+            error: String(error),
+          });
+        }
         break;
       }
       case 'render': {
@@ -345,6 +396,7 @@ self.onmessage = async (event) => {
       case 'close': {
         const document = documents.get(message.id);
         documents.delete(message.id);
+        sources.delete(message.id);
         try {
           document?.free();
         } catch {
