@@ -1511,7 +1511,8 @@ impl TorcularDocument {
                 .map(js::JsValue::String)
                 .unwrap_or_else(|| js::JsValue::String(String::new())),
         )
-        .with_target(field.name.clone());
+        .with_target(field.name.clone())
+        .with_page(field.page.map(|page| page.saturating_sub(1)));
         if let Some((change, start, end)) = keystroke {
             event = event.with_change(change).with_selection(start, end);
         }
@@ -1526,6 +1527,7 @@ impl TorcularDocument {
                         .map(js::JsValue::String)
                         .unwrap_or_else(|| js::JsValue::String(String::new())),
                 )
+                .with_page(candidate.page.map(|page| page.saturating_sub(1)))
             })
             .collect::<Vec<_>>();
 
