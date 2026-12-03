@@ -1038,6 +1038,11 @@ function closeCurrentDocument() {
   state.printing = false;
 }
 
+function trustFingerprints() {
+  const values = new URLSearchParams(location.search).getAll('trust-sha256');
+  return values.flatMap((value) => value.split(',')).map((value) => value.trim()).filter(Boolean);
+}
+
 function openFile(file, { reset = true } = {}) {
   closeCurrentDocument();
   state.docId += 1;
@@ -1048,7 +1053,14 @@ function openFile(file, { reset = true } = {}) {
   setStatus(`opening ${file.name}...`);
   // Prefer true random access; the worker falls back to uploading the whole
   // file if the bytes are encrypted or the xref cannot be read in ranges.
-  post({ type: 'open-file', id: state.docId, file, lazy: true, ranged: true });
+  post({
+    type: 'open-file',
+    id: state.docId,
+    file,
+    lazy: true,
+    ranged: true,
+    trust: trustFingerprints(),
+  });
 }
 
 function openUrl(url, { reset = true } = {}) {
@@ -1059,7 +1071,14 @@ function openUrl(url, { reset = true } = {}) {
   state.rendered.clear();
   clearWatchdog();
   setStatus(`opening ${url}...`);
-  post({ type: 'open-url', id: state.docId, url, lazy: true, ranged: true });
+  post({
+    type: 'open-url',
+    id: state.docId,
+    url,
+    lazy: true,
+    ranged: true,
+    trust: trustFingerprints(),
+  });
 }
 
 document.getElementById('file').addEventListener('change', (event) => {

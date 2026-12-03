@@ -811,12 +811,39 @@ fn display_rect(info: &PageInfo, rect: torcular_layout::Rect) -> (f64, f64, f64,
 
 #[wasm_bindgen]
 pub fn verify_signatures(bytes: &[u8]) -> Result<js_sys::Array, JsValue> {
+    verify_signatures_with_policy(bytes, &torcular_content::NoTrust)
+}
+
+/// Like verify_signatures, with a host-provided pin list of signer SHA-256
+/// fingerprints.  The browser policy is independent of the native CLI
+/// --trust-sha256/trust-store configuration.
+#[wasm_bindgen]
+pub fn verify_signatures_with_trust(
+    bytes: &[u8],
+    fingerprints: js_sys::Array,
+) -> Result<js_sys::Array, JsValue> {
+    let mut pins = Vec::new();
+    for value in fingerprints.iter() {
+        if let Some(value) = value.as_string() {
+            pins.push(value);
+        }
+    }
+    verify_signatures_with_policy(
+        bytes,
+        &torcular_content::FingerprintTrust::new(pins),
+    )
+}
+
+fn verify_signatures_with_policy(
+    bytes: &[u8],
+    trust: &dyn torcular_content::SignatureTrustProvider,
+) -> Result<js_sys::Array, JsValue> {
     let file = PdfFile::from_bytes(bytes.to_vec());
     let document = file.document().map_err(js_error)?;
     let signatures = torcular_content::document_signatures(&document);
     let array = js_sys::Array::new();
     for signature in signatures {
-        let verification = signature.verify(bytes);
+        let verification = signature.verify_with_trust(bytes, trust);
         let object = js_sys::Object::new();
         let range = js_sys::Array::new();
         for value in &signature.byte_range {
@@ -873,6 +900,8 @@ pub fn verify_signatures(bytes: &[u8]) -> Result<js_sys::Array, JsValue> {
             "trusted",
             &JsValue::from_bool(verification.certificate_trusted),
         );
+        set_optional_string(&object, "trustError", verification.trust_error.as_deref());
+        set_optional_string(&object, "signerSha256", verification.signer_sha256.as_deref());
         array.push(&object);
     }
     Ok(array)
@@ -3047,6 +3076,14 @@ impl PdfLoader {
     /// the reader reports complete; a partial buffer cannot verify.
     pub fn verify_signatures(&self) -> Result<js_sys::Array, JsValue> {
         verify_signatures(&self.bytes)
+    }
+
+    /// Verify with a host-provided signer SHA-256 pin list.
+    pub fn verify_signatures_with_trust(
+        &self,
+        fingerprints: js_sys::Array,
+    ) -> Result<js_sys::Array, JsValue> {
+        verify_signatures_with_trust(&self.bytes, fingerprints)
     }
 
     /// Bytes actually received so far (progress).
