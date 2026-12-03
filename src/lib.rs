@@ -834,6 +834,18 @@ pub fn verify_signatures_with_trust(
     )
 }
 
+/// Verify with a host-supplied PEM root bundle (one or more CERTIFICATE
+/// blocks).  The browser can pass its own trust anchors without sharing the
+/// native CLI policy.
+#[wasm_bindgen]
+pub fn verify_signatures_with_trust_pem(
+    bytes: &[u8],
+    pem: &str,
+) -> Result<js_sys::Array, JsValue> {
+    let trust = torcular_content::ChainTrust::from_pem(pem).map_err(js_error)?;
+    verify_signatures_with_policy(bytes, &trust)
+}
+
 fn verify_signatures_with_policy(
     bytes: &[u8],
     trust: &dyn torcular_content::SignatureTrustProvider,
@@ -3084,6 +3096,11 @@ impl PdfLoader {
         fingerprints: js_sys::Array,
     ) -> Result<js_sys::Array, JsValue> {
         verify_signatures_with_trust(&self.bytes, fingerprints)
+    }
+
+    /// Verify with a host-provided PEM root bundle.
+    pub fn verify_signatures_with_trust_pem(&self, pem: &str) -> Result<js_sys::Array, JsValue> {
+        verify_signatures_with_trust_pem(&self.bytes, pem)
     }
 
     /// Bytes actually received so far (progress).
