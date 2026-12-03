@@ -254,6 +254,18 @@ self.onmessage = async (event) => {
         self.postMessage(readyMessage(message.id, document, signatures));
         break;
       }
+      case 'fonts': {
+        const document = documents.get(message.id);
+        if (!document) {
+          break;
+        }
+        try {
+          document.set_host_fonts(message.fonts || []);
+        } catch (error) {
+          console.warn('set_host_fonts failed:', error);
+        }
+        break;
+      }
       case 'signatures': {
         const source = sources.get(message.id);
         if (!source) {

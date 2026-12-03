@@ -185,6 +185,9 @@ function handleMessage(message) {
 }
 
 function onReady(message) {
+  if (hostFonts.length > 0) {
+    post({ type: 'fonts', id: message.id, fonts: hostFonts });
+  }
   state.pages = message.pages;
   state.labels = message.labels || [];
   state.sizes = [];
@@ -1056,6 +1059,33 @@ async function loadTrustStore() {
 }
 
 loadTrustStore();
+
+let hostFonts = [];
+
+async function loadHostFonts() {
+  const params = new URLSearchParams(location.search);
+  for (const spec of params.getAll('font')) {
+    const separator = spec.indexOf('|');
+    if (separator <= 0) {
+      console.warn('font parameter must be Family|URL:', spec);
+      continue;
+    }
+    const family = spec.slice(0, separator);
+    const url = spec.slice(separator + 1);
+    try {
+      const response = await fetch(url);
+      if (!response.ok) {
+        console.warn('font ' + family + ': HTTP ' + response.status);
+        continue;
+      }
+      hostFonts.push({ family, data: await response.arrayBuffer() });
+    } catch (error) {
+      console.warn('font ' + family + ':', error);
+    }
+  }
+}
+
+loadHostFonts();
 
 function trustFingerprints() {
   const values = new URLSearchParams(location.search).getAll('trust-sha256');
