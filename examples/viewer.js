@@ -1038,6 +1038,25 @@ function closeCurrentDocument() {
   state.printing = false;
 }
 
+let trustStorePem = '';
+
+async function loadTrustStore() {
+  const url = new URLSearchParams(location.search).get('trust-store');
+  if (!url) return;
+  try {
+    const response = await fetch(url);
+    if (!response.ok) {
+      console.warn('trust store ' + url + ': HTTP ' + response.status);
+      return;
+    }
+    trustStorePem = await response.text();
+  } catch (error) {
+    console.warn('trust store ' + url + ':', error);
+  }
+}
+
+loadTrustStore();
+
 function trustFingerprints() {
   const values = new URLSearchParams(location.search).getAll('trust-sha256');
   return values.flatMap((value) => value.split(',')).map((value) => value.trim()).filter(Boolean);
@@ -1060,6 +1079,7 @@ function openFile(file, { reset = true } = {}) {
     lazy: true,
     ranged: true,
     trust: trustFingerprints(),
+    trustPem: trustStorePem,
   });
 }
 
@@ -1078,6 +1098,7 @@ function openUrl(url, { reset = true } = {}) {
     lazy: true,
     ranged: true,
     trust: trustFingerprints(),
+    trustPem: trustStorePem,
   });
 }
 

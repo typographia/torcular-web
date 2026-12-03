@@ -27,7 +27,12 @@
 //   {type: 'text',       id, page, width, height, lines}
 //   {type: 'error',      id, message}
 
-import init, { TorcularDocument, verify_signatures, verify_signatures_with_trust } from './pkg/torcular_web.js';
+import init, {
+  TorcularDocument,
+  verify_signatures,
+  verify_signatures_with_trust,
+  verify_signatures_with_trust_pem,
+} from './pkg/torcular_web.js';
 import { PdfFileRangeReader, PdfStreamLoader, PdfUrlRangeReader } from './loader.js';
 
 let ready = null;
@@ -119,8 +124,11 @@ function readyMessage(id, document, signatures) {
   };
 }
 
-function signatureReport(bytes, trust = []) {
+function signatureReport(bytes, trust = [], trustPem = '') {
   try {
+    if (trustPem) {
+      return verify_signatures_with_trust_pem(bytes, trustPem);
+    }
     return trust && trust.length
       ? verify_signatures_with_trust(bytes, trust)
       : verify_signatures(bytes);
@@ -140,7 +148,13 @@ self.onmessage = async (event) => {
         const bytes = new Uint8Array(message.bytes);
         const document = new TorcularDocument(bytes);
         documents.set(message.id, document);
-        self.postMessage(readyMessage(message.id, document, signatureReport(bytes, message.trust || [])));
+        self.postMessage(
+          readyMessage(
+            message.id,
+            document,
+            signatureReport(bytes, message.trust || [], message.trustPem || ''),
+          ),
+        );
         break;
       }
       case 'open-file': {
@@ -152,7 +166,12 @@ self.onmessage = async (event) => {
               reader.read(offset, length),
             );
             documents.set(message.id, document);
-            sources.set(message.id, { kind: 'file', file: message.file, trust: message.trust || [] });
+            sources.set(message.id, {
+          kind: 'file',
+          file: message.file,
+          trust: message.trust || [],
+          trustPem: message.trustPem || '',
+        });
             self.postMessage(readyMessage(message.id, document));
             break;
           } catch (error) {
@@ -167,7 +186,9 @@ self.onmessage = async (event) => {
           onProgress: (loaded, total) =>
             self.postMessage({ type: 'read', id: message.id, loaded, total }),
         });
-        const signatures = loader.verifySignaturesWithTrust(message.trust || []);
+        const signatures = message.trustPem
+          ? loader.verifySignaturesWithTrustPem(message.trustPem)
+          : loader.verifySignaturesWithTrust(message.trust || []);
         const document = loader.finish({
           password: message.password,
           editing: message.editing,
@@ -176,7 +197,12 @@ self.onmessage = async (event) => {
           // the lazy shell a second time.
           lazy: message.lazy && !rangedFailed,
         });
-        sources.set(message.id, { kind: 'file', file: message.file, trust: message.trust || [] });
+        sources.set(message.id, {
+          kind: 'file',
+          file: message.file,
+          trust: message.trust || [],
+          trustPem: message.trustPem || '',
+        });
         documents.set(message.id, document);
         self.postMessage(readyMessage(message.id, document, signatures));
         break;
@@ -190,7 +216,12 @@ self.onmessage = async (event) => {
             });
             const document = TorcularDocument.openRanged(reader.length, reader.read);
             documents.set(message.id, document);
-            sources.set(message.id, { kind: 'url', url: message.url, trust: message.trust || [] });
+            sources.set(message.id, {
+          kind: 'url',
+          url: message.url,
+          trust: message.trust || [],
+          trustPem: message.trustPem || '',
+        });
             self.postMessage(readyMessage(message.id, document));
             break;
           } catch (error) {
@@ -205,13 +236,20 @@ self.onmessage = async (event) => {
           onProgress: (loaded, total) =>
             self.postMessage({ type: 'read', id: message.id, loaded, total }),
         });
-        const signatures = loader.verifySignaturesWithTrust(message.trust || []);
+        const signatures = message.trustPem
+          ? loader.verifySignaturesWithTrustPem(message.trustPem)
+          : loader.verifySignaturesWithTrust(message.trust || []);
         const document = loader.finish({
           password: message.password,
           editing: message.editing,
           lazy: message.lazy && !rangedFailed,
         });
-        sources.set(message.id, { kind: 'url', url: message.url, trust: message.trust || [] });
+        sources.set(message.id, {
+          kind: 'url',
+          url: message.url,
+          trust: message.trust || [],
+          trustPem: message.trustPem || '',
+        });
         documents.set(message.id, document);
         self.postMessage(readyMessage(message.id, document, signatures));
         break;
@@ -236,7 +274,7 @@ self.onmessage = async (event) => {
           self.postMessage({
             type: 'signatures',
             id: message.id,
-            signatures: signatureReport(bytes, source.trust || []),
+            signatures: signatureReport(bytes, source.trust || [], source.trustPem || ''),
           });
         } catch (error) {
           self.postMessage({

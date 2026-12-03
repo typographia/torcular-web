@@ -57,6 +57,10 @@ export class PdfStreamLoader {
     return this.sink.verify_signatures_with_trust(fingerprints);
   }
 
+  verifySignaturesWithTrustPem(pem) {
+    return this.sink.verify_signatures_with_trust_pem(pem);
+  }
+
   /** Reads a `File`/`Blob` sequentially. */
   async readFile(file, { onProgress, signal } = {}) {
     this.sink.set_length(file.size);
