@@ -32,12 +32,32 @@ function widthOf(text, fontSize) {
   return measure.measureText(text).width;
 }
 
+function flattenItems(items) {
+  // Items carry their ordered bidi spans; legacy callers without spans fall
+  // back to the item itself.  The item array is paint order, so the first
+  // appearance of a line is its reading order.
+  const pieces = [];
+  for (const item of items || []) {
+    if (Array.isArray(item.spans) && item.spans.length) {
+      for (const span of item.spans) {
+        pieces.push({
+          ...span,
+          line: span.line ?? item.line ?? 0,
+          spanStart: span.spanStart ?? 0,
+        });
+      }
+    } else {
+      pieces.push({ ...item, spanStart: item.column ?? 0 });
+    }
+  }
+  return pieces;
+}
+
 function groupItems(items) {
-  // The item array is paint order; line numbers are baseline-bucket order.
-  // Group in first-seen order (reading order), then order each line by the
-  // logical column the core assigned.
+  // Group in first-seen line order (reading order), then order each line by
+  // the span's character offset inside the bidi-reordered line text.
   const groups = new Map();
-  for (const item of items) {
+  for (const item of flattenItems(items)) {
     const line = item.line ?? 0;
     let group = groups.get(line);
     if (!group) {
@@ -48,7 +68,10 @@ function groupItems(items) {
   }
   const ordered = [];
   for (const group of groups.values()) {
-    group.sort((a, b) => (a.column || 0) - (b.column || 0));
+    group.sort(
+      (a, b) =>
+        (a.spanStart ?? a.column ?? 0) - (b.spanStart ?? b.column ?? 0),
+    );
     ordered.push(...group);
   }
   return ordered;
@@ -112,7 +135,7 @@ export function buildTextLayer(layer, canvas, items, pageWidth, pageHeight) {
 
 export function pageText(items) {
   const groups = new Map();
-  for (const item of items || []) {
+  for (const item of flattenItems(items)) {
     const line = item.line ?? 0;
     let group = groups.get(line);
     if (!group) {
@@ -123,9 +146,12 @@ export function pageText(items) {
   }
   const lines = [];
   for (const group of groups.values()) {
-    group.sort((a, b) => (a.column || 0) - (b.column || 0));
-    const first = group[0];
-    lines.push(first.lineText ?? first.text ?? '');
+    group.sort(
+      (a, b) =>
+        (a.spanStart ?? a.column ?? 0) - (b.spanStart ?? b.column ?? 0),
+    );
+    const first = group.find((item) => item.lineText) ?? group[0];
+    lines.push(first.lineText ?? group.map((item) => item.text ?? '').join(''));
   }
   return lines.join('\n');
 }

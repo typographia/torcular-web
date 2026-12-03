@@ -2365,7 +2365,9 @@ impl TorcularDocument {
     /// one shaped text item with its full matrix: slanted/sheared text keeps
     /// its angle, and mixed horizontal/vertical runs are returned separately.
     /// Geometry is in display-space points with the origin at the top-left of
-    /// the page; page `/Rotate` is applied.
+    /// the page; page `/Rotate` is applied.  Each item also carries its
+    /// ordered bidi `spans` (text, origin, advance, line, spanStart) so the
+    /// selection layer can render one DOM span per bidi span.
     pub fn page_text_items(&self, page: u32) -> Result<js_sys::Array, JsValue> {
         let info = self.page_info(page).map_err(js_error)?.clone();
         let search = self.fonts.clone();
@@ -2428,6 +2430,21 @@ impl TorcularDocument {
                 );
             }
         }
+        // The item order is paint order; the line's span order is the bidi
+        // order.  Attach the ordered spans to their source item so the
+        // selection layer can render one DOM span per bidi span.
+        let mut spans_by_item: std::collections::HashMap<
+            u32,
+            Vec<(usize, &torcular_layout::TextItemLine, &torcular_layout::TextItemSpan)>,
+        > = std::collections::HashMap::new();
+        for (line_index, line) in lines.iter().enumerate() {
+            for span in &line.spans {
+                spans_by_item
+                    .entry(span.item)
+                    .or_default()
+                    .push((line_index, line, span));
+            }
+        }
         let array = js_sys::Array::new();
         for (index, item) in items.iter().enumerate() {
             let (origin_x, origin_y) = map_point(item.origin[0], item.origin[1]);
@@ -2462,6 +2479,53 @@ impl TorcularDocument {
             set_property(&object, "eol", &JsValue::from_bool(eol));
             if let Some(text) = line_text {
                 set_property(&object, "lineText", &JsValue::from_str(&text));
+            }
+            if let Some(entries) = spans_by_item.get(&(index as u32)) {
+                let spans = js_sys::Array::new();
+                for (line_index, line, span) in entries {
+                    let span_text: String = line
+                        .text
+                        .chars()
+                        .skip(span.start as usize)
+                        .take((span.end - span.start) as usize)
+                        .collect();
+                    let (origin_x, origin_y) = map_point(span.origin[0], span.origin[1]);
+                    let (end_x, end_y) = map_point(
+                        span.origin[0] + span.advance[0],
+                        span.origin[1] + span.advance[1],
+                    );
+                    let advance_x = end_x - origin_x;
+                    let advance_y = end_y - origin_y;
+                    let piece = js_sys::Object::new();
+                    set_property(&piece, "text", &JsValue::from_str(&span_text));
+                    set_property(&piece, "originX", &JsValue::from_f64(origin_x));
+                    set_property(&piece, "originY", &JsValue::from_f64(origin_y));
+                    set_property(&piece, "advanceX", &JsValue::from_f64(advance_x));
+                    set_property(&piece, "advanceY", &JsValue::from_f64(advance_y));
+                    set_property(
+                        &piece,
+                        "angle",
+                        &JsValue::from_f64(advance_y.atan2(advance_x).to_degrees()),
+                    );
+                    set_property(&piece, "fontSize", &JsValue::from_f64(span.font_size));
+                    set_property(&piece, "rtl", &JsValue::from_bool(span.rtl));
+                    set_property(&piece, "vertical", &JsValue::from_bool(span.vertical));
+                    set_property(&piece, "line", &JsValue::from_f64(*line_index as f64));
+                    set_property(
+                        &piece,
+                        "spanStart",
+                        &JsValue::from_f64(f64::from(span.start)),
+                    );
+                    set_property(&piece, "spanEnd", &JsValue::from_f64(f64::from(span.end)));
+                    if span.start == 0 {
+                        set_property(&piece, "lineText", &JsValue::from_str(&line.text));
+                    }
+                    if span.end as usize == line.text.chars().count() {
+                        set_property(&piece, "eol", &JsValue::from_bool(true));
+                    }
+                    spans.push(&piece);
+                }
+                set_property(&object, "spans", &spans);
             }
             if let Some(mcid) = item.mcid {
                 set_property(&object, "mcid", &JsValue::from_f64(f64::from(mcid)));
