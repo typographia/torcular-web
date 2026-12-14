@@ -146,6 +146,7 @@ struct SearchHit {
     height: f64,
     match_start: f64,
     match_length: f64,
+    char_indices: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -182,26 +183,16 @@ fn run_char_offsets(line_text: &str, run_texts: &[&str]) -> Vec<Option<usize>> {
     offsets
 }
 
-/// Union of the glyph boxes covering `start..start+len` characters.
-fn glyph_span_rect(glyphs: &[LineGlyph], start: usize, len: usize) -> Option<(f64, f64, f64, f64)> {
-    if glyphs.is_empty() || len == 0 {
-        return None;
-    }
-    let end = start.saturating_add(len);
-    let (mut left, mut top) = (f64::INFINITY, f64::INFINITY);
-    let (mut right, mut bottom) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    let mut found = false;
-    for glyph in glyphs {
-        if glyph.end <= start || glyph.start >= end {
-            continue;
-        }
-        found = true;
-        left = left.min(glyph.left);
-        top = top.min(glyph.top);
-        right = right.max(glyph.left + glyph.width);
-        bottom = bottom.max(glyph.top + glyph.height);
-    }
-    found.then_some((left, top, right - left, bottom - top))
+/// Quantise a display-space rectangle (top-down points) into the micro-point
+/// `Rect` the shared search engine uses.  The adapter converts back.
+fn rect_to_micro(left: f64, top: f64, width: f64, height: f64) -> torcular_layout::Rect {
+    let micro = |value: f64| (value * 1_000_000.0).round() as i64;
+    torcular_layout::Rect::new(
+        micro(left),
+        micro(top),
+        micro(left + width),
+        micro(top + height),
+    )
 }
 
 fn set_property(object: &js_sys::Object, key: &str, value: &JsValue) {
@@ -1684,11 +1675,11 @@ impl TorcularDocument {
         array
     }
 
-    /// Case-insensitive text search.  Returns one `{page, text, left, top,
-    /// width, height}` entry per matching text line (display-space points).
-    /// Pass `page` to search one page; without it every page is extracted,
-    /// which is intentionally synchronous and belongs in a worker for large
-    /// documents.  Highlights are line-level, not character-level.
+    /// Case-insensitive text search through the shared layout engine.  Returns
+    /// one `{page, text, left, top, width, height, matchStart, matchLength,
+    /// charIndices}` entry per hit (display-space points).  Pass `page` to
+    /// search one page; without it every page is extracted, which is
+    /// intentionally synchronous and belongs in a worker for large documents.
     pub fn search(&self, query: &str, page: Option<u32>) -> js_sys::Array {
         let array = js_sys::Array::new();
         for hit in self.search_hits_impl(query, page) {
@@ -1701,6 +1692,11 @@ impl TorcularDocument {
             set_property(&object, "height", &JsValue::from_f64(hit.height));
             set_property(&object, "matchStart", &JsValue::from_f64(hit.match_start));
             set_property(&object, "matchLength", &JsValue::from_f64(hit.match_length));
+            let indices = js_sys::Array::new();
+            for index in &hit.char_indices {
+                indices.push(&JsValue::from_f64(f64::from(*index)));
+            }
+            set_property(&object, "charIndices", &indices);
             array.push(&object);
         }
         array
@@ -1708,7 +1704,7 @@ impl TorcularDocument {
 
     fn search_hits_impl(&self, query: &str, page: Option<u32>) -> Vec<SearchHit> {
         let mut hits = Vec::new();
-        let needle = query.trim().to_lowercase();
+        let needle = query.trim();
         if needle.is_empty() {
             return hits;
         }
@@ -1716,13 +1712,16 @@ impl TorcularDocument {
             Some(page) => vec![page],
             None => (1..=self.pages.len() as u32).collect(),
         };
+        let policy = torcular_layout::search::SearchPolicy::default();
         for page in pages {
             let Ok(lines) = self.page_text_lines_impl(page) else {
                 continue;
             };
-            // The selectable layer splits one layout line into per-run
-            // spans; a query must search the whole line text so phrases that
-            // cross a font change still match.
+            // One logical line may arrive as several per-run spans; group them
+            // so a query can cross a font change, then hand the line to the
+            // shared search engine.
+            let mut owned: Vec<(String, torcular_layout::Rect, Vec<torcular_layout::Rect>)> =
+                Vec::new();
             let mut index = 0usize;
             while index < lines.len() {
                 let start = index;
@@ -1734,35 +1733,6 @@ impl TorcularDocument {
                 let first = &group[0];
                 let rtl = group.iter().any(|line| line.rtl);
 
-                // Exact glyph boxes across the runs, shifted into line-text
-                // coordinates.  Any run without an offset breaks the mapping.
-                let mut glyphs = Vec::new();
-                if !rtl {
-                    let mut exact = true;
-                    for run in group {
-                        match run.run_start {
-                            Some(offset) => {
-                                for glyph in &run.glyphs {
-                                    glyphs.push(LineGlyph {
-                                        start: glyph.start + offset,
-                                        end: glyph.end + offset,
-                                        ..*glyph
-                                    });
-                                }
-                            }
-                            None => {
-                                exact = false;
-                                break;
-                            }
-                        }
-                    }
-                    if !exact {
-                        glyphs.clear();
-                    }
-                }
-
-                // Union of the run boxes: the fallback proportional highlight
-                // and the exact union both use it.
                 let (mut box_left, mut box_top) = (f64::INFINITY, f64::INFINITY);
                 let (mut box_right, mut box_bottom) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
                 for run in group {
@@ -1771,63 +1741,64 @@ impl TorcularDocument {
                     box_right = box_right.max(run.left + run.width);
                     box_bottom = box_bottom.max(run.top + run.height);
                 }
-                let (line_left, line_top, line_width, line_height) = (
-                    box_left,
-                    box_top,
-                    box_right - box_left,
-                    box_bottom - box_top,
-                );
-
-                let haystack = first.line_text.to_lowercase();
-                let total = haystack.chars().count().max(1) as f64;
-                let match_chars = needle.chars().count() as f64;
-                let mut offset = 0;
-                while let Some(position) = haystack[offset..].find(&needle) {
-                    let position = offset + position;
-                    offset = position + needle.len();
-                    let start_chars = haystack[..position].chars().count() as f64;
-                    // Exact glyph boxes when the line text maps to glyphs;
-                    // otherwise fall back to proportional placement in the
-                    // line box (RTL reordering, exotic case folding).
-                    let exact = if rtl {
-                        None
-                    } else {
-                        glyph_span_rect(&glyphs, start_chars as usize, match_chars as usize)
-                    };
-                    let (left, top, width, height) = exact.unwrap_or_else(|| {
-                        if first.orientation.abs() == 90 {
-                            (
-                                line_left,
-                                line_top + line_height * start_chars / total,
-                                line_width,
-                                line_height * match_chars / total,
-                            )
-                        } else {
-                            let fraction = start_chars / total;
-                            let fraction = if rtl {
-                                1.0 - fraction - match_chars / total
-                            } else {
-                                fraction
-                            };
-                            (
-                                line_left + line_width * fraction,
-                                line_top,
-                                line_width * match_chars / total,
-                                line_height,
-                            )
+                let line_rect = rect_to_micro(box_left, box_top, box_right - box_left, box_bottom - box_top);
+                let line_text = first.line_text.clone();
+                let char_count = line_text.chars().count();
+                let mut char_boxes = vec![torcular_layout::Rect::ZERO; char_count];
+                if !rtl {
+                    let mut exact = true;
+                    for run in group {
+                        let Some(offset) = run.run_start else {
+                            exact = false;
+                            break;
+                        };
+                        for glyph in &run.glyphs {
+                            let rect = rect_to_micro(glyph.left, glyph.top, glyph.width, glyph.height);
+                            let from = glyph.start + offset;
+                            let to = (glyph.end + offset).min(char_count);
+                            for slot in from..to {
+                                char_boxes[slot] = rect;
+                            }
                         }
-                    });
-                    hits.push(SearchHit {
-                        page,
-                        text: first.line_text.clone(),
-                        left,
-                        top,
-                        width: width.max(1.0),
-                        height,
-                        match_start: start_chars,
-                        match_length: match_chars,
-                    });
+                    }
+                    if !exact {
+                        char_boxes.clear();
+                    }
                 }
+                owned.push((line_text, line_rect, char_boxes));
+            }
+            let search_lines: Vec<torcular_layout::search::SearchLine<'_>> = owned
+                .iter()
+                .map(|(text, rect, boxes)| torcular_layout::search::SearchLine {
+                    text,
+                    rect: *rect,
+                    char_boxes: boxes,
+                })
+                .collect();
+            let page_hits = torcular_layout::search::search_page(
+                &torcular_layout::search::SearchPage {
+                    index: page,
+                    lines: &search_lines,
+                },
+                needle,
+                &policy,
+            );
+            for hit in page_hits {
+                let left = hit.rect.left as f64 / 1_000_000.0;
+                let top = hit.rect.bottom as f64 / 1_000_000.0;
+                let width = (hit.rect.right - hit.rect.left) as f64 / 1_000_000.0;
+                let height = (hit.rect.top - hit.rect.bottom) as f64 / 1_000_000.0;
+                hits.push(SearchHit {
+                    page: hit.page,
+                    text: hit.line_text,
+                    left,
+                    top,
+                    width: width.max(1.0),
+                    height,
+                    match_start: hit.match_start as f64,
+                    match_length: hit.match_length as f64,
+                    char_indices: hit.char_indices,
+                });
             }
         }
         hits

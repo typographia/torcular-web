@@ -53,6 +53,8 @@ export interface SearchHit {
   height: number;
   matchStart: number;
   matchLength: number;
+  /** Char offsets of the hit in the page's logical character stream. */
+  charIndices?: number[];
 }
 
 /** A text line for a DOM selection layer, in display-space points. */
