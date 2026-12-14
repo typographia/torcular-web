@@ -386,6 +386,31 @@ export class TorcularDocument {
 
   /** Number of pages in the document. */
   page_count(): number;
+  /**
+   * Extracts the 1-based pages in `spec` (e.g. `"1-3,7"`) into a new PDF
+   * and returns its bytes.
+   */
+  extractPages(spec: string): Uint8Array;
+  /**
+   * Merges `other` after this document into a new PDF and returns its
+   * bytes.  `other` is parsed with an empty password.
+   */
+  mergeWith(other: Uint8Array): Uint8Array;
+  /**
+   * Removes the 1-based pages in `spec` (e.g. `"4"` or `"1-3,7"`) and
+   * returns the edited PDF bytes.  This handle is unchanged.
+   */
+  removePages(spec: string): Uint8Array;
+  /**
+   * Adds `deg` (a multiple of 90) to the 1-based page's `/Rotate` and
+   * returns the edited PDF bytes.  This handle is unchanged.
+   */
+  rotatePage(page: number, deg: number): Uint8Array;
+  /**
+   * Moves the 1-based `from` page so it starts at `to` and returns the
+   * edited PDF bytes.  This handle is unchanged.
+   */
+  movePage(from: number, to: number): Uint8Array;
   /** Raster size `[width, height]` of a page (1-based) at `dpi`. */
   page_size(page: number, dpi: number): PixelSize;
   /**

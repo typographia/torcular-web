@@ -910,6 +910,55 @@ fn verify_signatures_with_policy(
     Ok(array)
 }
 
+/// Expands a 1-based page spec (`1-3,7`) preserving first-seen order.
+fn parse_page_spec(value: &str) -> Result<Vec<u32>, String> {
+    let mut pages = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for part in value.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err("empty range".to_string());
+        }
+        let (start, end) = match part.split_once('-') {
+            Some((start, end)) => (
+                start
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid page {start:?}"))?,
+                end.trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid page {end:?}"))?,
+            ),
+            None => {
+                let page = part
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid page {part:?}"))?;
+                (page, page)
+            }
+        };
+        if start == 0 || end < start {
+            return Err(format!("invalid range {part:?}"));
+        }
+        for page in start..=end {
+            if seen.insert(page) {
+                pages.push(page);
+            }
+        }
+    }
+    if pages.is_empty() {
+        return Err("empty range".to_string());
+    }
+    Ok(pages)
+}
+
+fn save_document_bytes(mut document: Document) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    document
+        .save_to(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    Ok(bytes)
+}
+
 #[wasm_bindgen]
 impl TorcularDocument {
     /// Parses the PDF once and keeps it for later tile renders.
@@ -1250,6 +1299,79 @@ impl TorcularDocument {
         })?;
         write_with_filled_form(source, values, flatten, incremental)
             .map_err(|error| error.to_string())
+    }
+
+    /// Returns a full document for a structural page edit.  Lazy documents
+    /// are materialised from their held bytes; a sparse range load cannot be
+    /// saved and is rejected, like `save_with_form_values`.
+    fn structural_document(&self) -> Result<Document, String> {
+        if let Some(lazy) = &self.lazy {
+            if lazy.reader.borrow().is_sparse() {
+                return Err(
+                    "document was opened through a range source; reopen it with the full bytes to edit pages"
+                        .to_string(),
+                );
+            }
+            let file = PdfFile::from_bytes(lazy.reader.borrow().buffer.to_vec());
+            return file.document().map_err(|error| error.to_string());
+        }
+        Ok(self.document.clone())
+    }
+
+    /// Extracts the pages in `spec` (`1-3,7`) into a new PDF and returns its
+    /// bytes.
+    #[wasm_bindgen(js_name = extractPages)]
+    pub fn extract_pages(&self, spec: &str) -> Result<Vec<u8>, JsValue> {
+        let pages = parse_page_spec(spec).map_err(js_error)?;
+        let document = self.structural_document().map_err(js_error)?;
+        torcular_write::pages::extract_pages(&document, &pages)
+            .map_err(|error| js_error(error.to_string()))
+    }
+
+    /// Merges `other` after this document into a new PDF and returns its
+    /// bytes.  The other document is parsed with an empty password.
+    #[wasm_bindgen(js_name = mergeWith)]
+    pub fn merge_with(&self, other: &[u8]) -> Result<Vec<u8>, JsValue> {
+        let other_file = PdfFile::from_bytes(other.to_vec());
+        let other = other_file.document().map_err(js_error)?;
+        let document = self.structural_document().map_err(js_error)?;
+        torcular_write::pages::merge(&[document, other])
+            .map_err(|error| js_error(error.to_string()))
+    }
+
+    /// Removes the pages in `spec` (`1-3,7`) and returns the edited PDF
+    /// bytes.  The handle itself is unchanged.
+    #[wasm_bindgen(js_name = removePages)]
+    pub fn remove_pages(&self, spec: &str) -> Result<Vec<u8>, JsValue> {
+        let pages = parse_page_spec(spec).map_err(js_error)?;
+        let mut document = self.structural_document().map_err(js_error)?;
+        torcular_write::pages::remove_pages(&mut document, &pages)
+            .map_err(|error| js_error(error.to_string()))?;
+        save_document_bytes(document).map_err(js_error)
+    }
+
+    /// Adds `deg` (a multiple of 90) to the 1-based page's `/Rotate` and
+    /// returns the edited PDF bytes.  The handle itself is unchanged.
+    #[wasm_bindgen(js_name = rotatePage)]
+    pub fn rotate_page(&self, page: u32, deg: i32) -> Result<Vec<u8>, JsValue> {
+        let mut document = self.structural_document().map_err(js_error)?;
+        torcular_write::pages::rotate_page(&mut document, page, deg)
+            .map_err(|error| js_error(error.to_string()))?;
+        save_document_bytes(document).map_err(js_error)
+    }
+
+    /// Moves the 1-based `from` page so it starts at `to` and returns the
+    /// edited PDF bytes.  The handle itself is unchanged.
+    #[wasm_bindgen(js_name = movePage)]
+    pub fn move_page(&self, from: u32, to: u32) -> Result<Vec<u8>, JsValue> {
+        let mut document = self.structural_document().map_err(js_error)?;
+        torcular_write::pages::move_pages(
+            &mut document,
+            torcular_write::pages::PageSelection::Indices(vec![from]),
+            to,
+        )
+        .map_err(|error| js_error(error.to_string()))?;
+        save_document_bytes(document).map_err(js_error)
     }
 
     fn from_document(document: Document, source: Option<PdfFile>) -> Result<Self, String> {
@@ -3234,6 +3356,104 @@ mod tests {
         let mut bytes = Vec::new();
         document.save_to(&mut bytes).unwrap();
         bytes
+    }
+
+    /// Three or more pages whose content streams read `Page <n>`.
+    fn pages_pdf(pages: u32) -> Vec<u8> {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let mut kids = Vec::new();
+        for number in 1..=pages {
+            let content_id = document.add_object(Stream::new(
+                dictionary! {},
+                format!("BT 12 Tf 72 720 Td (Page {number}) Tj ET").into_bytes(),
+            ));
+            let page_id = document.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(pages_id),
+                "Contents" => Object::Reference(content_id),
+            });
+            kids.push(Object::Reference(page_id));
+        }
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => i64::from(pages),
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        document.trailer.set("Root", Object::Reference(catalog_id));
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn page_contents(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let document = LopdfDocument::load_mem(bytes).expect("parses");
+        document
+            .get_pages()
+            .values()
+            .map(|id| {
+                let mut content = document.get_page_content(*id);
+                while matches!(content.last().copied(), Some(b'\n' | b'\r' | b' ')) {
+                    content.pop();
+                }
+                content
+            })
+            .collect()
+    }
+
+    fn page_rotate(bytes: &[u8], page: u32) -> Option<i64> {
+        let document = LopdfDocument::load_mem(bytes).expect("parses");
+        let id = *document.get_pages().get(&page).expect("page");
+        document
+            .get_dictionary(id)
+            .expect("page dict")
+            .get(b"Rotate")
+            .ok()
+            .and_then(|value| value.as_i64().ok())
+    }
+
+    #[test]
+    fn page_operations_round_trip() {
+        let source = pages_pdf(3);
+        let document = TorcularDocument::open(&source).unwrap();
+
+        let extracted = document.extract_pages("1,3").unwrap();
+        let extracted_contents = page_contents(&extracted);
+        assert_eq!(extracted_contents.len(), 2);
+        assert!(extracted_contents[0].ends_with(b"(Page 1) Tj ET"));
+        assert!(extracted_contents[1].ends_with(b"(Page 3) Tj ET"));
+
+        let removed = document.remove_pages("2").unwrap();
+        let removed_contents = page_contents(&removed);
+        assert_eq!(removed_contents.len(), 2);
+        assert!(removed_contents[0].ends_with(b"(Page 1) Tj ET"));
+        assert!(removed_contents[1].ends_with(b"(Page 3) Tj ET"));
+
+        let rotated = document.rotate_page(2, 90).unwrap();
+        assert_eq!(page_contents(&rotated).len(), 3);
+        assert_eq!(page_rotate(&rotated, 2), Some(90));
+        assert_eq!(page_rotate(&rotated, 1), None);
+
+        let moved = document.move_page(3, 1).unwrap();
+        let moved_contents = page_contents(&moved);
+        assert_eq!(moved_contents.len(), 3);
+        assert!(moved_contents[0].ends_with(b"(Page 3) Tj ET"));
+        assert!(moved_contents[1].ends_with(b"(Page 1) Tj ET"));
+        assert!(moved_contents[2].ends_with(b"(Page 2) Tj ET"));
+
+        let merged = document.merge_with(&pages_pdf(1)).unwrap();
+        let merged_contents = page_contents(&merged);
+        assert_eq!(merged_contents.len(), 4);
+        assert!(merged_contents[0].ends_with(b"(Page 1) Tj ET"));
+        assert!(merged_contents[3].ends_with(b"(Page 1) Tj ET"));
     }
 
     /// One page showing two Helvetica runs on one baseline.
