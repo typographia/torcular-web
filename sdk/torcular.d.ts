@@ -192,6 +192,47 @@ export type MarkupSubtype =
   | 'polyline';
 /** What a destructive edit did.  `savedIncrementally` is false when the
  * writer had to rewrite the file (redaction removes objects). */
+/** Canonical content manifest for the opened file. */
+export interface Manifest {
+  fileSha256: string;
+  rootSha256: string;
+  version: string;
+  bytes: number;
+  pages: { index: number; contentSha256: string }[];
+}
+
+/** One accessibility node (a structure element or its content). */
+export interface A11yNode {
+  role: string;
+  alt: string | null;
+  actualText: string | null;
+  title: string | null;
+  lang: string | null;
+  page: number | null;
+  mcid: number | null;
+  kids: A11yNode[];
+}
+
+/** Accessibility report over the structure tree. */
+export interface A11yReport {
+  language: string | null;
+  figuresWithoutAlt: number;
+  nodes: A11yNode[];
+}
+
+/** One image XObject; `pixels` is RGBA8 when the codec could decode it. */
+export interface ExtractedImage {
+  page: number;
+  name: string;
+  width: number;
+  height: number;
+  bpc: number;
+  colourSpace: string;
+  filter: string | null;
+  isMask: boolean;
+  pixels?: Uint8Array;
+}
+
 export interface EditReport {
   pagesTouched: number;
   operationsRemoved: number;
@@ -366,6 +407,24 @@ export class PdfLoader {
  * re-parsing the file and without re-rasterising an unchanged page.
  */
 export class TorcularDocument {
+  /** Canonical manifest: file hash, per-page content hashes, root hash. */
+  manifest(): Manifest;
+
+  /** Accessibility report over the structure tree; null when untagged. */
+  a11y_report(): A11yReport | null;
+
+  /** Image XObjects on a page, decoded to RGBA8 through the one codec path. */
+  page_images(page: number): ExtractedImage[];
+
+  /** Signs with a PEM key + certificate (PAdES-Basic); returns the saved PDF. */
+  sign(
+    key_pem: string,
+    cert_pem: string,
+    reason: string | null,
+    location: string | null,
+    field: string | null,
+  ): Uint8Array;
+
   /**
    * Parses the PDF once and keeps it for later tile renders (read-only).
    */

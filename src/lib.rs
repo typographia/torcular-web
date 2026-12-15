@@ -40,6 +40,7 @@ use torcular_write::annotation::{
 use torcular_write::annot_model::{create_annotation, AnnotSubtype, NewAnnotation};
 use torcular_write::formfill::{write_with_filled_form, FieldValue};
 use torcular_write::metadata::InfoEdits;
+use torcular_write::sign::{sign as sign_document, SignOptions, SigningKey};
 use torcular_write::redact::{RedactionPlan, RedactionRegion, RedactionReport};
 
 pub mod range_plan;
@@ -219,6 +220,30 @@ fn redaction_report_js(report: &RedactionReport) -> JsValue {
         "savedIncrementally",
         &JsValue::from_bool(report.saved_incrementally),
     );
+    object.into()
+}
+fn a11y_node_js(node: &torcular_content::a11y::A11yNode) -> JsValue {
+    let object = js_sys::Object::new();
+    set_property(&object, "role", &JsValue::from_str(&node.role));
+    set_optional_string(&object, "alt", node.alt.as_deref());
+    set_optional_string(&object, "actualText", node.actual_text.as_deref());
+    set_optional_string(&object, "title", node.title.as_deref());
+    set_optional_string(&object, "lang", node.lang.as_deref());
+    set_property(
+        &object,
+        "page",
+        &node.page.map_or(JsValue::NULL, |page| JsValue::from_f64(f64::from(page))),
+    );
+    set_property(
+        &object,
+        "mcid",
+        &node.mcid.map_or(JsValue::NULL, |mcid| JsValue::from_f64(f64::from(mcid))),
+    );
+    let kids = js_sys::Array::new();
+    for kid in &node.kids {
+        kids.push(&a11y_node_js(kid));
+    }
+    set_property(&object, "kids", &kids);
     object.into()
 }
 fn parse_quads(rects: &js_sys::Array, context: &str) -> Result<Vec<[f64; 4]>, JsValue> {
@@ -1807,6 +1832,132 @@ impl TorcularDocument {
             create_annotation(document, &spec).map_err(|error| error.to_string())?;
             Ok(())
         })
+    }
+    /// The canonical content manifest: file hash, per-page content hashes and
+    /// the root hash over them.  Requires the document bytes (an editing open
+    /// or a lazy shell).
+    pub fn manifest(&self) -> Result<js_sys::Object, JsValue> {
+        let manifest = self.manifest_impl().map_err(js_error)?;
+        let object = js_sys::Object::new();
+        set_property(&object, "fileSha256", &JsValue::from_str(&manifest.file_sha256));
+        set_property(&object, "rootSha256", &JsValue::from_str(&manifest.root_sha256));
+        set_property(&object, "version", &JsValue::from_str(&manifest.version));
+        set_property(&object, "bytes", &JsValue::from_f64(manifest.bytes as f64));
+        let pages = js_sys::Array::new();
+        for page in &manifest.pages {
+            let item = js_sys::Object::new();
+            set_property(&item, "index", &JsValue::from_f64(f64::from(page.index)));
+            set_property(
+                &item,
+                "contentSha256",
+                &JsValue::from_str(&page.content_sha256),
+            );
+            pages.push(&item);
+        }
+        set_property(&object, "pages", &pages);
+        Ok(object)
+    }
+
+    /// The accessibility report over the structure tree: language, the node
+    /// tree (role/alt/actualText/title/page/mcid) and how many figures carry
+    /// no alternative text.  `null` when the document is not tagged.
+    pub fn a11y_report(&self) -> Result<JsValue, JsValue> {
+        let Some(report) = torcular_content::a11y::accessibility_report(&self.document) else {
+            return Ok(JsValue::NULL);
+        };
+        let object = js_sys::Object::new();
+        set_optional_string(&object, "language", report.language.as_deref());
+        set_property(
+            &object,
+            "figuresWithoutAlt",
+            &JsValue::from_f64(report.figures_without_alt as f64),
+        );
+        let nodes = js_sys::Array::new();
+        for node in &report.nodes {
+            nodes.push(&a11y_node_js(node));
+        }
+        set_property(&object, "nodes", &nodes);
+        Ok(object.into())
+    }
+
+    /// Image XObjects on a page, decoded to RGBA8 through the one codec path.
+    pub fn page_images(&self, page: u32) -> Result<js_sys::Array, JsValue> {
+        let images = torcular_content::images::page_images(
+            &self.document,
+            page,
+            &torcular_render::CpuImageRasterizer,
+        )
+        .map_err(js_error)?;
+        let array = js_sys::Array::new();
+        for image in images {
+            let item = js_sys::Object::new();
+            set_property(&item, "page", &JsValue::from_f64(f64::from(image.page)));
+            set_property(&item, "name", &JsValue::from_str(&image.name));
+            set_property(&item, "width", &JsValue::from_f64(f64::from(image.width)));
+            set_property(&item, "height", &JsValue::from_f64(f64::from(image.height)));
+            set_property(&item, "bpc", &JsValue::from_f64(f64::from(image.bpc)));
+            set_property(
+                &item,
+                "colourSpace",
+                &JsValue::from_str(&image.colour_space),
+            );
+            set_optional_string(&item, "filter", image.filter.as_deref());
+            set_property(&item, "isMask", &JsValue::from_bool(image.is_mask));
+            if let Some(pixels) = &image.pixel_data {
+                set_property(
+                    &item,
+                    "pixels",
+                    &js_sys::Uint8Array::from(pixels.as_slice()).into(),
+                );
+            }
+            array.push(&item);
+        }
+        Ok(array)
+    }
+
+    /// Signs the document (PAdES-Basic) with a PEM key and certificate and
+    /// returns the incrementally saved bytes.
+    pub fn sign(
+        &self,
+        key_pem: &str,
+        cert_pem: &str,
+        reason: Option<String>,
+        location: Option<String>,
+        field: Option<String>,
+    ) -> Result<Vec<u8>, JsValue> {
+        let key = SigningKey::from_pkcs8_pem(key_pem).map_err(js_error)?;
+        let options = SignOptions {
+            reason,
+            location,
+            contact: None,
+            field,
+            rect: None,
+            name: None,
+            cert_pem: Some(cert_pem.to_string()),
+        };
+        self.with_editable_source(|source| {
+            sign_document(&source.bytes, &key, &options).map_err(|error| error.to_string())
+        })
+        .map_err(js_error)
+    }
+
+    fn manifest_impl(&self) -> Result<torcular_content::manifest::Manifest, String> {
+        let bytes = self.source_bytes()?;
+        Ok(torcular_content::manifest::document_manifest(
+            &self.document,
+            &bytes,
+        ))
+    }
+
+    /// The bytes the document was opened with, when they were retained.
+    fn source_bytes(&self) -> Result<Vec<u8>, String> {
+        if let Some(source) = &self.source {
+            return Ok(source.bytes.clone());
+        }
+        if let Some(lazy) = &self.lazy {
+            return Ok(lazy.reader.borrow().buffer.to_vec());
+        }
+        Err("document was opened read-only without its bytes".to_string())
     }
     fn import_xfdf_impl(&self, xml: &str) -> Result<Vec<u8>, String> {
         let parsed = torcular_write::xfdf::parse(xml)
@@ -5515,5 +5666,15 @@ mod tests {
             "expected an underline, got {:?}",
             annotations.iter().map(|a| a.subtype.clone()).collect::<Vec<_>>()
         );
+    }
+    #[test]
+    fn manifest_covers_the_file_and_every_page() {
+        let bytes = text_pdf("manifest me");
+        let document = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let manifest = document.manifest_impl().expect("manifest");
+        assert_eq!(manifest.bytes, bytes.len());
+        assert_eq!(manifest.pages.len(), 1);
+        assert_eq!(manifest.file_sha256.len(), 64);
+        assert_eq!(manifest.root_sha256.len(), 64);
     }
 }

@@ -692,7 +692,37 @@ self.onmessage = async (event) => {
         self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
         break;
       }
-      case 'markup': {
+      case 'manifest': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        self.postMessage({ type: 'manifest', id: message.id, manifest: document.manifest() });
+        break;
+      }
+      case 'a11y': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        self.postMessage({ type: 'a11y', id: message.id, report: document.a11y_report() });
+        break;
+      }
+      case 'images': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        self.postMessage({ type: 'images', id: message.id, page: message.page, images: document.page_images(message.page) });
+        break;
+      }
+      case 'sign': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.sign(
+          message.keyPem,
+          message.certPem,
+          message.reason ?? null,
+          message.location ?? null,
+          message.field ?? null,
+        );
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }      case 'markup': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         const bytes = document.add_markup(
