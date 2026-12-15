@@ -1,0 +1,602 @@
+//! Read API: page size, metadata, outline, links, search, labels, attachments, annotations, structure, fields.
+
+use super::*;
+
+#[wasm_bindgen]
+impl TorcularDocument {
+    /// Number of pages in the document.
+    pub fn page_count(&self) -> u32 {
+        self.pages.len() as u32
+    }
+
+    /// Raster size of a page (1-based) at `dpi` as `[width, height]`, using
+    /// the same rounding as the CPU renderer.
+    pub fn page_size(&self, page: u32, dpi: f32) -> Result<Box<[u32]>, JsValue> {
+        self.page_size_impl(page, dpi)
+            .map(|size| Box::new(size) as Box<[u32]>)
+            .map_err(js_error)
+    }
+
+    /// Document metadata as a plain object: title/author/subject/keywords/
+    /// creator/producer/created/modified, version, pageCount and encrypted.
+    pub fn metadata(&self) -> JsValue {
+        let metadata = document_metadata(&self.document);
+        let object = js_sys::Object::new();
+        set_optional_string(&object, "title", metadata.title.as_deref());
+        set_optional_string(&object, "author", metadata.author.as_deref());
+        set_optional_string(&object, "subject", metadata.subject.as_deref());
+        set_optional_string(&object, "keywords", metadata.keywords.as_deref());
+        set_optional_string(&object, "creator", metadata.creator.as_deref());
+        set_optional_string(&object, "producer", metadata.producer.as_deref());
+        set_optional_string(&object, "created", metadata.creation_date.as_deref());
+        set_optional_string(&object, "modified", metadata.modification_date.as_deref());
+        set_property(
+            &object,
+            "version",
+            &JsValue::from_str(&self.document.version),
+        );
+        set_property(
+            &object,
+            "pageCount",
+            &JsValue::from_f64(f64::from(self.pages.len() as u32)),
+        );
+        set_property(
+            &object,
+            "encrypted",
+            &JsValue::from_bool(self.document.was_encrypted()),
+        );
+        object.into()
+    }
+
+    /// Nested outline tree: `{title, page, count, style, color, action,
+    /// children}`.  `page` is 1-based; URI/Launch bookmarks carry `action`
+    /// instead.
+    pub fn outline(&self) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        let lazy_document = self.lazy.as_ref().and_then(|lazy| {
+            lazy.catalog_document(&self.document, b"Outlines", &[b"P", b"EF"])
+                .ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        if let Ok(items) = document_outlines(document) {
+            for item in items {
+                array.push(&outline_item_to_js(&item));
+            }
+        }
+        array
+    }
+
+    /// Link annotations with display-space rectangles in points (top-left
+    /// origin, page `/Rotate` applied).  Pass `page` to restrict the result.
+    pub fn links(&self, page: Option<u32>) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        let lazy_document = page.and_then(|page| {
+            let info = self.pages.iter().find(|info| info.index == page)?;
+            self.lazy.as_ref()?.page_document(&self.document, info).ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        for link in document_links(document) {
+            if page.is_some_and(|page| page != link.page) {
+                continue;
+            }
+            let Some(info) = self.pages.iter().find(|info| info.index == link.page) else {
+                continue;
+            };
+            let crop = &info.page_box.crop;
+            let crop_left = crop.left as f64 / 1_000_000.0;
+            let crop_bottom = crop.bottom as f64 / 1_000_000.0;
+            let crop_right = crop.right as f64 / 1_000_000.0;
+            let crop_top = crop.top as f64 / 1_000_000.0;
+            let rotate = info.page_box.rotate.rem_euclid(360);
+            let map_point = |x: f64, y: f64| -> (f64, f64) {
+                match rotate {
+                    90 => (y - crop_bottom, x - crop_left),
+                    180 => (crop_right - x, y - crop_bottom),
+                    270 => (crop_top - y, crop_right - x),
+                    _ => (x - crop_left, crop_top - y),
+                }
+            };
+            let rect = link.rect;
+            let corners = [
+                map_point(
+                    rect.left as f64 / 1_000_000.0,
+                    rect.bottom as f64 / 1_000_000.0,
+                ),
+                map_point(
+                    rect.left as f64 / 1_000_000.0,
+                    rect.top as f64 / 1_000_000.0,
+                ),
+                map_point(
+                    rect.right as f64 / 1_000_000.0,
+                    rect.bottom as f64 / 1_000_000.0,
+                ),
+                map_point(
+                    rect.right as f64 / 1_000_000.0,
+                    rect.top as f64 / 1_000_000.0,
+                ),
+            ];
+            let left = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+            let right = corners
+                .iter()
+                .map(|p| p.0)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let top = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+            let bottom = corners
+                .iter()
+                .map(|p| p.1)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let object = js_sys::Object::new();
+            set_property(&object, "page", &JsValue::from_f64(f64::from(link.page)));
+            set_property(&object, "left", &JsValue::from_f64(left));
+            set_property(&object, "top", &JsValue::from_f64(top));
+            set_property(&object, "width", &JsValue::from_f64(right - left));
+            set_property(&object, "height", &JsValue::from_f64(bottom - top));
+            set_property(&object, "target", &link_target_to_js(&link.target));
+            array.push(&object);
+        }
+        array
+    }
+
+    /// Case-insensitive text search through the shared layout engine.  Returns
+    /// one `{page, text, left, top, width, height, matchStart, matchLength,
+    /// charIndices}` entry per hit (display-space points).  Pass `page` to
+    /// search one page; without it every page is extracted, which is
+    /// intentionally synchronous and belongs in a worker for large documents.
+    pub fn search(&self, query: &str, page: Option<u32>) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        for hit in self.search_hits_impl(query, page) {
+            let object = js_sys::Object::new();
+            set_property(&object, "page", &JsValue::from_f64(f64::from(hit.page)));
+            set_property(&object, "text", &JsValue::from_str(&hit.text));
+            set_property(&object, "left", &JsValue::from_f64(hit.left));
+            set_property(&object, "top", &JsValue::from_f64(hit.top));
+            set_property(&object, "width", &JsValue::from_f64(hit.width));
+            set_property(&object, "height", &JsValue::from_f64(hit.height));
+            set_property(&object, "matchStart", &JsValue::from_f64(hit.match_start));
+            set_property(&object, "matchLength", &JsValue::from_f64(hit.match_length));
+            let indices = js_sys::Array::new();
+            for index in &hit.char_indices {
+                indices.push(&JsValue::from_f64(f64::from(*index)));
+            }
+            set_property(&object, "charIndices", &indices);
+            array.push(&object);
+        }
+        array
+    }
+
+    pub(crate) fn search_hits_impl(&self, query: &str, page: Option<u32>) -> Vec<SearchHit> {
+        let mut hits = Vec::new();
+        let needle = query.trim();
+        if needle.is_empty() {
+            return hits;
+        }
+        let pages: Vec<u32> = match page {
+            Some(page) => vec![page],
+            None => (1..=self.pages.len() as u32).collect(),
+        };
+        let policy = torcular_layout::search::SearchPolicy::default();
+        for page in pages {
+            let Ok(lines) = self.page_text_lines_impl(page) else {
+                continue;
+            };
+            // One logical line may arrive as several per-run spans; group them
+            // so a query can cross a font change, then hand the line to the
+            // shared search engine.
+            let mut owned: Vec<(String, torcular_layout::Rect, Vec<torcular_layout::Rect>)> =
+                Vec::new();
+            let mut index = 0usize;
+            while index < lines.len() {
+                let start = index;
+                let line_id = lines[start].line_id;
+                while index < lines.len() && lines[index].line_id == line_id {
+                    index += 1;
+                }
+                let group = &lines[start..index];
+                let first = &group[0];
+                let rtl = group.iter().any(|line| line.rtl);
+
+                let (mut box_left, mut box_top) = (f64::INFINITY, f64::INFINITY);
+                let (mut box_right, mut box_bottom) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for run in group {
+                    box_left = box_left.min(run.left);
+                    box_top = box_top.min(run.top);
+                    box_right = box_right.max(run.left + run.width);
+                    box_bottom = box_bottom.max(run.top + run.height);
+                }
+                let line_rect = rect_to_micro(box_left, box_top, box_right - box_left, box_bottom - box_top);
+                let line_text = first.line_text.clone();
+                let char_count = line_text.chars().count();
+                let mut char_boxes = vec![torcular_layout::Rect::ZERO; char_count];
+                if !rtl {
+                    let mut exact = true;
+                    for run in group {
+                        let Some(offset) = run.run_start else {
+                            exact = false;
+                            break;
+                        };
+                        for glyph in &run.glyphs {
+                            let rect = rect_to_micro(glyph.left, glyph.top, glyph.width, glyph.height);
+                            let from = glyph.start + offset;
+                            let to = (glyph.end + offset).min(char_count);
+                            for slot in from..to {
+                                char_boxes[slot] = rect;
+                            }
+                        }
+                    }
+                    if !exact {
+                        char_boxes.clear();
+                    }
+                }
+                owned.push((line_text, line_rect, char_boxes));
+            }
+            let search_lines: Vec<torcular_layout::search::SearchLine<'_>> = owned
+                .iter()
+                .map(|(text, rect, boxes)| torcular_layout::search::SearchLine {
+                    text,
+                    rect: *rect,
+                    char_boxes: boxes,
+                })
+                .collect();
+            let page_hits = torcular_layout::search::search_page(
+                &torcular_layout::search::SearchPage {
+                    index: page,
+                    lines: &search_lines,
+                },
+                needle,
+                &policy,
+            );
+            for hit in page_hits {
+                let left = hit.rect.left as f64 / 1_000_000.0;
+                let top = hit.rect.bottom as f64 / 1_000_000.0;
+                let width = (hit.rect.right - hit.rect.left) as f64 / 1_000_000.0;
+                let height = (hit.rect.top - hit.rect.bottom) as f64 / 1_000_000.0;
+                hits.push(SearchHit {
+                    page: hit.page,
+                    text: hit.line_text,
+                    left,
+                    top,
+                    width: width.max(1.0),
+                    height,
+                    match_start: hit.match_start as f64,
+                    match_length: hit.match_length as f64,
+                    char_indices: hit.char_indices,
+                });
+            }
+        }
+        hits
+    }
+
+    /// Page labels (`/PageLabels`): `[{page, label}]` with 1-based pages.
+    pub fn page_labels(&self) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        let lazy_document = self.lazy.as_ref().and_then(|lazy| {
+            lazy.catalog_document(&self.document, b"PageLabels", &[b"P"])
+                .ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        for label in document_page_labels(document) {
+            let object = js_sys::Object::new();
+            set_property(&object, "page", &JsValue::from_f64(f64::from(label.page)));
+            set_property(&object, "label", &JsValue::from_str(&label.label));
+            array.push(&object);
+        }
+        array
+    }
+
+    /// Embedded files (`/EmbeddedFiles`): metadata only, no payload bytes.
+    pub fn attachments(&self) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        let lazy_document = self.lazy.as_ref().and_then(|lazy| {
+            lazy.catalog_document(&self.document, b"Names", &[b"EF", b"P"])
+                .ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        for attachment in document_attachments(document) {
+            let object = js_sys::Object::new();
+            set_property(&object, "name", &JsValue::from_str(&attachment.name));
+            set_optional_string(&object, "description", attachment.description.as_deref());
+            set_optional_string(&object, "mimeType", attachment.mime_type.as_deref());
+            set_property(
+                &object,
+                "size",
+                &attachment
+                    .size
+                    .map_or(JsValue::NULL, |size| JsValue::from_f64(size as f64)),
+            );
+            set_optional_string(
+                &object,
+                "modificationDate",
+                attachment.modification_date.as_deref(),
+            );
+            array.push(&object);
+        }
+        array
+    }
+
+    /// Page annotations as data: `{page, subtype, rect, quadPoints, contents,
+    /// author, name, flags, color, uri, modificationDate}`.  `rect` and
+    /// `quadPoints` are display-space points (top-left origin, `/Rotate`
+    /// applied).  Appearance streams are already painted by `render_tile`.
+    pub fn annotations(&self, page: Option<u32>) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        for annotation in self.annotations_impl(page) {
+            let object = js_sys::Object::new();
+            set_property(
+                &object,
+                "page",
+                &JsValue::from_f64(f64::from(annotation.page)),
+            );
+            set_property(&object, "subtype", &JsValue::from_str(&annotation.subtype));
+            set_optional_string(&object, "contents", annotation.contents.as_deref());
+            set_optional_string(&object, "author", annotation.author.as_deref());
+            set_optional_string(&object, "name", annotation.name.as_deref());
+            set_optional_string(&object, "uri", annotation.uri.as_deref());
+            set_optional_string(
+                &object,
+                "modificationDate",
+                annotation.modification_date.as_deref(),
+            );
+            set_property(
+                &object,
+                "flags",
+                &JsValue::from_f64(f64::from(annotation.flags)),
+            );
+            match annotation.color {
+                Some([r, g, b]) => {
+                    let color = js_sys::Array::new();
+                    color.push(&JsValue::from_f64(f64::from(r)));
+                    color.push(&JsValue::from_f64(f64::from(g)));
+                    color.push(&JsValue::from_f64(f64::from(b)));
+                    set_property(&object, "color", &color);
+                }
+                None => set_property(&object, "color", &JsValue::NULL),
+            }
+            match annotation.rect {
+                Some((left, top, width, height)) => {
+                    let rect_object = js_sys::Object::new();
+                    set_property(&rect_object, "left", &JsValue::from_f64(left));
+                    set_property(&rect_object, "top", &JsValue::from_f64(top));
+                    set_property(&rect_object, "width", &JsValue::from_f64(width));
+                    set_property(&rect_object, "height", &JsValue::from_f64(height));
+                    set_property(&object, "rect", &rect_object);
+                }
+                None => set_property(&object, "rect", &JsValue::NULL),
+            }
+            let quads = js_sys::Array::new();
+            for (x, y) in &annotation.quad_points {
+                let pair = js_sys::Array::new();
+                pair.push(&JsValue::from_f64(*x));
+                pair.push(&JsValue::from_f64(*y));
+                quads.push(&pair);
+            }
+            set_property(&object, "quadPoints", &quads);
+            array.push(&object);
+        }
+        array
+    }
+
+    /// Plain-Rust annotation list backing `annotations()`; native tests use
+    /// this because `js_sys::Array` cannot be constructed without wasm.
+    pub(crate) fn annotations_impl(&self, page: Option<u32>) -> Vec<AnnotationInfo> {
+        let mut out = Vec::new();
+        let lazy_document = page.and_then(|page| {
+            let info = self.pages.iter().find(|info| info.index == page)?;
+            self.lazy.as_ref()?.page_document(&self.document, info).ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        for annotation in document_annotations(document) {
+            if page.is_some_and(|page| page != annotation.page) {
+                continue;
+            }
+            let Some(info) = self.pages.iter().find(|info| info.index == annotation.page) else {
+                continue;
+            };
+            let rect = annotation.rect.map(|rect| display_rect(info, rect));
+            let quad_points = annotation
+                .quad_points
+                .iter()
+                .map(|[x, y]| display_point(info, *x, *y))
+                .collect();
+            out.push(AnnotationInfo {
+                page: annotation.page,
+                subtype: annotation.subtype,
+                rect,
+                quad_points,
+                contents: annotation.contents,
+                author: annotation.author,
+                name: annotation.name,
+                uri: annotation.uri,
+                modification_date: annotation.modification_date,
+                flags: annotation.flags,
+                color: annotation.color,
+            });
+        }
+        out
+    }
+
+    /// Tagged-PDF structure tree, when present: `{kids, roleMap}`.  Elements
+    /// carry role, title, language, alt/actual text, page, mcid and nested
+    /// kids; marked-content and object references are leaves.  This is the
+    /// data a viewer needs for an accessibility tree or reading-order UI.
+    pub fn structure(&self) -> JsValue {
+        let lazy_document = self.lazy.as_ref().and_then(|lazy| {
+            lazy.catalog_document(&self.document, b"StructTreeRoot", &[])
+                .ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        let Some(tree) = document_structure(document) else {
+            return JsValue::NULL;
+        };
+        let object = js_sys::Object::new();
+        let kids = js_sys::Array::new();
+        for kid in &tree.kids {
+            kids.push(&structure_kid_to_js(kid, &self.pages));
+        }
+        set_property(&object, "kids", &kids);
+        let roles = js_sys::Object::new();
+        for (custom, standard) in &tree.role_map {
+            set_property(&roles, custom, &JsValue::from_str(standard));
+        }
+        set_property(&object, "roleMap", &roles);
+        object.into()
+    }
+
+    /// AcroForm fields as plain objects: `{name, fieldType, value,
+    /// defaultValue, options, optionLabels, selectedIndices, readOnly,
+    /// required, flags, maxLen, alignment, actions, rect}`.  `rect` is in
+    /// PDF user-space points (`left/bottom/right/top`); a viewer maps it to
+    /// display space for the widget's page.  See `save_with_form_values`,
+    /// `export_xfdf` and `import_xfdf` for writing values back.
+    pub fn form_fields(&self) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        for field in self.collected_form_fields() {
+            let object = js_sys::Object::new();
+            set_property(&object, "name", &JsValue::from_str(&field.name));
+            set_property(
+                &object,
+                "fieldType",
+                &JsValue::from_str(field.field_type.as_str()),
+            );
+            set_optional_string(&object, "value", field.value.as_deref());
+            set_optional_string(&object, "defaultValue", field.default_value.as_deref());
+            let options = js_sys::Array::new();
+            for option in &field.options {
+                options.push(&JsValue::from_str(option));
+            }
+            set_property(&object, "options", &options);
+            let labels = js_sys::Array::new();
+            for label in &field.option_labels {
+                labels.push(&JsValue::from_str(label));
+            }
+            set_property(&object, "optionLabels", &labels);
+            let selected = js_sys::Array::new();
+            for index in &field.selected_indices {
+                selected.push(&JsValue::from_f64(*index as f64));
+            }
+            set_property(&object, "selectedIndices", &selected);
+            set_property(&object, "readOnly", &JsValue::from_bool(field.read_only));
+            set_property(&object, "required", &JsValue::from_bool(field.required));
+            set_property(&object, "flags", &JsValue::from_f64(f64::from(field.flags)));
+            set_property(
+                &object,
+                "maxLen",
+                &field
+                    .max_len
+                    .map_or(JsValue::NULL, |value| JsValue::from_f64(value as f64)),
+            );
+            set_property(
+                &object,
+                "alignment",
+                &field
+                    .alignment
+                    .map_or(JsValue::NULL, |value| JsValue::from_f64(value as f64)),
+            );
+            let actions = js_sys::Object::new();
+            set_optional_string(&actions, "calculate", field.actions.calculate.as_deref());
+            set_optional_string(&actions, "format", field.actions.format.as_deref());
+            set_optional_string(&actions, "validate", field.actions.validate.as_deref());
+            set_optional_string(&actions, "keystroke", field.actions.keystroke.as_deref());
+            set_property(&object, "actions", &actions);
+            let widgets = js_sys::Array::new();
+            for widget in &field.widgets {
+                let item = js_sys::Object::new();
+                set_property(
+                    &item,
+                    "page",
+                    &widget
+                        .page
+                        .map_or(JsValue::NULL, |page| JsValue::from_f64(f64::from(page))),
+                );
+                set_optional_string(&item, "onState", widget.on_state.as_deref());
+                set_optional_string(&item, "currentState", widget.current_state.as_deref());
+                if let Some(rect) = widget.rect {
+                    let raw = js_sys::Object::new();
+                    set_property(
+                        &raw,
+                        "left",
+                        &JsValue::from_f64(rect.left as f64 / 1_000_000.0),
+                    );
+                    set_property(
+                        &raw,
+                        "bottom",
+                        &JsValue::from_f64(rect.bottom as f64 / 1_000_000.0),
+                    );
+                    set_property(
+                        &raw,
+                        "right",
+                        &JsValue::from_f64(rect.right as f64 / 1_000_000.0),
+                    );
+                    set_property(
+                        &raw,
+                        "top",
+                        &JsValue::from_f64(rect.top as f64 / 1_000_000.0),
+                    );
+                    set_property(&item, "rect", &raw);
+                    if let Some(page) = widget.page {
+                        if let Some(info) = self.pages.iter().find(|info| info.index == page) {
+                            let (left, top, width, height) = display_rect(info, rect);
+                            let display = js_sys::Object::new();
+                            set_property(&display, "left", &JsValue::from_f64(left));
+                            set_property(&display, "top", &JsValue::from_f64(top));
+                            set_property(&display, "width", &JsValue::from_f64(width));
+                            set_property(&display, "height", &JsValue::from_f64(height));
+                            set_property(&item, "displayRect", &display);
+                        }
+                    }
+                } else {
+                    set_property(&item, "rect", &JsValue::NULL);
+                }
+                widgets.push(&item);
+            }
+            set_property(&object, "widgets", &widgets);
+            set_property(
+                &object,
+                "page",
+                &field
+                    .page
+                    .map_or(JsValue::NULL, |page| JsValue::from_f64(f64::from(page))),
+            );
+            if let (Some(page), Some(rect)) = (field.page, field.rect) {
+                if let Some(info) = self.pages.iter().find(|info| info.index == page) {
+                    let (left, top, width, height) = display_rect(info, rect);
+                    let display = js_sys::Object::new();
+                    set_property(&display, "left", &JsValue::from_f64(left));
+                    set_property(&display, "top", &JsValue::from_f64(top));
+                    set_property(&display, "width", &JsValue::from_f64(width));
+                    set_property(&display, "height", &JsValue::from_f64(height));
+                    set_property(&object, "displayRect", &display);
+                }
+            }
+            match field.rect {
+                Some(rect) => {
+                    let object_rect = js_sys::Object::new();
+                    set_property(
+                        &object_rect,
+                        "left",
+                        &JsValue::from_f64(rect.left as f64 / 1_000_000.0),
+                    );
+                    set_property(
+                        &object_rect,
+                        "bottom",
+                        &JsValue::from_f64(rect.bottom as f64 / 1_000_000.0),
+                    );
+                    set_property(
+                        &object_rect,
+                        "right",
+                        &JsValue::from_f64(rect.right as f64 / 1_000_000.0),
+                    );
+                    set_property(
+                        &object_rect,
+                        "top",
+                        &JsValue::from_f64(rect.top as f64 / 1_000_000.0),
+                    );
+                    set_property(&object, "rect", &object_rect);
+                }
+                None => set_property(&object, "rect", &JsValue::NULL),
+            }
+            array.push(&object);
+        }
+        array
+    }
+
+}
