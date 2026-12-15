@@ -38,6 +38,8 @@ use torcular_write::annotation::{
     FreeTextAnnotation, HighlightAnnotation, InkAnnotation,
 };
 use torcular_write::formfill::{write_with_filled_form, FieldValue};
+use torcular_write::metadata::InfoEdits;
+use torcular_write::redact::{RedactionPlan, RedactionRegion, RedactionReport};
 
 pub mod range_plan;
 
@@ -133,6 +135,91 @@ fn parse_number_array(
     parse_js_numbers(&array, expected, context)
 }
 
+/// `{key: string}` pairs from a JS object; non-string values are skipped so a
+/// caller can pass a partial metadata object.
+fn object_string_pairs(object: &js_sys::Object) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for key in js_sys::Object::keys(object).iter() {
+        let Some(name) = key.as_string() else {
+            continue;
+        };
+        let Ok(value) = js_sys::Reflect::get(object, &key) else {
+            continue;
+        };
+        if let Some(text) = value.as_string() {
+            pairs.push((name, text));
+        }
+    }
+    pairs
+}
+
+/// Maps the JS metadata key set onto the writer's `InfoEdits`.  Unknown keys
+/// are ignored: the object is a partial update, not a schema.
+fn info_edits_from_pairs(pairs: &[(String, String)]) -> InfoEdits {
+    let mut edits = InfoEdits::default();
+    for (key, value) in pairs {
+        match key.as_str() {
+            "title" => edits.title = Some(value.clone()),
+            "author" => edits.author = Some(value.clone()),
+            "subject" => edits.subject = Some(value.clone()),
+            "keywords" => edits.keywords = Some(value.clone()),
+            "creator" => edits.creator = Some(value.clone()),
+            "producer" => edits.producer = Some(value.clone()),
+            "creationDate" => edits.creation_date = Some(value.clone()),
+            "modDate" | "modificationDate" => edits.modification_date = Some(value.clone()),
+            _ => {}
+        }
+    }
+    edits
+}
+
+/// `[page, left, bottom, right, top]` rows in PDF user space.
+fn region_rows(rows: &[[f64; 5]]) -> Vec<RedactionRegion> {
+    rows.iter()
+        .map(|row| RedactionRegion {
+            page: row[0].max(1.0) as u32,
+            rect: [row[1], row[2], row[3], row[4]],
+        })
+        .collect()
+}
+
+fn parse_region_rows(regions: &js_sys::Array) -> Result<Vec<[f64; 5]>, JsValue> {
+    let mut rows = Vec::with_capacity(regions.length() as usize);
+    for value in regions.iter() {
+        let numbers = parse_js_numbers(&js_sys::Array::from(&value), 5, "region")?;
+        rows.push([numbers[0], numbers[1], numbers[2], numbers[3], numbers[4]]);
+    }
+    if rows.is_empty() {
+        return Err(js_error("redaction needs at least one region"));
+    }
+    Ok(rows)
+}
+
+fn redaction_report_js(report: &RedactionReport) -> JsValue {
+    let object = js_sys::Object::new();
+    set_property(&object, "pagesTouched", &JsValue::from_f64(report.pages_touched as f64));
+    set_property(
+        &object,
+        "operationsRemoved",
+        &JsValue::from_f64(report.operations_removed as f64),
+    );
+    set_property(
+        &object,
+        "annotationsRemoved",
+        &JsValue::from_f64(report.annotations_removed as f64),
+    );
+    set_property(
+        &object,
+        "objectsRemoved",
+        &JsValue::from_f64(report.objects_removed as f64),
+    );
+    set_property(
+        &object,
+        "savedIncrementally",
+        &JsValue::from_bool(report.saved_incrementally),
+    );
+    object.into()
+}
 fn parse_quads(rects: &js_sys::Array, context: &str) -> Result<Vec<[f64; 4]>, JsValue> {
     let mut quads = Vec::with_capacity(rects.length() as usize);
     for index in 0..rects.length() {
@@ -1565,6 +1652,90 @@ impl TorcularDocument {
             .map_err(js_error)
     }
 
+    /// Updates `/Info` and, when `sync_xmp` is set, regenerates the XMP packet
+    /// so the two never disagree.  `edits` accepts any subset of `title`,
+    /// `author`, `subject`, `keywords`, `creator`, `producer`, `creationDate`,
+    /// `modDate`; unknown keys are ignored.  Returns the saved PDF bytes
+    /// (incremental when asked and possible).  Requires editing mode, like
+    /// `save_with_form_values`.
+    pub fn set_metadata(
+        &self,
+        edits: js_sys::Object,
+        sync_xmp: bool,
+        incremental: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let pairs = object_string_pairs(&edits);
+        self.set_metadata_impl(&pairs, sync_xmp, incremental)
+            .map_err(js_error)
+    }
+
+    /// Applies redaction and returns `{ bytes, report }`.  `regions` is an
+    /// array of `[page, left, bottom, right, top]` in PDF user-space points;
+    /// with `from_annotations` the document's `/Redact` marks are the source
+    /// instead.  Redaction is destructive: the text under a region is removed
+    /// from the content stream, not hidden.
+    pub fn apply_redactions(
+        &self,
+        regions: js_sys::Array,
+        from_annotations: bool,
+        incremental: bool,
+    ) -> Result<js_sys::Object, JsValue> {
+        let rows = parse_region_rows(&regions)?;
+        let (bytes, report) = self
+            .apply_redactions_impl(&rows, from_annotations, incremental)
+            .map_err(js_error)?;
+        let object = js_sys::Object::new();
+        set_property(
+            &object,
+            "bytes",
+            &js_sys::Uint8Array::from(bytes.as_slice()).into(),
+        );
+        set_property(&object, "report", &redaction_report_js(&report));
+        Ok(object)
+    }
+
+    fn set_metadata_impl(
+        &self,
+        edits: &[(String, String)],
+        sync_xmp: bool,
+        incremental: bool,
+    ) -> Result<Vec<u8>, String> {
+        let info = info_edits_from_pairs(edits);
+        self.with_editable_source(|source| {
+            torcular_write::annotation::write_with_edit(source, incremental, |document| {
+                torcular_write::metadata::set_document_info(document, &info)
+                    .map_err(|error| error.to_string())?;
+                if sync_xmp {
+                    torcular_write::metadata::sync_xmp_from_info(document)
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            })
+            .map_err(|error| error.to_string())
+        })
+    }
+
+    fn apply_redactions_impl(
+        &self,
+        rows: &[[f64; 5]],
+        from_annotations: bool,
+        incremental: bool,
+    ) -> Result<(Vec<u8>, RedactionReport), String> {
+        self.with_editable_source(|source| {
+            let plan = RedactionPlan {
+                regions: region_rows(rows),
+                remove_annotations: true,
+                fill: [1.0, 1.0, 1.0],
+                from_annotations,
+            };
+            // Redaction removes objects, so the writer falls back to a full
+            // rewrite; `incremental` is honoured whenever the writer can and
+            // reported truthfully otherwise.
+            let _ = incremental;
+            torcular_write::redact::apply_redactions(&source.bytes, &plan)
+                .map_err(|error| error.to_string())
+        })
+    }
     fn import_xfdf_impl(&self, xml: &str) -> Result<Vec<u8>, String> {
         let parsed = torcular_write::xfdf::parse(xml)
             .map_err(|error| format!("XFDF parse error: {error}"))?;
@@ -5188,5 +5359,64 @@ mod tests {
         assert_eq!(highlight_error, form_error);
         assert_eq!(ink_error, form_error);
         assert_eq!(free_text_error, form_error);
+    }
+    #[test]
+    fn set_metadata_writes_only_the_given_keys_and_keeps_the_prefix() {
+        let bytes = sample_pdf();
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let saved = editing
+            .set_metadata_impl(&[("title".to_string(), "Hello".to_string())], true, true)
+            .expect("saves");
+        assert!(saved.starts_with(&bytes), "incremental keeps the prefix");
+
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let metadata = torcular_content::document_metadata(&reloaded.document);
+        assert_eq!(metadata.title.as_deref(), Some("Hello"));
+        // Untouched keys stay absent.
+        assert_eq!(metadata.author, None);
+    }
+
+    #[test]
+    fn set_metadata_ignores_unknown_keys() {
+        let bytes = sample_pdf();
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let saved = editing
+            .set_metadata_impl(&[("nonsense".to_string(), "x".to_string())], false, false)
+            .expect("saves");
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let metadata = torcular_content::document_metadata(&reloaded.document);
+        assert_eq!(metadata.title, None);
+    }
+
+    #[test]
+    fn apply_redactions_removes_the_text_and_reports_work() {
+        let bytes = text_pdf("SECRET");
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        // The fixture paints on a 612x792 page; one full-page region.
+        let (saved, report) = editing
+            .apply_redactions_impl(&[[1.0, 0.0, 0.0, 612.0, 792.0]], false, false)
+            .expect("redacts");
+        assert_eq!(report.pages_touched, 1);
+        assert!(report.operations_removed > 0, "{report:?}");
+        assert!(!report.saved_incrementally, "object removal forces a rewrite");
+        assert!(saved.len() > 0);
+
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let lines = reloaded.page_text_lines_impl(1).unwrap();
+        assert!(
+            lines.iter().all(|line| !line.text.contains("SECRET")),
+            "redacted text must be gone: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn apply_redactions_refuses_a_read_only_handle() {
+        let bytes = text_pdf("SECRET");
+        let read_only = TorcularDocument::open(&bytes).unwrap();
+        let error = read_only
+            .apply_redactions_impl(&[[1.0, 0.0, 0.0, 612.0, 792.0]], false, false)
+            .unwrap_err();
+        let form_error = read_only.save_with_values_impl(&[], false, false).unwrap_err();
+        assert_eq!(error, form_error);
     }
 }

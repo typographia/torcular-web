@@ -692,7 +692,31 @@ self.onmessage = async (event) => {
         self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
         break;
       }
-      case 'xfdf-out': {
+      case 'metadata-set': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.set_metadata(
+          message.edits || {},
+          !!message.syncXmp,
+          message.incremental !== false,
+        );
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }
+      case 'redact': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const result = document.apply_redactions(
+          message.regions || [],
+          !!message.fromAnnotations,
+          message.incremental !== false,
+        );
+        self.postMessage(
+          { type: 'saved', id: message.id, bytes: result.bytes, report: result.report },
+          [result.bytes.buffer],
+        );
+        break;
+      }      case 'xfdf-out': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         self.postMessage({

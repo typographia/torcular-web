@@ -179,6 +179,30 @@ export interface FormAssignment {
   value: string;
 }
 
+/** What a destructive edit did.  `savedIncrementally` is false when the
+ * writer had to rewrite the file (redaction removes objects). */
+export interface EditReport {
+  pagesTouched: number;
+  operationsRemoved: number;
+  annotationsRemoved: number;
+  objectsRemoved: number;
+  savedIncrementally: boolean;
+}
+
+/** A redaction region: `[page, left, bottom, right, top]` in PDF user space. */
+export type RedactionRegion = [number, number, number, number, number];
+
+/** Partial `/Info` update; unknown keys are ignored. */
+export interface MetadataEdit {
+  title?: string;
+  author?: string;
+  subject?: string;
+  keywords?: string;
+  creator?: string;
+  producer?: string;
+  creationDate?: string;
+  modDate?: string;
+}
 /** Document metadata. */
 export interface MetadataInfo {
   title: string | null;
@@ -499,7 +523,7 @@ export class TorcularDocument {
   page_labels(): PageLabel[];
   /** Embedded files (`/EmbeddedFiles`): metadata only, no payload bytes. */
   attachments(): AttachmentInfo[];
-  /** Document metadata. */
+/** Document metadata. */
   metadata(): MetadataInfo;
   /** Tagged-PDF structure tree, when present. */
   structure(): StructureTree | null;
@@ -535,6 +559,21 @@ export class TorcularDocument {
    * fields are kept.  Uses the same field pass as `form_fields()`, so the
    * JS view and the XML cannot drift.  Does not require editing mode.
    */
+  /**
+   * Updates `/Info` and, when `sync_xmp` is set, regenerates the XMP packet so
+   * the two agree.  Returns the saved PDF; requires an editing open.
+   */
+  set_metadata(edits: MetadataEdit, sync_xmp: boolean, incremental: boolean): Uint8Array;
+
+  /**
+   * Applies redaction destructively.  `regions` are user-space rows; with
+   * `from_annotations` the document's `/Redact` marks are used instead.
+   */
+  apply_redactions(
+    regions: RedactionRegion[],
+    from_annotations: boolean,
+    incremental: boolean,
+  ): { bytes: Uint8Array; report: EditReport };
   export_xfdf(): string;
   /**
    * Parses an XFDF field set, applies its values, and returns the saved
