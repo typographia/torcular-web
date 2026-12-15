@@ -133,6 +133,154 @@ function webglSurface(canvas) {
   }
 }
 
+// WebGPU surface: the browser's Vulkan/D3D12/Metal path.  On Linux desktop
+// Chrome and Firefox both run WebGPU on Vulkan, so this is what "the Vulkan
+// branch" means once the engine is inside a wasm sandbox; WebGL2 is the
+// fallback where WebGPU is absent (Firefox ships it on Windows only as of
+// 141, Chrome has it everywhere, Safari from 26).  Tiles are copied into one
+// page-sized `rgba8unorm` texture and composited as straight-alpha content,
+// matching the WebGL2 path's `premultipliedAlpha: false`.
+function gpuShader() {
+  return [
+    'struct VSOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };',
+    '@vertex fn vs(@builtin(vertex_index) i: u32) -> VSOut {',
+    '  var p = array<vec2f, 6>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0),',
+    '                           vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0));',
+    '  var o: VSOut;',
+    '  o.pos = vec4f(p[i], 0.0, 1.0);',
+    '  o.uv = vec2f((p[i].x + 1.0) * 0.5, (1.0 - p[i].y) * 0.5);',
+    '  return o;',
+    '}',
+    '@group(0) @binding(0) var tex: texture_2d<f32>;',
+    '@group(0) @binding(1) var samp: sampler;',
+    '@fragment fn fs(in: VSOut) -> @location(0) vec4f {',
+    '  let c = textureSample(tex, samp, in.uv);',
+    '  return vec4f(c.rgb * c.a, c.a);',
+    '}',
+  ].join('\n');
+}
+
+async function webgpuSurface(canvas) {
+  if (canvas.__torcularGpu !== undefined) {
+    return canvas.__torcularGpu;
+  }
+  if (!navigator.gpu) {
+    canvas.__torcularGpu = null;
+    return null;
+  }
+  try {
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) {
+      throw new Error('no WebGPU adapter');
+    }
+    const device = await adapter.requestDevice();
+    const context = canvas.getContext('webgpu');
+    if (!context) {
+      throw new Error('no webgpu context');
+    }
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    context.configure({ device, format, alphaMode: 'premultiplied' });
+    const module = device.createShaderModule({ code: gpuShader() });
+    const pipeline = device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module, entryPoint: 'vs' },
+      fragment: { module, entryPoint: 'fs', targets: [{ format }] },
+      primitive: { topology: 'triangle-list' },
+    });
+    const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+    const surface = {
+      kind: 'webgpu',
+      device,
+      context,
+      pipeline,
+      sampler,
+      format,
+      texture: null,
+      textureView: null,
+      bindGroup: null,
+      size: [0, 0],
+    };
+    canvas.__torcularGpu = surface;
+    return surface;
+  } catch (error) {
+    console.warn('WebGPU unavailable, falling back:', error);
+    canvas.__torcularGpu = null;
+    return null;
+  }
+}
+
+function webgpuResize(surface, width, height) {
+  if (surface.size[0] === width && surface.size[1] === height) {
+    return;
+  }
+  surface.texture?.destroy();
+  surface.texture = surface.device.createTexture({
+    size: [width, height],
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+  surface.textureView = surface.texture.createView();
+  surface.bindGroup = surface.device.createBindGroup({
+    layout: surface.pipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: surface.textureView },
+      { binding: 1, resource: surface.sampler },
+    ],
+  });
+  surface.size = [width, height];
+}
+
+function webgpuPass(surface, clear, x, y, width, height) {
+  const encoder = surface.device.createCommandEncoder();
+  const pass = encoder.beginRenderPass({
+    colorAttachments: [
+      {
+        view: surface.context.getCurrentTexture().createView(),
+        loadOp: clear ? 'clear' : 'load',
+        storeOp: 'store',
+        clearValue: { r: 0, g: 0, b: 0, a: 0 },
+      },
+    ],
+  });
+  if (!clear) {
+    pass.setPipeline(surface.pipeline);
+    pass.setBindGroup(0, surface.bindGroup);
+    pass.setViewport(x, y, width, height, 0, 1);
+    pass.draw(6);
+  }
+  pass.end();
+  surface.device.queue.submit([encoder.finish()]);
+}
+
+function webgpuClear(surface) {
+  webgpuPass(surface, true, 0, 0, 0, 0);
+}
+
+function webgpuTile(surface, x, y, width, height, pixels) {
+  surface.device.queue.writeTexture(
+    { texture: surface.texture },
+    new Uint8Array(pixels),
+    { bytesPerRow: width * 4, rowsPerImage: height },
+    { x, y, width, height },
+  );
+  webgpuPass(surface, false, x, y, width, height);
+}
+
+/// Renderer selection: `webgpu` -> `webgl` -> `canvas2d`, so a host asks for
+/// the best available path and the engine reports what it actually used.
+async function pickSurface(canvas, requested) {
+  if (requested === 'canvas2d') {
+    return null;
+  }
+  if (requested !== 'webgl') {
+    const gpu = await webgpuSurface(canvas);
+    if (gpu) {
+      return gpu;
+    }
+  }
+  const gl = webglSurface(canvas);
+  return gl ? { kind: 'webgl', ...gl } : null;
+}
 async function renderTiles(id, document, message) {
   const key = `${id}:${message.page}`;
   if (message.canvas) {
@@ -143,12 +291,15 @@ async function renderTiles(id, document, message) {
     throw new Error(`no canvas for document ${id} page ${message.page}`);
   }
   cancelled.delete(key);
-  const surface = message.renderer === 'webgl' ? webglSurface(canvas) : null;
+  const surface = await pickSurface(canvas, message.renderer || 'canvas2d');
   const context = surface ? null : canvas.getContext('2d');
   const [width, height] = document.page_size(message.page, message.dpi);
   canvas.width = width;
   canvas.height = height;
-  if (surface) {
+  if (surface?.kind === 'webgpu') {
+    webgpuResize(surface, width, height);
+    webgpuClear(surface);
+  } else if (surface) {
     surface.gl.viewport(0, 0, width, height);
     surface.gl.clearColor(0, 0, 0, 0);
     surface.gl.clear(surface.gl.COLOR_BUFFER_BIT);
@@ -169,7 +320,9 @@ async function renderTiles(id, document, message) {
       const pixels = document.render_tile(message.page, message.dpi, tx, ty, tile);
       const tw = Math.min(tile, width - tx * tile);
       const th = Math.min(tile, height - ty * tile);
-      if (surface) {
+      if (surface?.kind === 'webgpu') {
+        webgpuTile(surface, tx * tile, ty * tile, tw, th, pixels);
+      } else if (surface) {
         const gl = surface.gl;
         gl.bindTexture(gl.TEXTURE_2D, surface.texture);
         gl.texImage2D(
@@ -211,7 +364,7 @@ async function renderTiles(id, document, message) {
     version: document.page_version(message.page),
     width,
     height,
-    renderer: surface ? 'webgl' : 'canvas2d',
+    renderer: surface ? surface.kind : 'canvas2d',
   });
 }
 

@@ -63,8 +63,12 @@ const state = {
   restarts: 0,
   watchdog: null,
   watchdogMs: Math.max(1, Number(new URLSearchParams(location.search).get('watchdog')) || 20000),
-  renderer:
-    new URLSearchParams(location.search).get('renderer') === 'webgl' ? 'webgl' : 'canvas2d',
+  // `webgpu` / `auto` ask for the GPU path (WebGPU, then WebGL2, then
+  // Canvas2D); the worker reports what it actually used.
+  renderer: (() => {
+    const value = new URLSearchParams(location.search).get('renderer');
+    return value === 'webgpu' || value === 'webgl' || value === 'auto' ? value : 'canvas2d';
+  })(),
 };
 
 function setStatus(text) {
