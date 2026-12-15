@@ -19,12 +19,16 @@
 //   {type: 'cache-limits', id, limits}                set cache budgets
 //   {type: 'close',  id}                              drop the document
 //   {type: 'invalidate', id, page}
+//   {type: 'xfdf-out', id}                            export current field values
+//   {type: 'xfdf-in',  id, xml}                       apply values and save
 // Messages out:
 //   {type: 'ready',      id, pages}
 //   {type: 'read',       id, loaded, total}          data ingest progress
 //   {type: 'progress',   id, done, total}
 //   {type: 'done',       id, page, version, width, height}
 //   {type: 'text',       id, page, width, height, lines}
+//   {type: 'xfdf',       id, xml}
+//   {type: 'saved',      id, bytes}                    transferable PDF bytes
 //   {type: 'error',      id, message}
 
 import init, {
@@ -682,6 +686,23 @@ self.onmessage = async (event) => {
           !!message.flatten,
           !!message.incremental,
         );
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }
+      case 'xfdf-out': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        self.postMessage({
+          type: 'xfdf',
+          id: message.id,
+          xml: document.export_xfdf(),
+        });
+        break;
+      }
+      case 'xfdf-in': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.import_xfdf(message.xml);
         self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
         break;
       }

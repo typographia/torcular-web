@@ -524,6 +524,22 @@ export class TorcularDocument {
     incremental: boolean,
   ): Uint8Array;
   /**
+   * Serialises the current AcroForm field values as XFDF (the XML form of
+   * an AcroForm value set).  Fields without a value are omitted; read-only
+   * fields are kept.  Uses the same field pass as `form_fields()`, so the
+   * JS view and the XML cannot drift.  Does not require editing mode.
+   */
+  export_xfdf(): string;
+  /**
+   * Parses an XFDF field set, applies its values, and returns the saved
+   * PDF bytes.  Unknown field names are ignored; malformed XML throws.
+   * The document must be opened for editing (`open_for_editing` or
+   * `open_for_editing_with_password`) — the same requirement as
+   * `save_with_form_values`.  The save appends an incremental revision
+   * where the source allows it.
+   */
+  import_xfdf(xml: string): Uint8Array;
+  /**
    * Runs one `/AA` action through the host provider (or the built-in
    * engine when the `js-qjs` feature is enabled).  Returns the produced
    * field value for `calculate`/`format` and the `event.rc` decision for

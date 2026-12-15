@@ -17,6 +17,7 @@ use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::Clamped;
 
+use torcular_content::forms::FormField;
 use torcular_content::structure::{document_structure, StructureElement, StructureKid};
 use torcular_content::{
     build_submit_request, document_annotations, document_attachments, document_form_fields,
@@ -1267,6 +1268,47 @@ impl TorcularDocument {
             .map_err(js_error)
     }
 
+    /// Serialises the same AcroForm field list `form_fields()` exposes as
+    /// XFDF.  Fields without a value are omitted; read-only fields are kept.
+    pub fn export_xfdf(&self) -> Result<String, JsValue> {
+        Ok(torcular_write::xfdf::export(&self.collected_form_fields()))
+    }
+
+    /// Parses an XFDF field set, applies its values and returns the saved
+    /// PDF bytes.  Unknown field names are ignored.  Malformed XML is a
+    /// typed error.  Requires `open_for_editing`/`open_for_editing_with_password`,
+    /// like `save_with_form_values`; the save is incremental.
+    pub fn import_xfdf(&self, xml: &str) -> Result<Vec<u8>, JsValue> {
+        self.import_xfdf_impl(xml).map_err(js_error)
+    }
+
+    fn import_xfdf_impl(&self, xml: &str) -> Result<Vec<u8>, String> {
+        let parsed = torcular_write::xfdf::parse(xml)
+            .map_err(|error| format!("XFDF parse error: {error}"))?;
+        let known: HashSet<String> = self
+            .collected_form_fields()
+            .into_iter()
+            .map(|field| field.name)
+            .collect();
+        // Unknown field names are ignored rather than failing the import.
+        let assignments: Vec<FieldValue> = parsed
+            .into_iter()
+            .filter(|value| known.contains(&value.name))
+            .collect();
+        self.save_with_values_impl(&assignments, false, true)
+    }
+
+    /// One field-collection pass shared by `form_fields()` and XFDF export so
+    /// the JS view and the XML cannot drift.
+    fn collected_form_fields(&self) -> Vec<FormField> {
+        let lazy_document = self.lazy.as_ref().and_then(|lazy| {
+            lazy.catalog_document(&self.document, b"AcroForm", &[b"P"])
+                .ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        document_form_fields(document)
+    }
+
     fn save_with_values_impl(
         &self,
         values: &[FieldValue],
@@ -2081,16 +2123,11 @@ impl TorcularDocument {
     /// defaultValue, options, optionLabels, selectedIndices, readOnly,
     /// required, flags, maxLen, alignment, actions, rect}`.  `rect` is in
     /// PDF user-space points (`left/bottom/right/top`); a viewer maps it to
-    /// display space for the widget's page.  Filling and saving are not
-    /// exposed yet.
+    /// display space for the widget's page.  See `save_with_form_values`,
+    /// `export_xfdf` and `import_xfdf` for writing values back.
     pub fn form_fields(&self) -> js_sys::Array {
         let array = js_sys::Array::new();
-        let lazy_document = self.lazy.as_ref().and_then(|lazy| {
-            lazy.catalog_document(&self.document, b"AcroForm", &[b"P"])
-                .ok()
-        });
-        let document = lazy_document.as_ref().unwrap_or(&self.document);
-        for field in document_form_fields(document) {
+        for field in self.collected_form_fields() {
             let object = js_sys::Object::new();
             set_property(&object, "name", &JsValue::from_str(&field.name));
             set_property(
@@ -3634,6 +3671,84 @@ mod tests {
         bytes
     }
 
+    /// A one-page form with two text fields carrying stored values.
+    fn two_field_form_pdf() -> Vec<u8> {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let dr_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
+        });
+        let content_id =
+            document.add_object(Stream::new(dictionary! {}, b"0 0 400 300 re S".to_vec()));
+        let mut fields = Vec::new();
+        let mut field_ids = Vec::new();
+        for (index, (name, value)) in [("first", "alpha"), ("second", "beta")]
+            .iter()
+            .enumerate()
+        {
+            let field_id = document.new_object_id();
+            document.objects.insert(
+                field_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Annot",
+                    "Subtype" => "Widget",
+                    "FT" => "Tx",
+                    "T" => Object::String(name.as_bytes().to_vec().into(), StringFormat::Literal),
+                    "V" => Object::String(value.as_bytes().to_vec().into(), StringFormat::Literal),
+                    "Rect" => vec![
+                        Object::Integer(50),
+                        Object::Integer(200 - 40 * index as i64),
+                        Object::Integer(250),
+                        Object::Integer(230 - 40 * index as i64),
+                    ],
+                    "P" => Object::Reference(page_id),
+                }),
+            );
+            fields.push(Object::Reference(field_id));
+            field_ids.push(Object::Reference(field_id));
+        }
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => fields,
+            "DA" => Object::String(b"/Helv 10 Tf 0 g".to_vec().into(), StringFormat::Literal),
+            "DR" => Object::Reference(dr_id),
+        });
+        document.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(pages_id),
+                "Contents" => Object::Reference(content_id),
+                "Annots" => field_ids,
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
+                },
+            }),
+        );
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
     /// A two-page sample for cache and damage tests.
     fn two_page_pdf() -> Vec<u8> {
         let mut document = LopdfDocument::new();
@@ -3879,6 +3994,80 @@ mod tests {
         assert_eq!(field.page, Some(1));
         assert!(field.rect.is_some());
         assert_eq!(field.widgets.len(), 1);
+    }
+
+    #[test]
+    fn export_xfdf_lists_both_fields_and_current_values() {
+        let bytes = two_field_form_pdf();
+        let document = TorcularDocument::open(&bytes).unwrap();
+        let xml = document.export_xfdf().unwrap();
+        assert!(xml.contains("<fields>"), "{xml}");
+        assert!(xml.contains("name=\"first\""), "{xml}");
+        assert!(xml.contains("name=\"second\""), "{xml}");
+        assert!(xml.contains("<value>alpha</value>"), "{xml}");
+        assert!(xml.contains("<value>beta</value>"), "{xml}");
+    }
+
+    #[test]
+    fn import_xfdf_round_trips_a_changed_value() {
+        let bytes = two_field_form_pdf();
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let xml = editing.export_xfdf().unwrap();
+        let changed = xml.replace("<value>alpha</value>", "<value>gamma</value>");
+        assert_ne!(changed, xml);
+        let saved = editing.import_xfdf(&changed).unwrap();
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let fields = torcular_content::document_form_fields(&reloaded.document);
+        let first = fields.iter().find(|field| field.name == "first").unwrap();
+        assert_eq!(first.value.as_deref(), Some("gamma"));
+        let second = fields.iter().find(|field| field.name == "second").unwrap();
+        assert_eq!(second.value.as_deref(), Some("beta"));
+    }
+
+    #[test]
+    fn import_xfdf_ignores_unknown_fields() {
+        let bytes = two_field_form_pdf();
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let xml = r#"<?xml version="1.0"?>
+            <xfdf xmlns="http://ns.adobe.com/xfdf/">
+              <fields>
+                <field name="first"><value>known</value></field>
+                <field name="absent"><value>ignored</value></field>
+              </fields>
+            </xfdf>"#;
+        let saved = editing.import_xfdf(xml).unwrap();
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let fields = torcular_content::document_form_fields(&reloaded.document);
+        let first = fields.iter().find(|field| field.name == "first").unwrap();
+        assert_eq!(first.value.as_deref(), Some("known"));
+        let second = fields.iter().find(|field| field.name == "second").unwrap();
+        assert_eq!(second.value.as_deref(), Some("beta"));
+    }
+
+    #[test]
+    fn import_xfdf_rejects_malformed_xml_without_panicking() {
+        let bytes = two_field_form_pdf();
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let error = editing
+            .import_xfdf_impl(
+                "<xfdf><fields><field name=\"first\"><value>x</value></wrong></fields></xfdf>",
+            )
+            .unwrap_err();
+        assert!(error.contains("XFDF parse error"), "{error}");
+    }
+
+    #[test]
+    fn import_xfdf_requires_editing_like_save() {
+        let bytes = two_field_form_pdf();
+        let document = TorcularDocument::open(&bytes).unwrap();
+        let xml = document.export_xfdf().unwrap();
+        let xfdf_error = document.import_xfdf_impl(&xml).unwrap_err();
+        let save_error = document
+            .save_with_values_impl(&[], false, true)
+            .unwrap_err();
+        assert_eq!(xfdf_error, save_error);
+        assert!(xfdf_error.contains("reopen for editing") || xfdf_error.contains("open_for_editing"));
+        assert!(xfdf_error.contains("use open_for_editing"), "{xfdf_error}");
     }
 
     #[test]
