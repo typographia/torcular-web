@@ -33,6 +33,10 @@ use torcular_syntax::{
     lopdf::{Document, LoadOptions, Object as LopdfObject, Reader},
     PdfFile, DEFAULT_MAX_DECOMPRESSED_SIZE,
 };
+use torcular_write::annotation::{
+    create_free_text_annotation, create_highlight_annotation, create_ink_annotation,
+    FreeTextAnnotation, HighlightAnnotation, InkAnnotation,
+};
 use torcular_write::formfill::{write_with_filled_form, FieldValue};
 
 pub mod range_plan;
@@ -90,6 +94,78 @@ fn js_value_to_wasm(value: js::JsValue) -> JsValue {
 
 fn js_error(error: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&error.to_string())
+}
+
+fn parse_js_numbers(
+    array: &js_sys::Array,
+    expected: usize,
+    context: &str,
+) -> Result<Vec<f64>, JsValue> {
+    if array.length() as usize != expected {
+        return Err(js_error(format!(
+            "{context} must have {expected} numbers, got {}",
+            array.length()
+        )));
+    }
+    let mut values = Vec::with_capacity(expected);
+    for index in 0..array.length() {
+        let item = array.get(index);
+        let number = item
+            .as_f64()
+            .ok_or_else(|| js_error(format!("{context}[{index}] must be a number")))?;
+        if !number.is_finite() {
+            return Err(js_error(format!("{context}[{index}] must be finite")));
+        }
+        values.push(number);
+    }
+    Ok(values)
+}
+
+fn parse_number_array(
+    value: &JsValue,
+    expected: usize,
+    context: &str,
+) -> Result<Vec<f64>, JsValue> {
+    let array = value
+        .clone()
+        .dyn_into::<js_sys::Array>()
+        .map_err(|_| js_error(format!("{context} must be an array")))?;
+    parse_js_numbers(&array, expected, context)
+}
+
+fn parse_quads(rects: &js_sys::Array, context: &str) -> Result<Vec<[f64; 4]>, JsValue> {
+    let mut quads = Vec::with_capacity(rects.length() as usize);
+    for index in 0..rects.length() {
+        let values = parse_number_array(&rects.get(index), 4, &format!("{context}[{index}]"))?;
+        quads.push([values[0], values[1], values[2], values[3]]);
+    }
+    Ok(quads)
+}
+
+fn parse_strokes(strokes: &js_sys::Array) -> Result<Vec<Vec<(f64, f64)>>, JsValue> {
+    let mut out = Vec::with_capacity(strokes.length() as usize);
+    for stroke_index in 0..strokes.length() {
+        let stroke = strokes
+            .get(stroke_index)
+            .dyn_into::<js_sys::Array>()
+            .map_err(|_| js_error(format!("strokes[{stroke_index}] must be an array")))?;
+        let mut points = Vec::with_capacity(stroke.length() as usize);
+        for point_index in 0..stroke.length() {
+            let values = parse_number_array(
+                &stroke.get(point_index),
+                2,
+                &format!("strokes[{stroke_index}][{point_index}]"),
+            )?;
+            points.push((values[0], values[1]));
+        }
+        out.push(points);
+    }
+    Ok(out)
+}
+
+fn parse_color(color: &js_sys::Array) -> Result<[f64; 3], JsValue> {
+    let values = parse_js_numbers(color, 3, "color")?;
+    Ok([values[0], values[1], values[2]])
 }
 
 /// Converts premultiplied RGBA (the CPU raster's format) to the straight
@@ -755,6 +831,31 @@ fn structure_kid_to_js(kid: &StructureKid, pages: &[PageInfo]) -> JsValue {
     }
 }
 
+/// Maps a display-space point (top-left origin, `/Rotate` applied) back to PDF
+/// user space.  This is the inverse of `display_point`/`display_rect`.
+fn display_to_user_point(info: &PageInfo, left: f64, top: f64) -> (f64, f64) {
+    let crop = &info.page_box.crop;
+    let crop_left = crop.left as f64 / 1_000_000.0;
+    let crop_bottom = crop.bottom as f64 / 1_000_000.0;
+    let crop_right = crop.right as f64 / 1_000_000.0;
+    let crop_top = crop.top as f64 / 1_000_000.0;
+    match info.page_box.rotate.rem_euclid(360) {
+        90 => (top + crop_left, left + crop_bottom),
+        180 => (crop_right - left, top + crop_bottom),
+        270 => (crop_right - top, crop_top - left),
+        _ => (left + crop_left, crop_top - top),
+    }
+}
+
+/// Maps a display-space rectangle `(left, top, width, height)` back to PDF user
+/// space `[x0, y0, x1, y1]`: the exact inverse of [`display_rect`] for every
+/// `/Rotate` 0/90/180/270 and the page's crop box.
+fn user_rect(info: &PageInfo, left: f64, top: f64, width: f64, height: f64) -> [f64; 4] {
+    let (x0, y0) = display_to_user_point(info, left, top);
+    let (x1, y1) = display_to_user_point(info, left + width, top + height);
+    [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+}
+
 /// Maps a PDF user-space rectangle to display space in points
 /// (top-left origin, page `/Rotate` applied): `(left, top, width, height)`.
 fn display_rect(info: &PageInfo, rect: torcular_layout::Rect) -> (f64, f64, f64, f64) {
@@ -801,6 +902,116 @@ fn display_rect(info: &PageInfo, rect: torcular_layout::Rect) -> (f64, f64, f64,
         .map(|p| p.1)
         .fold(f64::NEG_INFINITY, f64::max);
     (left, top, right - left, bottom - top)
+}
+
+/// Converts display-space `[left, top, width, height]` highlight quads to
+/// PDF user-space `[x0, y0, x1, y1]` rects.
+fn highlight_user_rects(info: &PageInfo, rects: &[[f64; 4]]) -> Result<Vec<[f32; 4]>, String> {
+    if rects.is_empty() {
+        return Err("highlight needs at least one rect".to_string());
+    }
+    let mut out = Vec::with_capacity(rects.len());
+    for (index, &[left, top, width, height]) in rects.iter().enumerate() {
+        if ![left, top, width, height]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            return Err(format!("highlight rect {index} has a non-finite value"));
+        }
+        if width <= 0.0 || height <= 0.0 {
+            return Err(format!(
+                "highlight rect {index} must have positive width and height"
+            ));
+        }
+        let user = user_rect(info, left, top, width, height);
+        out.push([
+            user[0] as f32,
+            user[1] as f32,
+            user[2] as f32,
+            user[3] as f32,
+        ]);
+    }
+    Ok(out)
+}
+
+/// Converts one display-space `[left, top, width, height]` FreeText quad to a
+/// PDF user-space `[x0, y0, x1, y1]` rect.
+fn free_text_user_rect(info: &PageInfo, rect: [f64; 4]) -> Result<[f32; 4], String> {
+    let [left, top, width, height] = rect;
+    if ![left, top, width, height]
+        .iter()
+        .all(|value| value.is_finite())
+    {
+        return Err("freetext rect has a non-finite value".to_string());
+    }
+    if width <= 0.0 || height <= 0.0 {
+        return Err("freetext rect must have positive width and height".to_string());
+    }
+    let user = user_rect(info, left, top, width, height);
+    Ok([
+        user[0] as f32,
+        user[1] as f32,
+        user[2] as f32,
+        user[3] as f32,
+    ])
+}
+
+/// Converts display-space ink strokes to PDF user-space points and derives the
+/// user-space `/Rect` bounding them.  A flat horizontal/vertical stroke gets a
+/// small pad of half the border width so `/Rect` remains positive.
+fn ink_geometry(
+    info: &PageInfo,
+    strokes: &[Vec<(f64, f64)>],
+    border_width: f64,
+) -> Result<([f32; 4], Vec<Vec<[f32; 2]>>), String> {
+    if !border_width.is_finite() || border_width <= 0.0 {
+        return Err("border width must be a positive finite number".to_string());
+    }
+    if strokes.iter().all(|stroke| stroke.len() < 2) {
+        return Err("ink needs at least one stroke with two points".to_string());
+    }
+    let mut converted = Vec::with_capacity(strokes.len());
+    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (stroke_index, stroke) in strokes.iter().enumerate() {
+        let mut converted_stroke = Vec::with_capacity(stroke.len());
+        for (point_index, &(left, top)) in stroke.iter().enumerate() {
+            if !left.is_finite() || !top.is_finite() {
+                return Err(format!(
+                    "ink stroke {stroke_index} point {point_index} has a non-finite value"
+                ));
+            }
+            let (x, y) = display_to_user_point(info, left, top);
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+            converted_stroke.push([x as f32, y as f32]);
+        }
+        converted.push(converted_stroke);
+    }
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return Err("ink needs at least one stroke with two points".to_string());
+    }
+    let mut rect = [min_x, min_y, max_x, max_y];
+    let pad = border_width / 2.0;
+    if rect[2] <= rect[0] {
+        rect[0] -= pad;
+        rect[2] += pad;
+    }
+    if rect[3] <= rect[1] {
+        rect[1] -= pad;
+        rect[3] += pad;
+    }
+    Ok((
+        [
+            rect[0] as f32,
+            rect[1] as f32,
+            rect[2] as f32,
+            rect[3] as f32,
+        ],
+        converted,
+    ))
 }
 
 #[wasm_bindgen]
@@ -960,6 +1171,22 @@ fn save_document_bytes(mut document: Document) -> Result<Vec<u8>, String> {
         .save_to(&mut bytes)
         .map_err(|error| error.to_string())?;
     Ok(bytes)
+}
+
+/// Annotation data in display space, before JS marshalling.
+#[derive(Clone, Debug, PartialEq)]
+struct AnnotationInfo {
+    page: u32,
+    subtype: String,
+    rect: Option<(f64, f64, f64, f64)>,
+    quad_points: Vec<(f64, f64)>,
+    contents: Option<String>,
+    author: Option<String>,
+    name: Option<String>,
+    uri: Option<String>,
+    modification_date: Option<String>,
+    flags: u32,
+    color: Option<[f32; 3]>,
 }
 
 #[wasm_bindgen]
@@ -1282,6 +1509,62 @@ impl TorcularDocument {
         self.import_xfdf_impl(xml).map_err(js_error)
     }
 
+    /// Adds a `/Highlight` annotation.  `rects` is an array of flat
+    /// `[left, top, width, height]` quads in display-space points (top-left
+    /// origin, page `/Rotate` applied); `contents` is optional note text.
+    /// Returns the saved PDF bytes (incremental when asked and possible).
+    /// Requires `open_for_editing`/`open_for_editing_with_password`, like
+    /// `save_with_form_values`; the handle itself is unchanged.
+    pub fn add_highlight(
+        &self,
+        page: u32,
+        rects: js_sys::Array,
+        contents: Option<String>,
+        incremental: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let quads = parse_quads(&rects, "rects")?;
+        self.add_highlight_impl(page, &quads, contents.as_deref(), incremental)
+            .map_err(js_error)
+    }
+
+    /// Adds an `/Ink` annotation.  `strokes` is an array of strokes, each an
+    /// array of `[x, y]` display-space points (top-left origin, `/Rotate`
+    /// applied); `color` is `[r, g, b]` in 0..1.  Returns the saved PDF bytes
+    /// (incremental when asked and possible).  Requires editing mode, like
+    /// `save_with_form_values`; the handle itself is unchanged.
+    pub fn add_ink(
+        &self,
+        page: u32,
+        strokes: js_sys::Array,
+        color: js_sys::Array,
+        border_width: f64,
+        incremental: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let strokes = parse_strokes(&strokes)?;
+        let color = parse_color(&color)?;
+        self.add_ink_impl(page, &strokes, color, border_width, incremental)
+            .map_err(js_error)
+    }
+
+    /// Adds a `/FreeText` annotation.  `rect` is a flat
+    /// `[left, top, width, height]` quad in display-space points (top-left
+    /// origin, page `/Rotate` applied).  Returns the saved PDF bytes
+    /// (incremental when asked and possible).  Requires editing mode, like
+    /// `save_with_form_values`; the handle itself is unchanged.
+    pub fn add_free_text(
+        &self,
+        page: u32,
+        rect: js_sys::Array,
+        text: &str,
+        font_size: f64,
+        incremental: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let values = parse_js_numbers(&rect, 4, "rect")?;
+        let quad = [values[0], values[1], values[2], values[3]];
+        self.add_free_text_impl(page, quad, text, font_size, incremental)
+            .map_err(js_error)
+    }
+
     fn import_xfdf_impl(&self, xml: &str) -> Result<Vec<u8>, String> {
         let parsed = torcular_write::xfdf::parse(xml)
             .map_err(|error| format!("XFDF parse error: {error}"))?;
@@ -1309,12 +1592,13 @@ impl TorcularDocument {
         document_form_fields(document)
     }
 
-    fn save_with_values_impl(
+    /// Runs `edit` with the full source `PdfFile` a writer needs, rejecting
+    /// sparse range loads and read-only handles with the same errors as
+    /// `save_with_form_values`.
+    fn with_editable_source<T>(
         &self,
-        values: &[FieldValue],
-        flatten: bool,
-        incremental: bool,
-    ) -> Result<Vec<u8>, String> {
+        edit: impl FnOnce(&PdfFile) -> Result<T, String>,
+    ) -> Result<T, String> {
         // A range-loaded document only holds the bytes a page needed; the
         // rest of its buffer is zeroes, so saving it would produce a corrupt
         // file.  Editing requires the whole-file (or editing) open paths.
@@ -1341,8 +1625,104 @@ impl TorcularDocument {
         let source = self.source.as_ref().or(owned.as_ref()).ok_or_else(|| {
             "document was opened read-only; use open_for_editing to save".to_string()
         })?;
-        write_with_filled_form(source, values, flatten, incremental)
-            .map_err(|error| error.to_string())
+        edit(source)
+    }
+
+    fn save_with_values_impl(
+        &self,
+        values: &[FieldValue],
+        flatten: bool,
+        incremental: bool,
+    ) -> Result<Vec<u8>, String> {
+        self.with_editable_source(|source| {
+            write_with_filled_form(source, values, flatten, incremental)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    /// Shared "edit the document and save" path for annotation authoring: the
+    /// writer clones the base, applies `edit`, and saves through its
+    /// transaction (incremental when requested and possible, else full).
+    fn save_with_annotation_edit(
+        &self,
+        incremental: bool,
+        edit: impl FnOnce(&mut Document) -> Result<(), String>,
+    ) -> Result<Vec<u8>, String> {
+        self.with_editable_source(|source| {
+            torcular_write::annotation::write_with_edit(source, incremental, edit)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn add_highlight_impl(
+        &self,
+        page: u32,
+        rects: &[[f64; 4]],
+        contents: Option<&str>,
+        incremental: bool,
+    ) -> Result<Vec<u8>, String> {
+        self.save_with_annotation_edit(incremental, |document| {
+            let info = self.page_info(page)?;
+            let user_rects = highlight_user_rects(info, rects)?;
+            let spec = HighlightAnnotation {
+                page,
+                rects: user_rects,
+                contents: contents.map(str::to_owned),
+                ..HighlightAnnotation::default()
+            };
+            create_highlight_annotation(document, &spec).map(|_| ())
+        })
+    }
+
+    fn add_ink_impl(
+        &self,
+        page: u32,
+        strokes: &[Vec<(f64, f64)>],
+        color: [f64; 3],
+        border_width: f64,
+        incremental: bool,
+    ) -> Result<Vec<u8>, String> {
+        if !color.iter().all(|value| value.is_finite()) {
+            return Err("color components must be finite numbers".to_string());
+        }
+        self.save_with_annotation_edit(incremental, |document| {
+            let info = self.page_info(page)?;
+            let (rect, user_strokes) = ink_geometry(info, strokes, border_width)?;
+            let spec = InkAnnotation {
+                page,
+                rect,
+                strokes: user_strokes,
+                color: [color[0] as f32, color[1] as f32, color[2] as f32],
+                border_width: border_width as f32,
+                ..InkAnnotation::default()
+            };
+            create_ink_annotation(document, &spec).map(|_| ())
+        })
+    }
+
+    fn add_free_text_impl(
+        &self,
+        page: u32,
+        rect: [f64; 4],
+        text: &str,
+        font_size: f64,
+        incremental: bool,
+    ) -> Result<Vec<u8>, String> {
+        if !font_size.is_finite() || font_size <= 0.0 {
+            return Err("font size must be a positive finite number".to_string());
+        }
+        self.save_with_annotation_edit(incremental, |document| {
+            let info = self.page_info(page)?;
+            let user = free_text_user_rect(info, rect)?;
+            let spec = FreeTextAnnotation {
+                page,
+                rect: user,
+                text: text.to_string(),
+                font_size: font_size as f32,
+                ..FreeTextAnnotation::default()
+            };
+            create_free_text_annotation(document, &spec).map(|_| ())
+        })
     }
 
     /// Returns a full document for a structural page edit.  Lazy documents
@@ -2023,18 +2403,7 @@ impl TorcularDocument {
     /// applied).  Appearance streams are already painted by `render_tile`.
     pub fn annotations(&self, page: Option<u32>) -> js_sys::Array {
         let array = js_sys::Array::new();
-        let lazy_document = page.and_then(|page| {
-            let info = self.pages.iter().find(|info| info.index == page)?;
-            self.lazy.as_ref()?.page_document(&self.document, info).ok()
-        });
-        let document = lazy_document.as_ref().unwrap_or(&self.document);
-        for annotation in document_annotations(document) {
-            if page.is_some_and(|page| page != annotation.page) {
-                continue;
-            }
-            let Some(info) = self.pages.iter().find(|info| info.index == annotation.page) else {
-                continue;
-            };
+        for annotation in self.annotations_impl(page) {
             let object = js_sys::Object::new();
             set_property(
                 &object,
@@ -2067,8 +2436,7 @@ impl TorcularDocument {
                 None => set_property(&object, "color", &JsValue::NULL),
             }
             match annotation.rect {
-                Some(rect) => {
-                    let (left, top, width, height) = display_rect(info, rect);
+                Some((left, top, width, height)) => {
                     let rect_object = js_sys::Object::new();
                     set_property(&rect_object, "left", &JsValue::from_f64(left));
                     set_property(&rect_object, "top", &JsValue::from_f64(top));
@@ -2079,17 +2447,55 @@ impl TorcularDocument {
                 None => set_property(&object, "rect", &JsValue::NULL),
             }
             let quads = js_sys::Array::new();
-            for [x, y] in &annotation.quad_points {
-                let (x, y) = display_point(info, *x, *y);
+            for (x, y) in &annotation.quad_points {
                 let pair = js_sys::Array::new();
-                pair.push(&JsValue::from_f64(x));
-                pair.push(&JsValue::from_f64(y));
+                pair.push(&JsValue::from_f64(*x));
+                pair.push(&JsValue::from_f64(*y));
                 quads.push(&pair);
             }
             set_property(&object, "quadPoints", &quads);
             array.push(&object);
         }
         array
+    }
+
+    /// Plain-Rust annotation list backing `annotations()`; native tests use
+    /// this because `js_sys::Array` cannot be constructed without wasm.
+    fn annotations_impl(&self, page: Option<u32>) -> Vec<AnnotationInfo> {
+        let mut out = Vec::new();
+        let lazy_document = page.and_then(|page| {
+            let info = self.pages.iter().find(|info| info.index == page)?;
+            self.lazy.as_ref()?.page_document(&self.document, info).ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        for annotation in document_annotations(document) {
+            if page.is_some_and(|page| page != annotation.page) {
+                continue;
+            }
+            let Some(info) = self.pages.iter().find(|info| info.index == annotation.page) else {
+                continue;
+            };
+            let rect = annotation.rect.map(|rect| display_rect(info, rect));
+            let quad_points = annotation
+                .quad_points
+                .iter()
+                .map(|[x, y]| display_point(info, *x, *y))
+                .collect();
+            out.push(AnnotationInfo {
+                page: annotation.page,
+                subtype: annotation.subtype,
+                rect,
+                quad_points,
+                contents: annotation.contents,
+                author: annotation.author,
+                name: annotation.name,
+                uri: annotation.uri,
+                modification_date: annotation.modification_date,
+                flags: annotation.flags,
+                color: annotation.color,
+            });
+        }
+        out
     }
 
     /// Tagged-PDF structure tree, when present: `{kids, roleMap}`.  Elements
@@ -4359,6 +4765,10 @@ mod tests {
             .save_with_values_impl(&[], false, false)
             .expect_err("a sparse buffer must not be serialised");
         assert!(error.contains("range source"), "{error}");
+        let annotation_error = ranged
+            .add_highlight_impl(1, &[[10.0, 10.0, 20.0, 20.0]], None, false)
+            .expect_err("a sparse buffer must not accept annotation edits");
+        assert_eq!(annotation_error, error);
     }
 
     #[test]
@@ -4615,5 +5025,168 @@ mod tests {
         // Opaque and fully transparent pixels stay untouched.
         let edges = [10u8, 20, 30, 255, 0, 0, 0, 0];
         assert_eq!(straight_alpha(&edges), edges.to_vec());
+    }
+
+    #[test]
+    fn user_rect_round_trips_display_rect_for_all_rotations() {
+        use torcular_layout::{PageBox, Rect};
+
+        let crop = Rect::new(10_000_000, 20_000_000, 610_000_000, 820_000_000);
+        let to_micro = |value: f64| (value * 1_000_000.0).round() as i64;
+        let display_input = (37.5, 12.25, 120.0, 18.5);
+        let user_input = [52.0, 71.0, 211.0, 133.0];
+        for rotate in [0, 90, 180, 270] {
+            let info = PageInfo {
+                index: 1,
+                object_id: (1, 0),
+                page_box: PageBox {
+                    crop,
+                    rotate,
+                    ..PageBox::default()
+                },
+            };
+            // display -> user -> display
+            let user = user_rect(
+                &info,
+                display_input.0,
+                display_input.1,
+                display_input.2,
+                display_input.3,
+            );
+            let user_rect_micro = Rect::new(
+                to_micro(user[0]),
+                to_micro(user[1]),
+                to_micro(user[2]),
+                to_micro(user[3]),
+            );
+            let display = display_rect(&info, user_rect_micro);
+            for (expected, actual) in [
+                display_input.0,
+                display_input.1,
+                display_input.2,
+                display_input.3,
+            ]
+            .into_iter()
+            .zip([display.0, display.1, display.2, display.3])
+            {
+                assert!(
+                    (expected - actual).abs() < 1e-4,
+                    "rotate {rotate}: expected {expected}, got {actual}"
+                );
+            }
+            // user -> display -> user
+            let user_micro = Rect::new(
+                to_micro(user_input[0]),
+                to_micro(user_input[1]),
+                to_micro(user_input[2]),
+                to_micro(user_input[3]),
+            );
+            let display = display_rect(&info, user_micro);
+            let recovered = user_rect(&info, display.0, display.1, display.2, display.3);
+            for (expected, actual) in user_input.into_iter().zip(recovered) {
+                assert!(
+                    (expected - actual).abs() < 1e-4,
+                    "rotate {rotate}: expected {expected}, got {actual}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn annotation_helpers_add_highlight_ink_and_free_text_in_display_space() {
+        let bytes = sample_pdf();
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+
+        let highlight_quad = [50.0, 100.0, 200.0, 20.0];
+        let saved = editing
+            .add_highlight_impl(1, &[highlight_quad], Some("note"), false)
+            .unwrap();
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let annotations = reloaded.annotations_impl(Some(1));
+        let highlight = annotations
+            .iter()
+            .find(|annotation| annotation.subtype == "Highlight")
+            .expect("highlight annotation");
+        assert_eq!(highlight.contents.as_deref(), Some("note"));
+        let rect = highlight.rect.expect("highlight rect");
+        assert!((rect.0 - 50.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.1 - 100.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.2 - 200.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.3 - 20.0).abs() < 1e-3, "{rect:?}");
+
+        let strokes = vec![vec![(50.0, 60.0), (150.0, 120.0)]];
+        let saved = editing
+            .add_ink_impl(1, &strokes, [1.0, 0.0, 0.0], 2.0, false)
+            .unwrap();
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let annotations = reloaded.annotations_impl(Some(1));
+        let ink = annotations
+            .iter()
+            .find(|annotation| annotation.subtype == "Ink")
+            .expect("ink annotation");
+        let rect = ink.rect.expect("ink rect");
+        assert!((rect.0 - 50.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.1 - 60.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.2 - 100.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.3 - 60.0).abs() < 1e-3, "{rect:?}");
+
+        let saved = editing
+            .add_free_text_impl(1, [72.0, 80.0, 200.0, 40.0], "hello", 12.0, false)
+            .unwrap();
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let annotations = reloaded.annotations_impl(Some(1));
+        let free_text = annotations
+            .iter()
+            .find(|annotation| annotation.subtype == "FreeText")
+            .expect("freetext annotation");
+        let rect = free_text.rect.expect("freetext rect");
+        assert!((rect.0 - 72.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.1 - 80.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.2 - 200.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.3 - 40.0).abs() < 1e-3, "{rect:?}");
+    }
+
+    #[test]
+    fn annotation_incremental_save_keeps_original_prefix() {
+        let bytes = sample_pdf();
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let quad = [50.0, 100.0, 200.0, 20.0];
+        let incremental = editing.add_highlight_impl(1, &[quad], None, true).unwrap();
+        assert!(incremental.starts_with(&bytes));
+        assert!(incremental.len() > bytes.len());
+        let full = editing.add_highlight_impl(1, &[quad], None, false).unwrap();
+        assert!(!full.starts_with(&bytes));
+        let reloaded = TorcularDocument::open(&incremental).unwrap();
+        assert!(reloaded
+            .annotations_impl(Some(1))
+            .iter()
+            .any(|annotation| annotation.subtype == "Highlight"));
+    }
+
+    #[test]
+    fn annotation_saves_require_editing_like_form_save() {
+        let bytes = sample_pdf();
+        let read_only = TorcularDocument::open(&bytes).unwrap();
+        let form_error = read_only
+            .save_with_values_impl(&[], false, false)
+            .unwrap_err();
+        let highlight_error = read_only
+            .add_highlight_impl(1, &[[50.0, 100.0, 200.0, 20.0]], None, false)
+            .unwrap_err();
+        let ink_error = read_only
+            .add_ink_impl(
+                1,
+                &[vec![(10.0, 10.0), (20.0, 20.0)]],
+                [0.0, 0.0, 0.0],
+                1.0,
+                false,
+            )
+            .unwrap_err();
+        let free_text_error = read_only
+            .add_free_text_impl(1, [72.0, 80.0, 200.0, 40.0], "hello", 12.0, false)
+            .unwrap_err();
+        assert_eq!(highlight_error, form_error);
+        assert_eq!(ink_error, form_error);
+        assert_eq!(free_text_error, form_error);
     }
 }

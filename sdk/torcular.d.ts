@@ -29,6 +29,12 @@ export interface Rect {
   bottom: number;
 }
 
+/** Flat display-space quad `[left, top, width, height]` in PDF points, top-left origin. */
+export type DisplayQuad = [number, number, number, number];
+
+/** A display-space point `[x, y]` in PDF points, top-left origin. */
+export type DisplayPoint = [number, number];
+
 /** Raster size `[width, height]` at the requested DPI. */
 export type PixelSize = Uint32Array;
 
@@ -539,6 +545,55 @@ export class TorcularDocument {
    * where the source allows it.
    */
   import_xfdf(xml: string): Uint8Array;
+  /**
+   * Adds a `/Highlight` annotation and returns the saved PDF bytes.
+   *
+   * `rects` are flat `[left, top, width, height]` quads in display-space
+   * points (top-left origin, page `/Rotate` applied) — the same space
+   * `links()`, `annotations()` and the text layer use.  `contents` is
+   * optional note text.  The result is the complete saved PDF (an
+   * incremental revision when `incremental` is true and the source allows
+   * it, otherwise a full rewrite).  Requires editing mode
+   * (`open_for_editing`); this handle is unchanged.
+   */
+  add_highlight(
+    page: number,
+    rects: DisplayQuad[],
+    contents: string | null,
+    incremental: boolean,
+  ): Uint8Array;
+  /**
+   * Adds an `/Ink` annotation and returns the saved PDF bytes.
+   *
+   * `strokes` is an array of strokes, each an array of `[x, y]` points in
+   * display-space points (top-left origin, page `/Rotate` applied);
+   * `color` is `[r, g, b]` in 0..1.  The result is the complete saved PDF
+   * (incremental when `incremental` is true and possible, otherwise full).
+   * Requires editing mode (`open_for_editing`); this handle is unchanged.
+   */
+  add_ink(
+    page: number,
+    strokes: DisplayPoint[][],
+    color: [number, number, number],
+    border_width: number,
+    incremental: boolean,
+  ): Uint8Array;
+  /**
+   * Adds a `/FreeText` annotation and returns the saved PDF bytes.
+   *
+   * `rect` is a flat `[left, top, width, height]` quad in display-space
+   * points (top-left origin, page `/Rotate` applied).  The result is the
+   * complete saved PDF (incremental when `incremental` is true and possible,
+   * otherwise full).  Requires editing mode (`open_for_editing`); this
+   * handle is unchanged.
+   */
+  add_free_text(
+    page: number,
+    rect: DisplayQuad,
+    text: string,
+    font_size: number,
+    incremental: boolean,
+  ): Uint8Array;
   /**
    * Runs one `/AA` action through the host provider (or the built-in
    * engine when the `js-qjs` feature is enabled).  Returns the produced

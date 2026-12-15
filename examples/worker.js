@@ -19,6 +19,9 @@
 //   {type: 'cache-limits', id, limits}                set cache budgets
 //   {type: 'close',  id}                              drop the document
 //   {type: 'invalidate', id, page}
+//   {type: 'highlight', id, page, rects, contents, incremental} -> {type: 'saved', id, bytes}
+//   {type: 'ink',       id, page, strokes, color, borderWidth, incremental} -> {type: 'saved', id, bytes}
+//   {type: 'freetext',  id, page, rect, text, fontSize, incremental} -> {type: 'saved', id, bytes}
 //   {type: 'xfdf-out', id}                            export current field values
 //   {type: 'xfdf-in',  id, xml}                       apply values and save
 // Messages out:
@@ -703,6 +706,44 @@ self.onmessage = async (event) => {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         const bytes = document.import_xfdf(message.xml);
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }
+      case 'highlight': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.add_highlight(
+          message.page,
+          message.rects || [],
+          message.contents ?? null,
+          !!message.incremental,
+        );
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }
+      case 'ink': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.add_ink(
+          message.page,
+          message.strokes || [],
+          message.color || [],
+          message.borderWidth ?? 1.5,
+          !!message.incremental,
+        );
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }
+      case 'freetext': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.add_free_text(
+          message.page,
+          message.rect || [],
+          message.text ?? '',
+          message.fontSize ?? 12,
+          !!message.incremental,
+        );
         self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
         break;
       }
