@@ -305,7 +305,7 @@ async function renderTiles(id, document, message) {
     throw new Error(`no canvas for document ${id} page ${message.page}`);
   }
   cancelled.delete(key);
-  const surface = await pickSurface(canvas, message.renderer || 'canvas2d');
+  const surface = await pickSurface(canvas, message.renderer || 'auto');
   const context = surface ? null : canvas.getContext('2d');
   const [width, height] = document.page_size(message.page, message.dpi);
   canvas.width = width;
