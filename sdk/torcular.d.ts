@@ -179,6 +179,17 @@ export interface FormAssignment {
   value: string;
 }
 
+/** Annotation subtypes `add_markup` can create. */
+export type MarkupSubtype =
+  | 'highlight'
+  | 'underline'
+  | 'strikeout'
+  | 'squiggly'
+  | 'square'
+  | 'circle'
+  | 'line'
+  | 'polygon'
+  | 'polyline';
 /** What a destructive edit did.  `savedIncrementally` is false when the
  * writer had to rewrite the file (redaction removes objects). */
 export interface EditReport {
@@ -563,6 +574,20 @@ export class TorcularDocument {
    * Updates `/Info` and, when `sync_xmp` is set, regenerates the XMP packet so
    * the two agree.  Returns the saved PDF; requires an editing open.
    */
+  /**
+   * Adds a standard markup or geometry annotation by name.  `rects` are
+   * display-space `[left, top, width, height]` quads; markup subtypes turn
+   * them into `/QuadPoints`, the rest use their bounding box.
+   */
+  add_markup(
+    page: number,
+    subtype: MarkupSubtype,
+    rects: DisplayQuad[],
+    color: [number, number, number],
+    opacity: number,
+    contents: string | null,
+    incremental: boolean,
+  ): Uint8Array;
   set_metadata(edits: MetadataEdit, sync_xmp: boolean, incremental: boolean): Uint8Array;
 
   /**

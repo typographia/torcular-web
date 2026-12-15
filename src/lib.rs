@@ -37,6 +37,7 @@ use torcular_write::annotation::{
     create_free_text_annotation, create_highlight_annotation, create_ink_annotation,
     FreeTextAnnotation, HighlightAnnotation, InkAnnotation,
 };
+use torcular_write::annot_model::{create_annotation, AnnotSubtype, NewAnnotation};
 use torcular_write::formfill::{write_with_filled_form, FieldValue};
 use torcular_write::metadata::InfoEdits;
 use torcular_write::redact::{RedactionPlan, RedactionRegion, RedactionReport};
@@ -993,6 +994,17 @@ fn display_rect(info: &PageInfo, rect: torcular_layout::Rect) -> (f64, f64, f64,
 
 /// Converts display-space `[left, top, width, height]` highlight quads to
 /// PDF user-space `[x0, y0, x1, y1]` rects.
+/// The bounding box of already-converted PDF user-space rects.
+fn user_bounds(rects: &[[f32; 4]]) -> [f32; 4] {
+    let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for rect in rects {
+        bounds[0] = bounds[0].min(rect[0]);
+        bounds[1] = bounds[1].min(rect[1]);
+        bounds[2] = bounds[2].max(rect[2]);
+        bounds[3] = bounds[3].max(rect[3]);
+    }
+    bounds
+}
 fn highlight_user_rects(info: &PageInfo, rects: &[[f64; 4]]) -> Result<Vec<[f32; 4]>, String> {
     if rects.is_empty() {
         return Err("highlight needs at least one rect".to_string());
@@ -1734,6 +1746,66 @@ impl TorcularDocument {
             let _ = incremental;
             torcular_write::redact::apply_redactions(&source.bytes, &plan)
                 .map_err(|error| error.to_string())
+        })
+    }
+    /// Adds any standard markup/geometry annotation by name: `highlight`,
+    /// `underline`, `strikeout`, `squiggly`, `square`, `circle`, `line`,
+    /// `polygon`, `polyline` (case-insensitive).  `rects` are display-space
+    /// `[left, top, width, height]` quads (the same space `annotations()`
+    /// reports); markup subtypes turn them into `/QuadPoints`, the rest use
+    /// their bounding box.  Returns the saved PDF bytes.
+    pub fn add_markup(
+        &self,
+        page: u32,
+        subtype: &str,
+        rects: js_sys::Array,
+        color: js_sys::Array,
+        opacity: f64,
+        contents: Option<String>,
+        incremental: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let subtype: AnnotSubtype = subtype.parse().map_err(|_| {
+            js_error(format!("unknown annotation subtype {subtype:?}"))
+        })?;
+        let quads = parse_quads(&rects, "rects")?;
+        let color = parse_color(&color)?;
+        self.add_markup_impl(
+            page,
+            subtype,
+            &quads,
+            color,
+            opacity,
+            contents.as_deref(),
+            incremental,
+        )
+        .map_err(js_error)
+    }
+
+    fn add_markup_impl(
+        &self,
+        page: u32,
+        subtype: AnnotSubtype,
+        rects: &[[f64; 4]],
+        colour: [f64; 3],
+        opacity: f64,
+        contents: Option<&str>,
+        incremental: bool,
+    ) -> Result<Vec<u8>, String> {
+        self.save_with_annotation_edit(incremental, |document| {
+            let info = self.page_info(page)?;
+            let user_rects = highlight_user_rects(info, rects)?;
+            let spec = NewAnnotation {
+                page,
+                subtype,
+                rect: user_bounds(&user_rects),
+                rects: user_rects,
+                colour: [colour[0] as f32, colour[1] as f32, colour[2] as f32],
+                opacity: opacity.clamp(0.0, 1.0) as f32,
+                contents: contents.map(str::to_owned),
+                ..NewAnnotation::default()
+            };
+            create_annotation(document, &spec).map_err(|error| error.to_string())?;
+            Ok(())
         })
     }
     fn import_xfdf_impl(&self, xml: &str) -> Result<Vec<u8>, String> {
@@ -5418,5 +5490,30 @@ mod tests {
             .unwrap_err();
         let form_error = read_only.save_with_values_impl(&[], false, false).unwrap_err();
         assert_eq!(error, form_error);
+    }
+    #[test]
+    fn add_markup_creates_an_underline_and_keeps_the_prefix() {
+        let bytes = text_pdf("under me");
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let saved = editing
+            .add_markup_impl(
+                1,
+                AnnotSubtype::Underline,
+                &[[72.0, 100.0, 80.0, 12.0]],
+                [1.0, 0.0, 0.0],
+                1.0,
+                None,
+                true,
+            )
+            .expect("saves");
+        assert!(saved.starts_with(&bytes), "incremental keeps the prefix");
+
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let annotations = reloaded.annotations_impl(Some(1));
+        assert!(
+            annotations.iter().any(|annotation| annotation.subtype == "Underline"),
+            "expected an underline, got {:?}",
+            annotations.iter().map(|a| a.subtype.clone()).collect::<Vec<_>>()
+        );
     }
 }

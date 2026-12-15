@@ -692,7 +692,21 @@ self.onmessage = async (event) => {
         self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
         break;
       }
-      case 'metadata-set': {
+      case 'markup': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.add_markup(
+          message.page,
+          message.subtype,
+          message.rects || [],
+          message.color || [1, 0.85, 0],
+          message.opacity ?? 0.4,
+          message.contents ?? null,
+          message.incremental !== false,
+        );
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }      case 'metadata-set': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         const bytes = document.set_metadata(
