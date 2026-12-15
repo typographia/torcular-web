@@ -34,6 +34,8 @@ use torcular_syntax::{
 };
 use torcular_write::formfill::{write_with_filled_form, FieldValue};
 
+pub mod range_plan;
+
 /// Host-delegated JavaScript provider for the browser.
 ///
 /// The page (or, better, a worker/iframe realm) supplies a callback that
@@ -3228,6 +3230,27 @@ impl PdfLoader {
         array
     }
 
+    /// Ranges the viewer should fetch first; identical to `missingRanges`
+    /// when the file carries no linearization hints.  Each entry is a
+    /// `[start, end]` half-open pair, at most `count` of them.
+    pub fn priority_ranges(&self, count: usize) -> js_sys::Array {
+        let plan = self.range_plan(count);
+        let array = js_sys::Array::new();
+        for (start, end) in plan.priority {
+            let pair = js_sys::Array::new();
+            pair.push(&JsValue::from_f64(start as f64));
+            pair.push(&JsValue::from_f64(end as f64));
+            array.push(&pair);
+        }
+        array
+    }
+
+    /// True when the bytes received so far parse as a linearized PDF whose
+    /// primary hint stream decodes to at least one first-page range.
+    pub fn has_linearization_hints(&self) -> bool {
+        self.range_plan(0).hinted
+    }
+
     /// Parses the assembled document.  Fails when any byte range is missing.
     pub fn finish(self) -> Result<TorcularDocument, JsValue> {
         self.parse(None, false).map_err(js_error)
@@ -3259,6 +3282,15 @@ impl PdfLoader {
         password: &str,
     ) -> Result<TorcularDocument, JsValue> {
         self.parse(Some(password), true).map_err(js_error)
+    }
+
+    fn range_plan(&self, count: usize) -> range_plan::RangePlan {
+        let received: Vec<(u64, u64)> = self
+            .received
+            .iter()
+            .map(|&(start, end)| (start as u64, end as u64))
+            .collect();
+        range_plan::plan_ranges(&self.bytes, self.bytes.len() as u64, &received, count)
     }
 
     fn contiguous_end(&self) -> usize {

@@ -286,6 +286,17 @@ export class PdfLoader {
   /** Missing byte ranges as `[[start, length], …]`, for diagnostics. */
   missing_ranges(): MissingRange[];
   /**
+   * Ranges the viewer should fetch first; identical to missingRanges when
+   * the file carries no linearization hints.  Each entry is a half-open
+   * `[start, end]` number pair, at most `count` of them.
+   */
+  priority_ranges(count: number): [number, number][];
+  /**
+   * Whether the bytes received so far parse as a linearized PDF with a
+   * decodable, non-empty first-page hint table.
+   */
+  has_linearization_hints(): boolean;
+  /**
    * Declares the final file size.  Without it a prefix alone looks
    * complete: the loader cannot know that trailing bytes exist.
    */
