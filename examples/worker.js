@@ -61,7 +61,15 @@ function webglSurface(canvas) {
   }
   let gl = null;
   try {
-    gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: false });
+    gl = canvas.getContext('webgl2', {
+      alpha: true,
+      premultipliedAlpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      desynchronized: true,
+      powerPreference: 'high-performance',
+    });
   } catch (error) {
     gl = null;
   }
@@ -279,7 +287,13 @@ async function pickSurface(canvas, requested) {
     }
   }
   const gl = webglSurface(canvas);
-  return gl ? { kind: 'webgl', ...gl } : null;
+  if (!gl) {
+    // WebGL2 is the floor: a PDF reader cannot silently degrade to CPU
+    // compositing, and every target (including Firefox on Linux) has WebGL2.
+    // `renderer=canvas2d` stays available as an explicit debug path only.
+    throw new Error('no WebGL2 surface; the GPU compositor is required');
+  }
+  return { kind: 'webgl', ...gl };
 }
 async function renderTiles(id, document, message) {
   const key = `${id}:${message.page}`;

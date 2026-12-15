@@ -13,11 +13,15 @@ Vulkan (Linux/Android Chrome and Firefox), D3D12 (Windows), or Metal (macOS).
 So the native `--ep vulkan` question becomes this chain in the worker:
 
 ```
-renderer=auto → WebGPU → WebGL2 → Canvas2D
-renderer=webgpu → WebGPU → WebGL2 → Canvas2D   (explicit request, same fallback)
-renderer=webgl  → WebGL2 → Canvas2D
-renderer=canvas2d (default) → Canvas2D
+renderer=auto (default) → WebGPU → WebGL2
+renderer=webgpu          → WebGPU → WebGL2
+renderer=webgl           → WebGL2
+renderer=canvas2d        → Canvas2D   (debug/tests only, not a fallback)
 ```
+
+WebGL2 is the floor, not a fallback tier: if neither WebGPU nor WebGL2 can be
+created the worker reports an error instead of silently compositing on the CPU.
+Every target we ship to has WebGL2, including Firefox on Linux.
 
 The worker reports the path it actually used in the `done` message
 (`renderer: 'webgpu' | 'webgl' | 'canvas2d'`) and the viewer mirrors it on
@@ -29,7 +33,7 @@ instead of assuming.
 | engine | WebGPU | notes |
 | --- | --- | --- |
 | Chrome/Edge | shipped since 113 (2023) on Windows, macOS, ChromeOS; Linux from 129 | Linux uses Vulkan underneath |
-| Firefox | shipped 141 (2025-07) on **Windows only**; Linux/macOS still behind `dom.webgpu.enabled` | caniuse marks 141+ "partial" for that reason |
+| Firefox | shipped 141 (2025-07) on **Windows only**; Linux/macOS still behind `dom.webgpu.enabled` | caniuse marks 141+ "partial" for that reason; **Linux Firefox therefore runs the WebGL2 path** |
 | Safari | shipped 26 (2025) | Metal |
 
 Consequences for this crate:
@@ -37,6 +41,7 @@ Consequences for this crate:
 - WebGPU is the fast path where it exists, but it is not universal: Firefox on
   Linux (the exact platform where Vulkan would matter most) still needs a flag,
   so **WebGL2 stays the baseline GPU path** and Canvas2D stays the fallback.
+- WebGL2 surface attributes are tuned for a reader: `antialias: false`, `depth/stencil: false`, `desynchronized: true`, `powerPreference: 'high-performance'`; on Linux Firefox this is WebRender's GL path, which is also where Mesa/llvmpipe falls back to software when there is no GPU (still correct, just slower).
 - The WebGPU compositor uploads each tile into one page-sized `rgba8unorm`
   texture and draws it as straight-alpha content
   (`vec4f(rgb * a, a)`), matching the WebGL2 path's `premultipliedAlpha: false`.

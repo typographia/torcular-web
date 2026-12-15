@@ -67,7 +67,7 @@ const state = {
   // Canvas2D); the worker reports what it actually used.
   renderer: (() => {
     const value = new URLSearchParams(location.search).get('renderer');
-    return value === 'webgpu' || value === 'webgl' || value === 'auto' ? value : 'canvas2d';
+    return value === 'webgl' || value === 'canvas2d' ? value : 'auto';
   })(),
 };
 
