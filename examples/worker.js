@@ -747,8 +747,14 @@ self.onmessage = async (event) => {
         self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
         break;
       }
-      case 'redact': {
+      case 'annotate-spec': {
         const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.annotate_spec(message.spec, !!message.incremental);
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }
+      case 'redact': {        const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         const result = document.apply_redactions(
           message.regions || [],

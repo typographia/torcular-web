@@ -82,6 +82,8 @@ pub struct TorcularDocument {
 /// Annotation data in display space, before JS marshalling.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AnnotationInfo {
+    /// Object id; editing and deleting address the annotation by it.
+    pub(crate) id: Option<(u32, u16)>,
     pub(crate) page: u32,
     pub(crate) subtype: String,
     pub(crate) rect: Option<(f64, f64, f64, f64)>,

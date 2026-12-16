@@ -247,6 +247,16 @@ impl TorcularDocument {
             Ok(())
         })
     }
+    /// Applies an annotation spec (creations, edits and deletes; schema in
+    /// `torcular_write::annot_spec`) and returns the saved bytes.
+    pub fn annotate_spec(&self, spec: &str, incremental: bool) -> Result<Vec<u8>, JsValue> {
+        let value: serde_json::Value = serde_json::from_str(spec).map_err(js_error)?;
+        self.save_with_annotation_edit(incremental, |document| {
+            torcular_write::annot_spec::apply_annotation_spec(document, &value)
+        })
+        .map_err(js_error)
+    }
+
     /// The canonical content manifest: file hash, per-page content hashes and
     /// the root hash over them.  Requires the document bytes (an editing open
     /// or a lazy shell).

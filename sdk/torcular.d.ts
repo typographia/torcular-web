@@ -160,6 +160,8 @@ export interface SignatureInfo {
 
 /** An annotation as data (appearance streams already painted by `render_tile`). */
 export interface Annotation {
+  /** Object id `[object, generation]`; null for an inline dictionary. */
+  id: [number, number] | null;
   page: number;
   subtype: string;
   rect: Rect;
@@ -729,6 +731,12 @@ export class TorcularDocument {
    * display-space `[left, top, width, height]` quads; markup subtypes turn
    * them into `/QuadPoints`, the rest use their bounding box.
    */
+  /**
+   * Applies an annotation spec (creations, edits, deletes) and returns the
+   * saved bytes.  Schema: `torcular_write::annot_spec` (`annotations`,
+   * `edits` with an `id` pair, `deletes`).
+   */
+  annotate_spec(spec: string, incremental?: boolean): Uint8Array;
   add_markup(
     page: number,
     subtype: MarkupSubtype,

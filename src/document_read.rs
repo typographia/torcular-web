@@ -326,6 +326,15 @@ impl TorcularDocument {
                 "page",
                 &JsValue::from_f64(f64::from(annotation.page)),
             );
+            match annotation.id {
+                Some((object_id, generation)) => {
+                    let id = js_sys::Array::new();
+                    id.push(&JsValue::from_f64(f64::from(object_id)));
+                    id.push(&JsValue::from_f64(f64::from(generation)));
+                    set_property(&object, "id", &id);
+                }
+                None => set_property(&object, "id", &JsValue::NULL),
+            }
             set_property(&object, "subtype", &JsValue::from_str(&annotation.subtype));
             set_optional_string(&object, "contents", annotation.contents.as_deref());
             set_optional_string(&object, "author", annotation.author.as_deref());
@@ -398,6 +407,7 @@ impl TorcularDocument {
                 .map(|[x, y]| display_point(info, *x, *y))
                 .collect();
             out.push(AnnotationInfo {
+                id: annotation.id,
                 page: annotation.page,
                 subtype: annotation.subtype,
                 rect,
