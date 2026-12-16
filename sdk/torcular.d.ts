@@ -78,6 +78,86 @@ export interface TextLine {
   rtl: boolean;
 }
 
+/**
+ * One bidi span of a `TextItem`: text, origin, advance, the owning line and
+ * its character range in that line (`spanStart`..`spanEnd`).
+ */
+export interface TextItemSpan {
+  text: string;
+  originX: number;
+  originY: number;
+  advanceX: number;
+  advanceY: number;
+  angle: number;
+  fontSize: number;
+  rtl: boolean;
+  vertical: boolean;
+  line: number;
+  spanStart: number;
+  spanEnd: number;
+  /** Present on the first span of a line. */
+  lineText?: string;
+  /** Present on the last span of a line. */
+  eol?: boolean;
+}
+
+/**
+ * Item-level text layer entry (display-space points, origin top-left):
+ * one shaped text item with its full matrix, so slanted/sheared text keeps
+ * its angle and vertical runs stay vertical.
+ */
+export interface TextItem {
+  text: string;
+  originX: number;
+  originY: number;
+  advanceX: number;
+  advanceY: number;
+  angle: number;
+  fontSize: number;
+  fontName: string;
+  vertical: boolean;
+  rtl: boolean;
+  textObject: number;
+  showObject: number;
+  glyphStart: number;
+  glyphLen: number;
+  line: number;
+  column: number;
+  eol: boolean;
+  /** Present on the first item of a line. */
+  lineText?: string;
+  /** Ordered bidi spans; present when the item has line spans. */
+  spans?: TextItemSpan[];
+  /** Marked-content id when the text is tagged. */
+  mcid?: number;
+}
+
+/** One signature field with its verification outcome. */
+export interface SignatureInfo {
+  name: string;
+  signed: boolean;
+  coversDocument: boolean;
+  byteRange: number[];
+  subFilter?: string;
+  filter?: string;
+  signerName?: string;
+  signingTime?: string;
+  reason?: string;
+  location?: string;
+  contactInfo?: string;
+  contentsLength: number;
+  verified: boolean;
+  status: string;
+  error?: string;
+  signerSubject?: string;
+  signerIssuer?: string;
+  digestAlgorithm?: string;
+  signedAttributes: boolean;
+  trusted: boolean;
+  trustError?: string;
+  signerSha256?: string;
+}
+
 /** An annotation as data (appearance streams already painted by `render_tile`). */
 export interface Annotation {
   page: number;
@@ -400,6 +480,12 @@ export class PdfLoader {
    * resolved from the held bytes on demand.
    */
   finish_lazy(): TorcularDocument;
+  /** Verifies the held file's signatures under the default (no-trust) policy. */
+  verify_signatures(): SignatureInfo[];
+  /** Verifies with a host pin list of signer SHA-256 fingerprints. */
+  verify_signatures_with_trust(fingerprints: string[]): SignatureInfo[];
+  /** Verifies with a host-supplied PEM root bundle. */
+  verify_signatures_with_trust_pem(pem: string): SignatureInfo[];
 }
 
 /**
@@ -567,7 +653,12 @@ export class TorcularDocument {
    * layer of a scanned document.
    */
   page_text_runs(page: number): TextLine[];
-
+  /**
+   * Item-level text layer: one shaped `TextItem` per paint-order text item
+   * (display-space points, origin top-left, `/Rotate` applied) with line
+   * metadata and its ordered bidi `spans`.
+   */
+  page_text_items(page: number): TextItem[];
   /**
    * Case-insensitive text search.  One `SearchHit` per matching text line
    * (display-space points).  Pass `page` to search one page; without it
@@ -770,6 +861,18 @@ export function render_page_to_canvas(
   dpi: number,
   canvas: HTMLCanvasElement,
 ): void;
+
+/** Verifies the signatures of raw PDF bytes under the default (no-trust) policy. */
+export function verify_signatures(bytes: Uint8Array): SignatureInfo[];
+
+/** Like `verify_signatures`, with a host pin list of signer SHA-256 fingerprints. */
+export function verify_signatures_with_trust(
+  bytes: Uint8Array,
+  fingerprints: string[],
+): SignatureInfo[];
+
+/** Like `verify_signatures`, verifying the chain against a PEM root bundle. */
+export function verify_signatures_with_trust_pem(bytes: Uint8Array, pem: string): SignatureInfo[];
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 export type InitOutput = { memory: WebAssembly.Memory };
