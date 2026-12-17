@@ -759,7 +759,9 @@ export class TorcularDocument {
   xfa_packets(): XfaPacket[];
   xfa_packet(name: string): string | null;
   xfa_values(): XfaValue[];
-  xfa_page_count(): number | null;  add_markup(
+  xfa_page_count(): number | null;
+
+  add_markup(
     page: number,
     subtype: MarkupSubtype,
     rects: DisplayQuad[],
