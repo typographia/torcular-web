@@ -814,6 +814,16 @@ self.onmessage = async (event) => {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         const bytes = document.annotate_spec(message.spec, !!message.incremental);
+        // Keep the editing handle on the EDITED bytes: the next spec must
+        // apply on top of this one.  The viewer is not reopened (it keeps its
+        // pages, scroll position and text layers) — it only re-requests the
+        // annotations of the touched pages.
+        try {
+          document.free();
+        } catch {
+          // already released
+        }
+        documents.set(message.id, TorcularDocument.open_for_editing(bytes.slice()));
         self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
         break;
       }
