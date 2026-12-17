@@ -82,7 +82,7 @@ function webglSurface(canvas) {
       antialias: false,
       depth: false,
       stencil: false,
-      desynchronized: true,
+      desynchronized: false,
       // A worker render yields (setTimeout) between tile batches; with the
       // default preserveDrawingBuffer:false the compositor clears the drawing
       // buffer on every yield, so only the last batch survives (a tall page
@@ -390,6 +390,9 @@ async function renderTiles(id, document, message) {
     canvas.height = 0;
     self.postMessage({ type: 'cancelled', id, page: message.page });
     return;
+  }
+  if (surface?.kind === 'webgl') {
+    surface.gl.flush();
   }
   self.postMessage({
     type: 'done',
