@@ -378,9 +378,13 @@ async function renderTiles(id, document, message) {
       }
       done += 1;
       if (done % 8 === 0 || done === total) {
+        // Progress only: never yield between tiles.  A worker yield lets the
+        // compositor take (and clear) the drawing buffer, so an earlier batch
+        // vanished and a tall page showed only its last tiles.  Rendering one
+        // page is a synchronous CPU pass anyway, so the yield bought nothing
+        // but that race (preserveDrawingBuffer is still set for print and
+        // screenshot paths).
         self.postMessage({ type: 'progress', id, done, total });
-        // Yield so progress messages and cancellation can interleave.
-        await new Promise((resolve) => setTimeout(resolve, 0));
       }
     }
   }
