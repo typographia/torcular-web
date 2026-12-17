@@ -280,10 +280,10 @@ function webgpuPass(surface, clear, x, y, width, height) {
   surface.device.queue.submit([encoder.finish()]);
 }
 
-function webgpuClear(surface) {
-  webgpuPass(surface, true, 0, 0, 0, 0);
-}
-
+/// Upload one tile into the page-sized texture.  Presentation is a separate,
+/// single pass ([`webgpuPresent`]): `getCurrentTexture()` returns a fresh
+/// swap-chain image per submit, so clearing/drawing once per tile presented
+/// only the last tile and left earlier ones (and the clear) behind.
 function webgpuTile(surface, x, y, width, height, pixels) {
   surface.device.queue.writeTexture(
     { texture: surface.texture },
@@ -291,7 +291,12 @@ function webgpuTile(surface, x, y, width, height, pixels) {
     { bytesPerRow: width * 4, rowsPerImage: height },
     { x, y, width, height },
   );
-  webgpuPass(surface, false, x, y, width, height);
+}
+
+/// One clear + one full-page quad: the whole page is presented in a single
+/// submit, straight-alpha texture times alpha (premultiplied swap chain).
+function webgpuPresent(surface, width, height) {
+  webgpuPass(surface, true, 0, 0, width, height);
 }
 
 /// Renderer selection: `webgpu` -> `webgl` -> `canvas2d`, so a host asks for
@@ -300,7 +305,11 @@ async function pickSurface(canvas, requested) {
   if (requested === 'canvas2d') {
     return null;
   }
-  if (requested !== 'webgl') {
+  // `auto` prefers WebGL2, the path the corpus and the smokes gate.  WebGPU
+  // stays opt-in (`renderer=webgpu`) until its blit has the same coverage;
+  // preferring it by default turned every page blank on drivers where the
+  // Dawn upload path does not present the tiles.
+  if (requested !== 'webgl' && requested !== 'auto') {
     const gpu = await webgpuSurface(canvas);
     if (gpu) {
       return gpu;
@@ -332,7 +341,6 @@ async function renderTiles(id, document, message) {
   canvas.height = height;
   if (surface?.kind === 'webgpu') {
     webgpuResize(surface, width, height);
-    webgpuClear(surface);
   } else if (surface) {
     surface.gl.viewport(0, 0, width, height);
     surface.gl.clearColor(0, 0, 0, 0);
@@ -397,6 +405,8 @@ async function renderTiles(id, document, message) {
   }
   if (surface?.kind === 'webgl') {
     surface.gl.flush();
+  } else if (surface?.kind === 'webgpu') {
+    webgpuPresent(surface, width, height);
   }
   self.postMessage({
     type: 'done',
