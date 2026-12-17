@@ -11,7 +11,17 @@ use torcular_content::torcular_xfa::{XfaForm, XfaKind};
 
 impl TorcularDocument {
     fn xfa_form(&self) -> Result<Option<XfaForm>, JsValue> {
-        XfaForm::from_document(&self.document).map_err(|error| js_error(error.to_string()))
+        // A ranged/lazy document only holds the shell; load the catalog's
+        // /AcroForm closure (the packets live there) before parsing.
+        let view = match &self.lazy {
+            Some(lazy) => Some(
+                lazy.catalog_document(&self.document, b"AcroForm", &[])
+                    .map_err(js_error)?,
+            ),
+            None => None,
+        };
+        let document = view.as_ref().unwrap_or(&self.document);
+        XfaForm::from_document(document).map_err(|error| js_error(error.to_string()))
     }
 }
 
