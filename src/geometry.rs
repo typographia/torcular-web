@@ -378,3 +378,37 @@ pub(crate) fn ink_geometry(
         converted,
     ))
 }
+#[wasm_bindgen]
+impl TorcularDocument {
+    /// Page matrices mapping display-space points to PDF user space, one
+    /// `[a, b, c, d, e, f]` array per page (index = page - 1).  Hosts use it
+    /// to convert annotation rects without re-deriving /Rotate and the crop
+    /// offset.
+    pub fn page_display_to_user_matrices(&self) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        for info in &self.pages {
+            let coefficients = display_to_user_coefficients(&info.page_box);
+            let entry = js_sys::Array::new();
+            for value in coefficients {
+                entry.push(&JsValue::from_f64(value));
+            }
+            array.push(&entry);
+        }
+        array
+    }
+}
+/// Affine display -> user matrix for a page box: `ux = a*dx + b*dy + e`,
+/// `uy = c*dx + d*dy + f` (display points are top-left origin after /Rotate).
+pub(crate) fn display_to_user_coefficients(page_box: &torcular_layout::PageBox) -> [f64; 6] {
+    let crop = &page_box.crop;
+    let left = crop.left as f64 / 1_000_000.0;
+    let bottom = crop.bottom as f64 / 1_000_000.0;
+    let right = crop.right as f64 / 1_000_000.0;
+    let top = crop.top as f64 / 1_000_000.0;
+    match page_box.rotate.rem_euclid(360) {
+        90 => [0.0, 1.0, 1.0, 0.0, bottom, left],
+        180 => [-1.0, 0.0, 0.0, 1.0, right, bottom],
+        270 => [0.0, -1.0, -1.0, 0.0, top, right],
+        _ => [1.0, 0.0, 0.0, -1.0, left, top],
+    }
+}

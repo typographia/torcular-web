@@ -749,6 +749,8 @@ export class TorcularDocument {
    * `edits` with an `id` pair, `deletes`).
    */
   annotate_spec(spec: string, incremental?: boolean): Uint8Array;
+  /** One [a, b, c, d, e, f] display->user matrix per page (ux = a*dx + b*dy + e). */
+  page_display_to_user_matrices(): number[][];
   /**
    * XFA reading API (available when the crate is built with the `xfa`
    * feature).  Dynamic XFA scripts are not executed in wasm; run them in the

@@ -755,6 +755,16 @@ self.onmessage = async (event) => {
         self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
         break;
       }
+      case 'page-matrices': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        self.postMessage({
+          type: 'page-matrices',
+          id: message.id,
+          matrices: document.page_display_to_user_matrices(),
+        });
+        break;
+      }
       case 'xfa': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
