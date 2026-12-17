@@ -778,7 +778,7 @@ self.onmessage = async (event) => {
         self.postMessage({ type: 'xfa-packet', id: message.id, name: message.name, xml });
         break;
       }
-      case 'redact': {      case 'annotate-spec': {
+      case 'annotate-spec': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         const bytes = document.annotate_spec(message.spec, !!message.incremental);
