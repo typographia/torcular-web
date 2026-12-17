@@ -83,6 +83,11 @@ function webglSurface(canvas) {
       depth: false,
       stencil: false,
       desynchronized: true,
+      // A worker render yields (setTimeout) between tile batches; with the
+      // default preserveDrawingBuffer:false the compositor clears the drawing
+      // buffer on every yield, so only the last batch survives (a tall page
+      // showed just its bottom rows).  Keep the buffer across yields.
+      preserveDrawingBuffer: true,
       powerPreference: 'high-performance',
     });
   } catch (error) {
