@@ -36,6 +36,8 @@ default = []
 # wasm32-unknown-unknown additionally needs the env.__rquickjs_host_now_us
 # import supplied by the embedder (see torcular-js/qjs.rs).
 js-qjs = ["torcular-js/qjs"]
+# XFA packet/dataset bindings (xfa_kind/packets/packet/values/page_count).
+xfa = []
 
 [lints.rust]
 unsafe_code = "forbid"

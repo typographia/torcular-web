@@ -44,7 +44,15 @@ import { PdfFileRangeReader, PdfStreamLoader, PdfUrlRangeReader } from './loader
 
 let ready = null;
 const documents = new Map();
-// Where a document came from, for the on-demand signature report.
+
+/// Scripts (AcroForm actions, XFA calculations) run in the browser's own JS
+/// realm through the provider; the wasm build never embeds QuickJS.
+function attachHostJs(document) {
+  if (typeof document.set_js_provider === 'function') {
+    document.set_js_provider((code) => (0, eval)(code));
+  }
+  return document;
+}// Where a document came from, for the on-demand signature report.
 const sources = new Map();
 // Transferred OffscreenCanvas per rendered page.  The viewer releases pages
 // outside its ~10-page window (`release`), which zeroes the bitmap here; the
@@ -424,7 +432,7 @@ self.onmessage = async (event) => {
         // wasm-bindgen slices take a Uint8Array view, not the ArrayBuffer.
         const bytes = new Uint8Array(message.bytes);
         const document = new TorcularDocument(bytes);
-        documents.set(message.id, document);
+        documents.set(message.id, attachHostJs(document));
         self.postMessage(
           readyMessage(
             message.id,
@@ -442,7 +450,7 @@ self.onmessage = async (event) => {
             const document = TorcularDocument.openRanged(reader.length, (offset, length) =>
               reader.read(offset, length),
             );
-            documents.set(message.id, document);
+            documents.set(message.id, attachHostJs(document));
             sources.set(message.id, {
           kind: 'file',
           file: message.file,
@@ -480,7 +488,7 @@ self.onmessage = async (event) => {
           trust: message.trust || [],
           trustPem: message.trustPem || '',
         });
-        documents.set(message.id, document);
+        documents.set(message.id, attachHostJs(document));
         self.postMessage(readyMessage(message.id, document, signatures));
         break;
       }
@@ -492,7 +500,7 @@ self.onmessage = async (event) => {
               headers: message.headers,
             });
             const document = TorcularDocument.openRanged(reader.length, reader.read);
-            documents.set(message.id, document);
+            documents.set(message.id, attachHostJs(document));
             sources.set(message.id, {
           kind: 'url',
           url: message.url,
@@ -527,7 +535,7 @@ self.onmessage = async (event) => {
           trust: message.trust || [],
           trustPem: message.trustPem || '',
         });
-        documents.set(message.id, document);
+        documents.set(message.id, attachHostJs(document));
         self.postMessage(readyMessage(message.id, document, signatures));
         break;
       }
@@ -747,14 +755,38 @@ self.onmessage = async (event) => {
         self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
         break;
       }
-      case 'annotate-spec': {
+      case 'xfa': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        if (typeof document.xfa_kind !== 'function') {
+          throw new Error('this build has no xfa feature');
+        }
+        self.postMessage({
+          type: 'xfa',
+          id: message.id,
+          kind: document.xfa_kind(),
+          packets: document.xfa_packets(),
+          values: document.xfa_values(),
+          pageCount: document.xfa_page_count(),
+        });
+        break;
+      }
+      case 'xfa-packet': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const xml = typeof document.xfa_packet === 'function' ? document.xfa_packet(message.name) : null;
+        self.postMessage({ type: 'xfa-packet', id: message.id, name: message.name, xml });
+        break;
+      }
+      case 'redact': {      case 'annotate-spec': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         const bytes = document.annotate_spec(message.spec, !!message.incremental);
         self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
         break;
       }
-      case 'redact': {        const document = documents.get(message.id);
+      case 'redact': {
+        const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         const result = document.apply_redactions(
           message.regions || [],
@@ -766,7 +798,8 @@ self.onmessage = async (event) => {
           [result.bytes.buffer],
         );
         break;
-      }      case 'xfdf-out': {
+      }
+      case 'xfdf-out': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         self.postMessage({

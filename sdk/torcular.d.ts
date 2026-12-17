@@ -158,6 +158,18 @@ export interface SignatureInfo {
   signerSha256?: string;
 }
 
+/** One XFA packet (`template`, `datasets`, `config`, 鈥?; `bytes` is XML length. */
+export interface XfaPacket {
+  name: string;
+  bytes: number;
+}
+
+/** A static dataset leaf (`form1.address.city`). */
+export interface XfaValue {
+  path: string;
+  value: string;
+}
+
 /** An annotation as data (appearance streams already painted by `render_tile`). */
 export interface Annotation {
   /** Object id `[object, generation]`; null for an inline dictionary. */
@@ -737,7 +749,17 @@ export class TorcularDocument {
    * `edits` with an `id` pair, `deletes`).
    */
   annotate_spec(spec: string, incremental?: boolean): Uint8Array;
-  add_markup(
+  /**
+   * XFA reading API (available when the crate is built with the `xfa`
+   * feature).  Dynamic XFA scripts are not executed in wasm; run them in the
+   * host realm through `set_js_provider`.
+   */
+  xfa_kind(): 'static' | 'dynamic' | 'unknown' | null;
+  xfa_packet_names(): string[];
+  xfa_packets(): XfaPacket[];
+  xfa_packet(name: string): string | null;
+  xfa_values(): XfaValue[];
+  xfa_page_count(): number | null;  add_markup(
     page: number,
     subtype: MarkupSubtype,
     rects: DisplayQuad[],

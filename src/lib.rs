@@ -112,6 +112,8 @@ mod page_api;
 mod signatures;
 mod text_types;
 mod util;
+#[cfg(feature = "xfa")]
+mod xfa;
 
 pub use cache::*;
 pub use convert::*;
