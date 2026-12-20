@@ -78,6 +78,11 @@
         background: #fff;
         box-shadow: 0 2px 8px rgba(0,0,0,.22);
         flex: 0 0 auto;
+        /* Skip layout/paint for pages far outside the viewport.  The page box
+           already has its final width/height, so there is no intrinsic-size
+           guess and no scroll jump when a page comes back into view. */
+        content-visibility: auto;
+        contain-intrinsic-size: auto 1100px;
       }
       .page-inner { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
       .page canvas { display: block; }

@@ -193,11 +193,14 @@ async function renderTiles(id, document, message) {
     throw new Error(`no canvas for document ${id} page ${message.page}`);
   }
   cancelled.delete(key);
-  const surface = message.renderer === 'webgl' ? webglSurface(canvas) : null;
-  const context = surface ? null : canvas.getContext('2d');
   const [width, height] = document.page_size(message.page, message.dpi);
+  // Size the bitmap before creating the context: the viewer keeps every page
+  // placeholder at 1x1 until it renders, so the first render is the resize
+  // that gives this canvas its real backing store.
   canvas.width = width;
   canvas.height = height;
+  const surface = message.renderer === 'webgl' ? webglSurface(canvas) : null;
+  const context = surface ? null : canvas.getContext('2d');
   if (surface) {
     surface.gl.viewport(0, 0, width, height);
     surface.gl.clearColor(0, 0, 0, 0);

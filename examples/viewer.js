@@ -310,8 +310,12 @@ function buildPages() {
     pageEl.appendChild(inner);
 
     const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
+    // Do not allocate a full-page backing store for every page at open time:
+    // a 1000-page document would reserve gigabytes before the first paint.
+    // The CSS box carries the final size (so layout and scroll height are
+    // correct); the worker sizes the bitmap when it actually renders the page.
+    canvas.width = 1;
+    canvas.height = 1;
     canvas.style.width = `${cssWidth}px`;
     canvas.style.height = `${cssHeight}px`;
     canvas.setAttribute('aria-hidden', 'true');
