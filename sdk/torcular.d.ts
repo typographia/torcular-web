@@ -394,6 +394,12 @@ export class TorcularDocument {
   /** Tile grid `[columns, rows]` covering a page at `dpi`. */
   tile_grid(page: number, dpi: number, tile: number): TileGrid;
   /**
+   * Builds and caches a page's display list without rasterising it, and
+   * returns its estimated byte size.  A viewer can pay the parse cost up
+   * front, or use the size to decide whether a page needs a preview.
+   */
+  preparePage(page: number): number;
+  /**
    * Rasterises the tile at column `tx`, row `ty` (tile size `tile` device
    * pixels) and returns straight-alpha RGBA bytes sized `tw*th*4` for the
    * (possibly clipped) edge tiles.  The page raster comes from the cache
