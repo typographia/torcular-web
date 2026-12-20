@@ -3,9 +3,11 @@
 // The worker owns the `TorcularDocument` handle: the PDF is parsed once and
 // each page raster is cached, so scrolling/zooming only rasterises new tiles.
 // The main thread transfers an `OffscreenCanvas` once; this worker fills it
-// tile by tile with `putImageData`, which replaces pixels (no compositing) —
-// the straight-alpha bytes from `render_tile` are exactly what ImageData
-// wants.
+// with `putImageData`, which replaces pixels (no compositing) — the
+// straight-alpha bytes from `render_tile` are exactly what ImageData wants.
+// A page that fits one raster (<= 48 MB and <= 4096 px per side) is rendered
+// and uploaded in one call; larger pages fall back to 256 px tiles so the
+// working set stays bounded.
 //
 // Messages in:
 //   {type: 'open',   id, bytes}                      ArrayBuffer, transferred
@@ -133,6 +135,54 @@ function webglSurface(canvas) {
   }
 }
 
+// Uploads one straight-alpha RGBA block.  `pixels` is the Uint8Array that
+// wasm-bindgen already copied out of wasm memory (straight alpha, exactly the
+// format ImageData and an RGBA texture want).  The ImageData path wraps that
+// buffer in a Uint8ClampedArray view instead of copying it again, and the
+// WebGL path hands the same view to texImage2D untouched.
+function uploadBlock(surface, context, x, top, glY, width, height, pixels) {
+  if (surface) {
+    const gl = surface.gl;
+    gl.bindTexture(gl.TEXTURE_2D, surface.texture);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      width,
+      height,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      pixels,
+    );
+    // WebGL's origin is bottom-left; the raster is top-down.
+    gl.viewport(x, glY, width, height);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  } else {
+    const clamped = new Uint8ClampedArray(
+      pixels.buffer,
+      pixels.byteOffset,
+      pixels.length,
+    );
+    context.putImageData(new ImageData(clamped, width, height), x, top);
+  }
+}
+
+// Largest raster the engine will keep as one full-page buffer (48 MB of RGBA)
+// and the largest single tile it accepts.  A page inside both limits renders
+// and uploads in one call; anything larger falls back to tiles so the working
+// set stays bounded.
+const FULL_RASTER_BYTES = 48 * 1024 * 1024;
+const MAX_TILE = 4096;
+
+function canRenderWholePage(width, height) {
+  return (
+    width <= MAX_TILE &&
+    height <= MAX_TILE &&
+    width * height * 4 <= FULL_RASTER_BYTES
+  );
+}
+
 async function renderTiles(id, document, message) {
   const key = `${id}:${message.page}`;
   if (message.canvas) {
@@ -153,47 +203,56 @@ async function renderTiles(id, document, message) {
     surface.gl.clearColor(0, 0, 0, 0);
     surface.gl.clear(surface.gl.COLOR_BUFFER_BIT);
   }
-  const tile = 256;
-  const [cols, rows] = document.tile_grid(message.page, message.dpi, tile);
-  const total = cols * rows;
-  let done = 0;
-  for (let ty = 0; ty < rows; ty++) {
-    for (let tx = 0; tx < cols; tx++) {
-      if (cancelled.has(key)) {
-        cancelled.delete(key);
-        canvas.width = 0;
-        canvas.height = 0;
-        self.postMessage({ type: 'cancelled', id, page: message.page });
-        return;
-      }
-      const pixels = document.render_tile(message.page, message.dpi, tx, ty, tile);
-      const tw = Math.min(tile, width - tx * tile);
-      const th = Math.min(tile, height - ty * tile);
-      if (surface) {
-        const gl = surface.gl;
-        gl.bindTexture(gl.TEXTURE_2D, surface.texture);
-        gl.texImage2D(
-          gl.TEXTURE_2D,
-          0,
-          gl.RGBA,
+
+  const cancel = () => {
+    cancelled.delete(key);
+    canvas.width = 0;
+    canvas.height = 0;
+    self.postMessage({ type: 'cancelled', id, page: message.page });
+  };
+
+  // One render + one upload for ordinary pages: fewer wasm boundary crossings
+  // and, on WebGL, one texture upload instead of one per tile (which also
+  // removes seams from LINEAR filtering across tile edges).
+  if (canRenderWholePage(width, height)) {
+    const pixels = document.render_tile(message.page, message.dpi, 0, 0, MAX_TILE);
+    if (cancelled.has(key)) {
+      cancel();
+      return;
+    }
+    uploadBlock(surface, context, 0, 0, 0, width, height, pixels);
+    self.postMessage({ type: 'progress', id, done: 1, total: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  } else {
+    const tile = 256;
+    const [cols, rows] = document.tile_grid(message.page, message.dpi, tile);
+    const total = cols * rows;
+    let done = 0;
+    for (let ty = 0; ty < rows; ty++) {
+      for (let tx = 0; tx < cols; tx++) {
+        if (cancelled.has(key)) {
+          cancel();
+          return;
+        }
+        const pixels = document.render_tile(message.page, message.dpi, tx, ty, tile);
+        const tw = Math.min(tile, width - tx * tile);
+        const th = Math.min(tile, height - ty * tile);
+        uploadBlock(
+          surface,
+          context,
+          tx * tile,
+          ty * tile,
+          height - ty * tile - th,
           tw,
           th,
-          0,
-          gl.RGBA,
-          gl.UNSIGNED_BYTE,
-          new Uint8Array(pixels),
+          pixels,
         );
-        gl.viewport(tx * tile, height - ty * tile - th, tw, th);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      } else {
-        const image = new ImageData(new Uint8ClampedArray(pixels), tw, th);
-        context.putImageData(image, tx * tile, ty * tile);
-      }
-      done += 1;
-      if (done % 8 === 0 || done === total) {
-        self.postMessage({ type: 'progress', id, done, total });
-        // Yield so progress messages and cancellation can interleave.
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        done += 1;
+        if (done % 8 === 0 || done === total) {
+          self.postMessage({ type: 'progress', id, done, total });
+          // Yield so progress messages and cancellation can interleave.
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
       }
     }
   }

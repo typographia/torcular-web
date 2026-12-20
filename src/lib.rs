@@ -92,8 +92,15 @@ fn js_error(error: impl std::fmt::Display) -> JsValue {
 /// Converts premultiplied RGBA (the CPU raster's format) to the straight
 /// alpha that `ImageData` expects.  Opaque and fully transparent pixels pass
 /// through untouched.
+#[cfg(test)]
 fn straight_alpha(premultiplied: &[u8]) -> Vec<u8> {
     let mut rgba = premultiplied.to_vec();
+    un_premultiply(&mut rgba);
+    rgba
+}
+
+/// Un-premultiplies RGBA bytes in place.
+fn un_premultiply(rgba: &mut [u8]) {
     for pixel in rgba.as_chunks_mut::<4>().0 {
         let alpha = u32::from(pixel[3]);
         if alpha != 255 && alpha != 0 {
@@ -102,6 +109,19 @@ fn straight_alpha(premultiplied: &[u8]) -> Vec<u8> {
                 *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
             }
         }
+    }
+}
+
+/// Consumes a finished page raster and returns straight-alpha RGBA.
+///
+/// The CPU renderer flattens every page onto white, so `alpha` is 255 for
+/// every pixel and the un-premultiply is a no-op; taking the pixmap's buffer
+/// therefore avoids allocating and copying a second page-sized vector, which
+/// matters in wasm where the whole raster is copied out to JavaScript anyway.
+fn straight_alpha_owned(pixmap: torcular_render::Pixmap) -> Vec<u8> {
+    let mut rgba = pixmap.take();
+    if rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 255) {
+        un_premultiply(&mut rgba);
     }
     rgba
 }
@@ -2213,7 +2233,7 @@ impl TorcularDocument {
         let pixels = torcular_render::with_image_cache_disabled(|| {
             torcular_render::with_image_decode_cap(Some(decode_cap), || {
                 render(&display, &viewport)
-                    .map(|pixmap| straight_alpha(pixmap.data()))
+                    .map(straight_alpha_owned)
                     .map_err(|error| error.message)
             })
         })?;
@@ -2416,7 +2436,7 @@ impl TorcularDocument {
                 self.raster = Some(RasterCache {
                     page: info.index,
                     dpi,
-                    rgba: straight_alpha(pixmap.data()),
+                    rgba: straight_alpha_owned(pixmap),
                 });
             }
             let raster = self.raster.as_ref().expect("filled above");
@@ -2432,7 +2452,7 @@ impl TorcularDocument {
 
         let pixmap =
             render_tile(&display, &viewport, x0, y0, tw, th).map_err(|error| error.message)?;
-        Ok(straight_alpha(pixmap.data()))
+        Ok(straight_alpha_owned(pixmap))
     }
 
     /// Whether the last render kept a full-page raster (test hook).
@@ -3000,7 +3020,7 @@ pub fn render_page_to_canvas(
         .dyn_into::<web_sys::CanvasRenderingContext2d>()
         .map_err(|_| js_error("canvas context is not 2d"))?;
     let image = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
-        Clamped(straight_alpha(pixmap.data()).as_slice()),
+        Clamped(straight_alpha_owned(pixmap).as_slice()),
         width,
         height,
     )?;
@@ -4203,5 +4223,15 @@ mod tests {
         // Opaque and fully transparent pixels stay untouched.
         let edges = [10u8, 20, 30, 255, 0, 0, 0, 0];
         assert_eq!(straight_alpha(&edges), edges.to_vec());
+    }
+
+    #[test]
+    fn straight_alpha_owned_matches_the_slice_path() {
+        let mut pixmap = torcular_render::Pixmap::new(2, 1).unwrap();
+        pixmap
+            .data_mut()
+            .copy_from_slice(&[51, 34, 17, 51, 10, 20, 30, 255]);
+        let expected = straight_alpha(pixmap.data());
+        assert_eq!(straight_alpha_owned(pixmap), expected);
     }
 }
