@@ -2246,6 +2246,23 @@ impl TorcularDocument {
         self.renders
     }
 
+    /// Builds and caches a page's display list without rasterising it.
+    ///
+    /// Returns the list's estimated byte size.  A viewer can call this once to
+    /// pay the parse cost up front (and to decide whether a page is heavy
+    /// enough to preview or tile) while leaving the pixels for the moment they
+    /// are needed.
+    #[wasm_bindgen(js_name = preparePage)]
+    pub fn prepare_page(&mut self, page: u32) -> Result<u32, JsValue> {
+        self.prepare_page_impl(page).map_err(js_error)
+    }
+
+    fn prepare_page_impl(&mut self, page: u32) -> Result<u32, String> {
+        let info = self.page_info(page)?.clone();
+        let display = self.display_for_page(&info)?;
+        Ok(display.estimated_bytes().min(u32::MAX as usize) as u32)
+    }
+
     /// Rasterises the tile at column `tx`, row `ty` (tile size `tile`
     /// device pixels) and returns straight-alpha RGBA bytes sized
     /// `tw*th*4` for the (possibly clipped) edge tiles.
@@ -2347,6 +2364,50 @@ impl TorcularDocument {
         Ok(())
     }
 
+    /// The parsed display list for `info`, from the cache or freshly built.
+    /// Evicts whole pages (and their decoded images) to respect the display
+    /// budget.
+    fn display_for_page(&mut self, info: &PageInfo) -> Result<Arc<DisplayList>, String> {
+        if let Some(position) = self.cache.iter().position(|cache| cache.page == info.index) {
+            // Touch the entry so eviction always drops the least recently
+            // rendered page.
+            let entry = self.cache.remove(position);
+            let display = entry.display.clone();
+            self.cache.push(entry);
+            return Ok(display);
+        }
+        let display = Arc::new(self.page_display_list(info)?);
+        let bytes = display.estimated_bytes();
+        let mut evicted = false;
+        while !self.cache.is_empty()
+            && (self.cache.len() >= self.display_max_pages
+                || self
+                    .cache
+                    .iter()
+                    .map(|entry| entry.bytes)
+                    .sum::<usize>()
+                    .saturating_add(bytes)
+                    > self.display_max_bytes)
+        {
+            self.cache.remove(0);
+            evicted = true;
+        }
+        if evicted {
+            // The evicted lists' images are now dead; do not wait for the
+            // decoded-image budget to reclaim them.
+            torcular_render::prune_image_cache();
+        }
+        self.cache.push(DisplayCache {
+            page: info.index,
+            display: display.clone(),
+            bytes,
+        });
+        self.renders += 1;
+        let slot = (info.index - 1) as usize;
+        self.versions[slot] = self.versions[slot].wrapping_add(1);
+        Ok(display)
+    }
+
     /// Rasterises one tile; shared by the wasm surface and tests.
     fn render_tile_impl(
         &mut self,
@@ -2375,46 +2436,7 @@ impl TorcularDocument {
             return Err(format!("tile ({tx},{ty}) outside the {cols}x{rows} grid"));
         }
 
-        let display =
-            if let Some(position) = self.cache.iter().position(|cache| cache.page == info.index) {
-                // Touch the entry so eviction always drops the least recently
-                // rendered page.
-                let entry = self.cache.remove(position);
-                let display = entry.display.clone();
-                self.cache.push(entry);
-                display
-            } else {
-                let display = Arc::new(self.page_display_list(&info)?);
-                let bytes = display.estimated_bytes();
-                let mut evicted = false;
-                while !self.cache.is_empty()
-                    && (self.cache.len() >= self.display_max_pages
-                        || self
-                            .cache
-                            .iter()
-                            .map(|entry| entry.bytes)
-                            .sum::<usize>()
-                            .saturating_add(bytes)
-                            > self.display_max_bytes)
-                {
-                    self.cache.remove(0);
-                    evicted = true;
-                }
-                if evicted {
-                    // The evicted lists' images are now dead; do not wait for
-                    // the decoded-image budget to reclaim them.
-                    torcular_render::prune_image_cache();
-                }
-                self.cache.push(DisplayCache {
-                    page: info.index,
-                    display: display.clone(),
-                    bytes,
-                });
-                self.renders += 1;
-                let slot = (info.index - 1) as usize;
-                self.versions[slot] = self.versions[slot].wrapping_add(1);
-                display
-            };
+        let display = self.display_for_page(&info)?;
 
         let x0 = tx * tile;
         let y0 = ty * tile;
