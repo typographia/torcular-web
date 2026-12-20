@@ -49,6 +49,21 @@ const canvases = new Map();
 // turn).  The tile loop checks this between yields and frees the bitmap.
 const cancelled = new Set();
 
+// One CPU-heavy job at a time (page raster, thumbnail, text extraction).  The
+// handlers are async and yield between tiles, so without this a thumbnail
+// requested by the sidebar can run inside the first page's render and delay
+// its paint.  Cancellation still arrives immediately: it is handled outside
+// the queue and only flips a flag the running job checks.
+let cpuQueue = Promise.resolve();
+function queueCpu(task) {
+  const run = cpuQueue.then(task, task);
+  cpuQueue = run.then(
+    () => {},
+    () => {},
+  );
+  return run;
+}
+
 async function core() {
   if (!ready) {
     // wasm-bindgen `--target web` output; resolves once per worker.
@@ -191,6 +206,13 @@ async function renderTiles(id, document, message) {
   const canvas = canvases.get(key);
   if (!canvas) {
     throw new Error(`no canvas for document ${id} page ${message.page}`);
+  }
+  if (cancelled.has(key)) {
+    cancelled.delete(key);
+    canvas.width = 0;
+    canvas.height = 0;
+    self.postMessage({ type: 'cancelled', id, page: message.page });
+    return;
   }
   cancelled.delete(key);
   const [width, height] = document.page_size(message.page, message.dpi);
@@ -466,22 +488,24 @@ self.onmessage = async (event) => {
       case 'render': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
-        await renderTiles(message.id, document, message);
+        await queueCpu(() => renderTiles(message.id, document, message));
         break;
       }
       case 'text': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
-        // Points, not device pixels: the main thread scales the DOM text
-        // layer to the canvas' CSS box.
-        const [width, height] = document.page_size(message.page, 72);
-        self.postMessage({
-          type: 'text',
-          id: message.id,
-          page: message.page,
-          width,
-          height,
-          items: document.page_text_items(message.page),
+        await queueCpu(() => {
+          // Points, not device pixels: the main thread scales the DOM text
+          // layer to the canvas' CSS box.
+          const [width, height] = document.page_size(message.page, 72);
+          self.postMessage({
+            type: 'text',
+            id: message.id,
+            page: message.page,
+            width,
+            height,
+            items: document.page_text_items(message.page),
+          });
         });
         break;
       }
@@ -498,10 +522,13 @@ self.onmessage = async (event) => {
       case 'thumbnail': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
-        const thumbnail = document.page_thumbnail(message.page, message.width);
-        self.postMessage({ type: 'thumbnail', id: message.id, page: message.page, ...thumbnail }, [
-          thumbnail.data.buffer,
-        ]);
+        await queueCpu(() => {
+          const thumbnail = document.page_thumbnail(message.page, message.width);
+          self.postMessage(
+            { type: 'thumbnail', id: message.id, page: message.page, ...thumbnail },
+            [thumbnail.data.buffer],
+          );
+        });
         break;
       }
       case 'links': {
@@ -665,3 +692,9 @@ self.onmessage = async (event) => {
     self.postMessage({ type: 'error', id: message.id, message: String(error) });
   }
 };
+
+// Compile the wasm module while the page is idle instead of on the first
+// open request.  `core()` caches the init promise, so the first message still
+// awaits the same compilation; this just overlaps it with page setup and the
+// user's file pick, which makes the first paint feel immediate.
+core().catch((error) => console.warn('wasm preload failed:', error));
