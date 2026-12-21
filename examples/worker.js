@@ -184,6 +184,26 @@ function uploadBlock(surface, context, x, top, glY, width, height, pixels) {
   }
 }
 
+// Uploads a low-resolution full-page preview stretched over the page canvas.
+// The follow-up high-resolution bands overwrite it band by band, so the
+// reader sees the page layout almost immediately after the display list.
+function uploadPreview(surface, context, width, height, pixels, pw, ph) {
+  if (surface) {
+    const gl = surface.gl;
+    gl.bindTexture(gl.TEXTURE_2D, surface.texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, pw, ph, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    gl.viewport(0, 0, width, height);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  } else {
+    const clamped = new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, pixels.length);
+    const image = new ImageData(clamped, pw, ph);
+    const preview = new OffscreenCanvas(pw, ph);
+    preview.getContext('2d').putImageData(image, 0, 0);
+    context.imageSmoothingEnabled = true;
+    context.drawImage(preview, 0, 0, width, height);
+  }
+}
+
 // Largest raster the engine will keep as one full-page buffer (48 MB of RGBA)
 // and the largest single tile it accepts.  A page inside both limits renders
 // and uploads in one call; anything larger falls back to tiles so the working
@@ -318,6 +338,35 @@ async function renderTiles(id, document, message) {
     const displayBytes = document.preparePage(message.page);
     if (displayBytes >= PROGRESSIVE_DISPLAY_BYTES || width * height >= PROGRESSIVE_PIXELS) {
       const bands = planBands(height, message.viewport);
+      // A quarter-scale full-page frame paints the layout while the bands
+      // rasterise; the visible bands overwrite it with full-resolution pixels.
+      if (width > 0 && height > 0) {
+        const previewDpi = message.dpi * 0.25;
+        const [previewWidth, previewHeight] = document.page_size(message.page, previewDpi);
+        if (previewWidth > 0 && previewHeight > 0) {
+          const preview = document.renderRegion(
+            message.page,
+            previewDpi,
+            0,
+            0,
+            previewWidth,
+            previewHeight,
+          );
+          if (cancelled.has(key)) {
+            cancel();
+            return;
+          }
+          uploadPreview(
+            surface,
+            context,
+            width,
+            height,
+            preview,
+            previewWidth,
+            previewHeight,
+          );
+        }
+      }
       const total = bands.length;
       let done = 0;
       for (const band of bands) {
