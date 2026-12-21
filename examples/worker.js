@@ -6,8 +6,9 @@
 // with `putImageData`, which replaces pixels (no compositing) — the
 // straight-alpha bytes from `render_tile` are exactly what ImageData wants.
 // A page that fits one raster (<= 48 MB and <= 4096 px per side) is rendered
-// and uploaded in one call; larger pages fall back to 256 px tiles so the
-// working set stays bounded.
+// and uploaded in one call unless it is heavy, in which case it streams in
+// horizontal bands so the top paints early; larger pages fall back to 256 px
+// tiles so the working set stays bounded.
 //
 // Messages in:
 //   {type: 'open',   id, bytes}                      ArrayBuffer, transferred
@@ -189,6 +190,13 @@ function uploadBlock(surface, context, x, top, glY, width, height, pixels) {
 // set stays bounded.
 const FULL_RASTER_BYTES = 48 * 1024 * 1024;
 const MAX_TILE = 4096;
+// Pages whose display list is expensive to raster (heavy vector/image pages)
+// or whose bitmap is large stream in horizontal bands: the first band uploads
+// as soon as the display list exists, so the top of the page paints while the
+// rest is still rasterising instead of waiting for the full page.
+const PROGRESSIVE_DISPLAY_BYTES = 4 * 1024 * 1024;
+const PROGRESSIVE_PIXELS = 2 * 1000 * 1000;
+const PROGRESSIVE_BAND_PX = 96;
 
 function canRenderWholePage(width, height) {
   return (
@@ -240,14 +248,44 @@ async function renderTiles(id, document, message) {
   // and, on WebGL, one texture upload instead of one per tile (which also
   // removes seams from LINEAR filtering across tile edges).
   if (canRenderWholePage(width, height)) {
-    const pixels = document.render_tile(message.page, message.dpi, 0, 0, MAX_TILE);
-    if (cancelled.has(key)) {
-      cancel();
-      return;
+    const displayBytes = document.preparePage(message.page);
+    if (displayBytes >= PROGRESSIVE_DISPLAY_BYTES || width * height >= PROGRESSIVE_PIXELS) {
+      const bands = Math.max(
+        4,
+        Math.min(16, Math.ceil(height / PROGRESSIVE_BAND_PX)),
+      );
+      const bandHeight = Math.ceil(height / bands);
+      const total = Math.ceil(height / bandHeight);
+      let done = 0;
+      for (let y = 0; y < height; y += bandHeight) {
+        if (cancelled.has(key)) {
+          cancel();
+          return;
+        }
+        const h = Math.min(bandHeight, height - y);
+        const pixels = document.renderRegion(
+          message.page,
+          message.dpi,
+          0,
+          y,
+          width,
+          h,
+        );
+        uploadBlock(surface, context, 0, y, height - y - h, width, h, pixels);
+        done += 1;
+        self.postMessage({ type: 'progress', id, done, total });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    } else {
+      const pixels = document.render_tile(message.page, message.dpi, 0, 0, MAX_TILE);
+      if (cancelled.has(key)) {
+        cancel();
+        return;
+      }
+      uploadBlock(surface, context, 0, 0, 0, width, height, pixels);
+      self.postMessage({ type: 'progress', id, done: 1, total: 1 });
+      await new Promise((resolve) => setTimeout(resolve, 0));
     }
-    uploadBlock(surface, context, 0, 0, 0, width, height, pixels);
-    self.postMessage({ type: 'progress', id, done: 1, total: 1 });
-    await new Promise((resolve) => setTimeout(resolve, 0));
   } else {
     const tile = 256;
     const [cols, rows] = document.tile_grid(message.page, message.dpi, tile);

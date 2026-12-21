@@ -2295,6 +2295,27 @@ impl TorcularDocument {
             .map_err(js_error)
     }
 
+    /// Rasterises an arbitrary device-pixel region of the page and returns
+    /// straight-alpha RGBA bytes sized `width*height*4`.
+    ///
+    /// Unlike [`render_tile`](Self::render_tile) this always rasterises just
+    /// the requested region instead of populating the full-page raster cache,
+    /// so a viewer can stream a heavy page in horizontal bands: the first band
+    /// paints as soon as the display list exists while later bands follow.
+    #[wasm_bindgen(js_name = renderRegion)]
+    pub fn render_region(
+        &mut self,
+        page: u32,
+        dpi: f32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, JsValue> {
+        self.render_region_impl(page, dpi, x, y, width, height)
+            .map_err(js_error)
+    }
+
     /// [`render_tile`](Self::render_tile) with a wall-clock deadline.
     ///
     /// A pathological page (a huge image, a degenerate path) aborts with a
@@ -2319,6 +2340,42 @@ impl TorcularDocument {
             self.render_tile_impl(page, dpi, tx, ty, tile)
         })
         .map_err(js_error)
+    }
+
+    /// Rasterises a device-pixel region without touching the full-page cache.
+    fn render_region_impl(
+        &mut self,
+        page: u32,
+        dpi: f32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, String> {
+        if !dpi.is_finite() || dpi <= 0.0 {
+            return Err("dpi must be a positive finite number".to_string());
+        }
+        if width == 0 || height == 0 {
+            return Err("region width and height must be positive".to_string());
+        }
+        if width > MAX_TILE || height > MAX_TILE {
+            return Err(format!("region size must be at most {MAX_TILE} pixels"));
+        }
+        let info = self.page_info(page)?.clone();
+        let viewport = Viewport::from_page_box(&info.page_box, dpi);
+        let page_width = viewport.pixel_width();
+        let page_height = viewport.pixel_height();
+        if x.checked_add(width).is_none_or(|end| end > page_width)
+            || y.checked_add(height).is_none_or(|end| end > page_height)
+        {
+            return Err(format!(
+                "region ({x},{y},{width},{height}) outside the {page_width}x{page_height} page"
+            ));
+        }
+        let display = self.display_for_page(&info)?;
+        let pixmap =
+            render_tile(&display, &viewport, x, y, width, height).map_err(|error| error.message)?;
+        Ok(straight_alpha_owned(pixmap))
     }
 
     /// Raster size of a page at `dpi`; shared by the wasm surface and tests.
@@ -3714,6 +3771,37 @@ mod tests {
         let viewport = Viewport::from_page_box(&info.page_box, 72.0);
         let pixmap = render(&display_list, &viewport).unwrap();
         assert_eq!(stitched, straight_alpha(pixmap.data()));
+    }
+
+    #[test]
+    fn render_region_matches_the_full_raster_crop() {
+        let x = 3u32;
+        let y = 17u32;
+        let w = 100u32;
+        let h = 90u32;
+        let mut document = TorcularDocument::open(&sample_pdf()).unwrap();
+        let region = document.render_region_impl(1, 72.0, x, y, w, h).unwrap();
+        let [width, _height] = document.page_size_impl(1, 72.0).unwrap();
+
+        let mut full = TorcularDocument::open(&sample_pdf()).unwrap();
+        let info = full.page_info(1).unwrap().clone();
+        let display_list = full.page_display_list(&info).unwrap();
+        let viewport = Viewport::from_page_box(&info.page_box, 72.0);
+        let pixmap = render(&display_list, &viewport).unwrap();
+        let rgba = straight_alpha(pixmap.data());
+        let mut expected = Vec::with_capacity(w as usize * h as usize * 4);
+        for row in 0..h as usize {
+            let src = ((y as usize + row) * width as usize + x as usize) * 4;
+            expected.extend_from_slice(&rgba[src..src + w as usize * 4]);
+        }
+        assert_eq!(region, expected);
+    }
+
+    #[test]
+    fn render_region_rejects_out_of_bounds() {
+        let mut document = TorcularDocument::open(&sample_pdf()).unwrap();
+        assert!(document.render_region_impl(1, 72.0, 600, 0, 100, 10).is_err());
+        assert!(document.render_region_impl(1, 72.0, 0, 0, 0, 10).is_err());
     }
 
     #[test]
