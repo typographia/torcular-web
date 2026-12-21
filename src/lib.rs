@@ -280,6 +280,10 @@ struct TextCache {
 
 /// How many pages of extracted text stay cached (search, text layer).
 const TEXT_CACHE_PAGES: usize = 8;
+/// How many pages of built item-level text-layer objects stay cached.  A zoom
+/// or rotate rebuild asks for the same page's items again; rebuilding the
+/// layout and thousands of JS objects for every page is pure work.
+const TEXT_ITEMS_CACHE_PAGES: usize = 4;
 const TEXT_CACHE_BUDGET: usize = 8 * 1024 * 1024;
 
 impl TextCache {
@@ -590,6 +594,10 @@ pub struct TorcularDocument {
     /// Cached page text lines (search index); JS evicts via `forgetPage`
     /// and `clearCache("text")`.
     text_cache: std::cell::RefCell<TextCache>,
+    /// Item-level text layers for the pages the viewer is showing, most
+    /// recently used last.  Holds JS array handles, so it is small and
+    /// bounded; cleared with the text cache.
+    text_items_cache: std::cell::RefCell<Vec<(u32, js_sys::Array)>>,
     /// Host-supplied JavaScript realm.  When absent, the `js-qjs` build
     /// feature may provide an in-wasm engine; otherwise scripts are reported
     /// as unavailable and stored field values are kept.
@@ -1175,12 +1183,16 @@ impl TorcularDocument {
             "display" => self.cache.clear(),
             "raster" => self.raster = None,
             "images" => torcular_render::clear_image_cache(),
-            "text" => self.text_cache.borrow_mut().clear(),
+            "text" => {
+                self.text_cache.borrow_mut().clear();
+                self.text_items_cache.borrow_mut().clear();
+            }
             "all" => {
                 self.cache.clear();
                 self.raster = None;
                 torcular_render::clear_image_cache();
                 self.text_cache.borrow_mut().clear();
+                self.text_items_cache.borrow_mut().clear();
             }
             other => {
                 return Err(format!(
@@ -1210,6 +1222,7 @@ impl TorcularDocument {
             versions: vec![0; count],
             renders: 0,
             text_cache: std::cell::RefCell::new(TextCache::new()),
+            text_items_cache: std::cell::RefCell::new(Vec::new()),
             js_provider: None,
             #[cfg(feature = "js-qjs")]
             qjs: None,
@@ -1297,6 +1310,7 @@ impl TorcularDocument {
             versions: vec![0; count],
             renders: 0,
             text_cache: std::cell::RefCell::new(TextCache::new()),
+            text_items_cache: std::cell::RefCell::new(Vec::new()),
             js_provider: None,
             #[cfg(feature = "js-qjs")]
             qjs: None,
@@ -2345,6 +2359,9 @@ impl TorcularDocument {
         {
             self.raster = None;
         }
+        self.text_items_cache
+            .borrow_mut()
+            .retain(|(cached_page, _)| *cached_page != page_index);
         torcular_render::prune_image_cache();
         Ok(())
     }
@@ -2360,6 +2377,9 @@ impl TorcularDocument {
             self.raster = None;
         }
         self.text_cache.borrow_mut().forget(page_index);
+        self.text_items_cache
+            .borrow_mut()
+            .retain(|(cached_page, _)| *cached_page != page_index);
         torcular_render::prune_image_cache();
         Ok(())
     }
@@ -2523,6 +2543,17 @@ impl TorcularDocument {
     /// ordered bidi `spans` (text, origin, advance, line, spanStart) so the
     /// selection layer can render one DOM span per bidi span.
     pub fn page_text_items(&self, page: u32) -> Result<js_sys::Array, JsValue> {
+        let cached = {
+            let cache = self.text_items_cache.borrow();
+            cache.iter().position(|(cached_page, _)| *cached_page == page)
+        };
+        if let Some(position) = cached {
+            let mut cache = self.text_items_cache.borrow_mut();
+            let entry = cache.remove(position);
+            let items = entry.1.clone();
+            cache.push(entry);
+            return Ok(items);
+        }
         let info = self.page_info(page).map_err(js_error)?.clone();
         let search = self.fonts.clone();
         let layout = if let Some(lazy) = &self.lazy {
@@ -2685,6 +2716,14 @@ impl TorcularDocument {
                 set_property(&object, "mcid", &JsValue::from_f64(f64::from(mcid)));
             }
             array.push(&object);
+        }
+        {
+            let mut cache = self.text_items_cache.borrow_mut();
+            cache.retain(|(cached_page, _)| *cached_page != page);
+            while cache.len() >= TEXT_ITEMS_CACHE_PAGES {
+                cache.remove(0);
+            }
+            cache.push((page, array.clone()));
         }
         Ok(array)
     }
