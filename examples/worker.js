@@ -418,33 +418,53 @@ async function renderTiles(id, document, message) {
   } else {
     const tile = 256;
     const [cols, rows] = document.tile_grid(message.page, message.dpi, tile);
-    const total = cols * rows;
-    let done = 0;
+    const tiles = [];
     for (let ty = 0; ty < rows; ty++) {
       for (let tx = 0; tx < cols; tx++) {
-        if (cancelled.has(key)) {
-          cancel();
-          return;
+        tiles.push({ tx, ty });
+      }
+    }
+    if (message.viewport) {
+      const top = Math.max(0, Math.min(height, message.viewport.top * height));
+      const bottom = Math.max(top, Math.min(height, message.viewport.bottom * height));
+      const distance = (tileRow) => {
+        const y0 = tileRow.ty * tile;
+        const y1 = Math.min(height, y0 + tile);
+        if (y0 >= bottom) {
+          return y0 - bottom;
         }
-        const pixels = document.render_tile(message.page, message.dpi, tx, ty, tile);
-        const tw = Math.min(tile, width - tx * tile);
-        const th = Math.min(tile, height - ty * tile);
-        uploadBlock(
-          surface,
-          context,
-          tx * tile,
-          ty * tile,
-          height - ty * tile - th,
-          tw,
-          th,
-          pixels,
-        );
-        done += 1;
-        if (done % 8 === 0 || done === total) {
-          self.postMessage({ type: 'progress', id, done, total });
-          // Yield so progress messages and cancellation can interleave.
-          await new Promise((resolve) => setTimeout(resolve, 0));
+        if (y1 <= top) {
+          return top - y1;
         }
+        return 0;
+      };
+      tiles.sort((a, b) => distance(a) - distance(b) || a.ty - b.ty || a.tx - b.tx);
+    }
+    const total = tiles.length;
+    let done = 0;
+    for (const { tx, ty } of tiles) {
+      if (cancelled.has(key)) {
+        cancel();
+        return;
+      }
+      const pixels = document.render_tile(message.page, message.dpi, tx, ty, tile);
+      const tw = Math.min(tile, width - tx * tile);
+      const th = Math.min(tile, height - ty * tile);
+      uploadBlock(
+        surface,
+        context,
+        tx * tile,
+        ty * tile,
+        height - ty * tile - th,
+        tw,
+        th,
+        pixels,
+      );
+      done += 1;
+      if (done % 8 === 0 || done === total) {
+        self.postMessage({ type: 'progress', id, done, total });
+        // Yield so progress messages and cancellation can interleave.
+        await new Promise((resolve) => setTimeout(resolve, 0));
       }
     }
   }
