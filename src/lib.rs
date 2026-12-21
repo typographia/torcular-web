@@ -21,7 +21,7 @@ use torcular_content::structure::{document_structure, StructureElement, Structur
 use torcular_content::{
     build_submit_request, document_annotations, document_attachments, document_form_fields,
     document_info, document_links, document_metadata, document_outlines, document_page_labels,
-    FontSearch, HostFont, Interpreter, LinkTarget, OutlineItem, PageInfo,
+    FontCache, FontSearch, HostFont, ImageCache, Interpreter, LinkTarget, OutlineItem, PageInfo,
 };
 use torcular_js as js;
 use std::time::{Duration, Instant};
@@ -585,6 +585,10 @@ pub struct TorcularDocument {
     raster: Option<RasterCache>,
     /// Bundled faces plus embedder-supplied fonts (wasm has no filesystem).
     fonts: FontSearch,
+    /// Bounded cross-page cache of parsed image XObjects (4 MB, FIFO).
+    image_cache: ImageCache,
+    /// Cross-page cache of parsed font dictionaries (256 entries).
+    font_cache: FontCache,
     /// Present for `open_lazy`; on-demand object resolver.
     lazy: Option<LazyReader>,
     /// Per-page damage counters; bumped on fill and by `invalidate`.
@@ -1182,7 +1186,10 @@ impl TorcularDocument {
         match kind {
             "display" => self.cache.clear(),
             "raster" => self.raster = None,
-            "images" => torcular_render::clear_image_cache(),
+            "images" => {
+                self.image_cache.clear();
+                torcular_render::clear_image_cache();
+            }
             "text" => {
                 self.text_cache.borrow_mut().clear();
                 self.text_items_cache.borrow_mut().clear();
@@ -1190,6 +1197,8 @@ impl TorcularDocument {
             "all" => {
                 self.cache.clear();
                 self.raster = None;
+                self.image_cache.clear();
+                self.font_cache = FontCache::new();
                 torcular_render::clear_image_cache();
                 self.text_cache.borrow_mut().clear();
                 self.text_items_cache.borrow_mut().clear();
@@ -1216,6 +1225,8 @@ impl TorcularDocument {
             display_max_bytes: DISPLAY_CACHE_BUDGET,
             raster: None,
             fonts: FontSearch::default(),
+            image_cache: ImageCache::new(),
+            font_cache: FontCache::new(),
             lazy: Some(LazyReader {
                 reader: std::cell::RefCell::new(reader),
             }),
@@ -1306,6 +1317,8 @@ impl TorcularDocument {
             display_max_bytes: DISPLAY_CACHE_BUDGET,
             raster: None,
             fonts: FontSearch::default(),
+            image_cache: ImageCache::new(),
+            font_cache: FontCache::new(),
             lazy: None,
             versions: vec![0; count],
             renders: 0,
@@ -3066,12 +3079,14 @@ impl TorcularDocument {
         let search = self.fonts.clone();
         if let Some(lazy) = &self.lazy {
             let page_document = lazy.page_document(&self.document, info)?;
-            let mut interpreter = Interpreter::for_page_with_search(
+            let mut interpreter = Interpreter::for_page_with_search_and_caches(
                 &page_document,
                 info.object_id,
                 info.index,
                 info.page_box.clone(),
                 &search,
+                &mut self.font_cache,
+                &mut self.image_cache,
             );
             interpreter
                 .run_page(&page_document, info.object_id)
@@ -3080,12 +3095,14 @@ impl TorcularDocument {
             let (_layout, display_list) = interpreter.finish_page();
             return Ok(display_list);
         }
-        let mut interpreter = Interpreter::for_page_with_search(
+        let mut interpreter = Interpreter::for_page_with_search_and_caches(
             &self.document,
             info.object_id,
             info.index,
             info.page_box.clone(),
             &search,
+            &mut self.font_cache,
+            &mut self.image_cache,
         );
         interpreter
             .run_page(&self.document, info.object_id)
