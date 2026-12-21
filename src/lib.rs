@@ -116,14 +116,19 @@ fn un_premultiply(rgba: &mut [u8]) {
 ///
 /// The CPU renderer flattens every page onto white, so `alpha` is 255 for
 /// every pixel and the un-premultiply is a no-op; taking the pixmap's buffer
-/// therefore avoids allocating and copying a second page-sized vector, which
-/// matters in wasm where the whole raster is copied out to JavaScript anyway.
+/// therefore avoids allocating/copying a second page-sized vector and avoids
+/// rescanning it.  Kept for tests that exercise arbitrary premultiplied input.
+#[cfg(test)]
 fn straight_alpha_owned(pixmap: torcular_render::Pixmap) -> Vec<u8> {
     let mut rgba = pixmap.take();
     if rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 255) {
         un_premultiply(&mut rgba);
     }
     rgba
+}
+
+fn opaque_rgba_owned(pixmap: torcular_render::Pixmap) -> Vec<u8> {
+    pixmap.take()
 }
 
 /// One selectable text line in PDF points (origin bottom-left).
@@ -2260,7 +2265,7 @@ impl TorcularDocument {
         let pixels = torcular_render::with_image_cache_disabled(|| {
             torcular_render::with_image_decode_cap(Some(decode_cap), || {
                 render(&display, &viewport)
-                    .map(straight_alpha_owned)
+                    .map(opaque_rgba_owned)
                     .map_err(|error| error.message)
             })
         })?;
@@ -2388,7 +2393,7 @@ impl TorcularDocument {
         let display = self.display_for_page(&info)?;
         let pixmap =
             render_tile(&display, &viewport, x, y, width, height).map_err(|error| error.message)?;
-        Ok(straight_alpha_owned(pixmap))
+        Ok(opaque_rgba_owned(pixmap))
     }
 
     /// Raster size of a page at `dpi`; shared by the wasm surface and tests.
@@ -2548,7 +2553,7 @@ impl TorcularDocument {
                 self.raster = Some(RasterCache {
                     page: info.index,
                     dpi,
-                    rgba: straight_alpha_owned(pixmap),
+                    rgba: opaque_rgba_owned(pixmap),
                 });
             }
             let raster = self.raster.as_ref().expect("filled above");
@@ -2564,7 +2569,7 @@ impl TorcularDocument {
 
         let pixmap =
             render_tile(&display, &viewport, x0, y0, tw, th).map_err(|error| error.message)?;
-        Ok(straight_alpha_owned(pixmap))
+        Ok(opaque_rgba_owned(pixmap))
     }
 
     /// Whether the last render kept a full-page raster (test hook).
@@ -3155,7 +3160,7 @@ pub fn render_page_to_canvas(
         .dyn_into::<web_sys::CanvasRenderingContext2d>()
         .map_err(|_| js_error("canvas context is not 2d"))?;
     let image = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
-        Clamped(straight_alpha_owned(pixmap).as_slice()),
+        Clamped(opaque_rgba_owned(pixmap).as_slice()),
         width,
         height,
     )?;

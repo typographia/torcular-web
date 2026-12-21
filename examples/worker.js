@@ -133,15 +133,17 @@ function webglSurface(canvas) {
     gl.vertexAttribPointer(position, 2, gl.FLOAT, false, stride, 0);
     gl.enableVertexAttribArray(uv);
     gl.vertexAttribPointer(uv, 2, gl.FLOAT, false, stride, 2 * 4);
-    const texture = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.useProgram(program);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-    const surface = { gl, texture };
+    const surface = {
+      gl,
+      // One texture per uploaded block size.  Bands, tiles and previews of a
+      // given size reuse the texture storage through texSubImage2D instead of
+      // asking the driver to create/respecify a texture for every upload.
+      textures: new Map(),
+      width: canvas.width,
+      height: canvas.height,
+    };
     canvas.__torcularGl = surface;
     return surface;
   } catch (error) {
@@ -151,15 +153,49 @@ function webglSurface(canvas) {
   }
 }
 
-// Uploads one straight-alpha RGBA block.  `pixels` is the Uint8Array that
-// wasm-bindgen already copied out of wasm memory (straight alpha, exactly the
-// format ImageData and an RGBA texture want).  The ImageData path wraps that
-// buffer in a Uint8ClampedArray view instead of copying it again, and the
-// WebGL path hands the same view to texImage2D untouched.
-function uploadBlock(surface, context, x, top, glY, width, height, pixels) {
-  if (surface) {
-    const gl = surface.gl;
-    gl.bindTexture(gl.TEXTURE_2D, surface.texture);
+function webglBlockTexture(surface, width, height) {
+  const key = `${width}x${height}`;
+  let entry = surface.textures.get(key);
+  if (entry) return entry;
+  const gl = surface.gl;
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  entry = { texture, allocated: false };
+  surface.textures.set(key, entry);
+  return entry;
+}
+
+function releaseWebglTextures(surface, width, height) {
+  if (!surface || (surface.width === width && surface.height === height)) return;
+  for (const entry of surface.textures.values()) {
+    surface.gl.deleteTexture(entry.texture);
+  }
+  surface.textures.clear();
+  surface.width = width;
+  surface.height = height;
+}
+
+function uploadWebglTexture(surface, width, height, pixels) {
+  const gl = surface.gl;
+  const entry = webglBlockTexture(surface, width, height);
+  gl.bindTexture(gl.TEXTURE_2D, entry.texture);
+  if (entry.allocated) {
+    gl.texSubImage2D(
+      gl.TEXTURE_2D,
+      0,
+      0,
+      0,
+      width,
+      height,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      pixels,
+    );
+  } else {
     gl.texImage2D(
       gl.TEXTURE_2D,
       0,
@@ -171,6 +207,19 @@ function uploadBlock(surface, context, x, top, glY, width, height, pixels) {
       gl.UNSIGNED_BYTE,
       pixels,
     );
+    entry.allocated = true;
+  }
+}
+
+// Uploads one straight-alpha RGBA block.  `pixels` is the Uint8Array that
+// wasm-bindgen already copied out of wasm memory (straight alpha, exactly the
+// format ImageData and an RGBA texture want).  The ImageData path wraps that
+// buffer in a Uint8ClampedArray view instead of copying it again, and the
+// WebGL path hands the same view to texImage2D/texSubImage2D untouched.
+function uploadBlock(surface, context, x, top, glY, width, height, pixels) {
+  if (surface) {
+    const gl = surface.gl;
+    uploadWebglTexture(surface, width, height, pixels);
     // WebGL's origin is bottom-left; the raster is top-down.
     gl.viewport(x, glY, width, height);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -190,8 +239,7 @@ function uploadBlock(surface, context, x, top, glY, width, height, pixels) {
 function uploadPreview(surface, context, width, height, pixels, pw, ph) {
   if (surface) {
     const gl = surface.gl;
-    gl.bindTexture(gl.TEXTURE_2D, surface.texture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, pw, ph, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    uploadWebglTexture(surface, pw, ph, pixels);
     gl.viewport(0, 0, width, height);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   } else {
@@ -240,7 +288,7 @@ function planBands(height, viewport) {
         { y: first.y + PROGRESSIVE_FIRST_BAND_PX, h: first.h - PROGRESSIVE_FIRST_BAND_PX },
       );
     }
-    return coalesceBands(bands);
+    return coalesceBands(bands, PROGRESSIVE_BAND_PX * 4);
   }
   const top = Math.max(0, Math.min(height, Math.round(viewport.top * height)));
   const bottom = Math.max(top, Math.min(height, Math.round(viewport.bottom * height)));
@@ -282,19 +330,27 @@ function planBands(height, viewport) {
     return 0;
   };
   rest.sort((a, b) => distance(a) - distance(b) || a.y - b.y);
-  return coalesceBands(visible.concat(rest));
+  // Keep the visible remaining bands at a modest 192 px cap so the viewport
+  // updates in steps, while offscreen bands coalesce into much larger strips
+  // (up to 768 px) to minimise repeated display-list walks.
+  const visibleBands = coalesceBands(visible, PROGRESSIVE_BAND_PX * 2, true);
+  const restBands = coalesceBands(rest, PROGRESSIVE_BAND_PX * 8, false);
+  return visibleBands.concat(restBands);
 }
 
-// After the small first band, merge consecutive bands up to 192 px.  Each
-// wasm renderRegion call re-walks the display list once; fewer, larger later
-// bands cut that overhead while the first pixels still arrive early.
-function coalesceBands(bands) {
+// Merge consecutive bands up to `maxHeight`.  `keepFirst` preserves a small
+// leading band for the earliest paint; without it (offscreen rest bands) even
+// the first band can coalesce.
+function coalesceBands(bands, maxHeight, keepFirst = true) {
   if (bands.length <= 1) return bands;
-  const out = [bands[0]];
-  for (let index = 1; index < bands.length; index += 1) {
+  const out = keepFirst ? [bands[0]] : [];
+  for (let index = keepFirst ? 1 : 0; index < bands.length; index += 1) {
     const band = bands[index];
-    const last = out.length > 1 ? out[out.length - 1] : null;
-    if (last && last.y + last.h === band.y && last.h + band.h <= PROGRESSIVE_BAND_PX * 2) {
+    const last = out.length ? out[out.length - 1] : null;
+    const adjacent =
+      last && (last.y + last.h === band.y || band.y + band.h === last.y);
+    if (adjacent && last.h + band.h <= maxHeight) {
+      if (band.y < last.y) last.y = band.y;
       last.h += band.h;
     } else {
       out.push({ ...band });
@@ -337,6 +393,7 @@ async function renderTiles(id, document, message) {
   const surface = message.renderer === 'webgl' ? webglSurface(canvas) : null;
   const context = surface ? null : canvas.getContext('2d');
   if (surface) {
+    releaseWebglTextures(surface, width, height);
     surface.gl.viewport(0, 0, width, height);
     surface.gl.clearColor(0, 0, 0, 0);
     surface.gl.clear(surface.gl.COLOR_BUFFER_BIT);
