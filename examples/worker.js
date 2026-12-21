@@ -197,6 +197,73 @@ const MAX_TILE = 4096;
 const PROGRESSIVE_DISPLAY_BYTES = 4 * 1024 * 1024;
 const PROGRESSIVE_PIXELS = 2 * 1000 * 1000;
 const PROGRESSIVE_BAND_PX = 96;
+// First band of a heavy page is shorter so the top of the visible area paints
+// sooner; the remaining bands use the normal size.
+const PROGRESSIVE_FIRST_BAND_PX = 48;
+
+/// Orders the 96 px bands of a page so the viewer's visible slice paints
+/// first (beginning at the visible top, not the band boundary), with a short
+/// first band, then fills the rest outward from the viewport.  `viewport` is
+/// an optional `{top, bottom}` fraction of the page height in device pixels
+/// (0..1).  Every band still covers the page exactly once, so the finished
+/// canvas is identical regardless of ordering.
+function planBands(height, viewport) {
+  const bands = [];
+  for (let y = 0; y < height; y += PROGRESSIVE_BAND_PX) {
+    bands.push({ y, h: Math.min(PROGRESSIVE_BAND_PX, height - y) });
+  }
+  if (!viewport) {
+    if (bands.length > 0 && bands[0].h > PROGRESSIVE_FIRST_BAND_PX) {
+      const first = bands.shift();
+      bands.unshift(
+        { y: first.y, h: PROGRESSIVE_FIRST_BAND_PX },
+        { y: first.y + PROGRESSIVE_FIRST_BAND_PX, h: first.h - PROGRESSIVE_FIRST_BAND_PX },
+      );
+    }
+    return bands;
+  }
+  const top = Math.max(0, Math.min(height, Math.round(viewport.top * height)));
+  const bottom = Math.max(top, Math.min(height, Math.round(viewport.bottom * height)));
+  if (bottom <= top) {
+    return planBands(height, null);
+  }
+  const visible = [];
+  const rest = [];
+  for (const band of bands) {
+    if (band.y < bottom && band.y + band.h > top) {
+      visible.push(band);
+    } else {
+      rest.push(band);
+    }
+  }
+  if (visible.length > 0) {
+    const first = visible[0];
+    if (top > first.y + 8 && top < first.y + first.h) {
+      const tail = { y: top, h: first.y + first.h - top };
+      const head = { y: first.y, h: top - first.y };
+      visible[0] = tail;
+      rest.push(head);
+    } else if (first.h > PROGRESSIVE_FIRST_BAND_PX) {
+      visible.splice(
+        0,
+        1,
+        { y: first.y, h: PROGRESSIVE_FIRST_BAND_PX },
+        { y: first.y + PROGRESSIVE_FIRST_BAND_PX, h: first.h - PROGRESSIVE_FIRST_BAND_PX },
+      );
+    }
+  }
+  const distance = (band) => {
+    if (band.y >= bottom) {
+      return band.y - bottom;
+    }
+    if (band.y + band.h <= top) {
+      return top - (band.y + band.h);
+    }
+    return 0;
+  };
+  rest.sort((a, b) => distance(a) - distance(b) || a.y - b.y);
+  return visible.concat(rest);
+}
 
 function canRenderWholePage(width, height) {
   return (
@@ -250,28 +317,23 @@ async function renderTiles(id, document, message) {
   if (canRenderWholePage(width, height)) {
     const displayBytes = document.preparePage(message.page);
     if (displayBytes >= PROGRESSIVE_DISPLAY_BYTES || width * height >= PROGRESSIVE_PIXELS) {
-      const bands = Math.max(
-        4,
-        Math.min(16, Math.ceil(height / PROGRESSIVE_BAND_PX)),
-      );
-      const bandHeight = Math.ceil(height / bands);
-      const total = Math.ceil(height / bandHeight);
+      const bands = planBands(height, message.viewport);
+      const total = bands.length;
       let done = 0;
-      for (let y = 0; y < height; y += bandHeight) {
+      for (const band of bands) {
         if (cancelled.has(key)) {
           cancel();
           return;
         }
-        const h = Math.min(bandHeight, height - y);
         const pixels = document.renderRegion(
           message.page,
           message.dpi,
           0,
-          y,
+          band.y,
           width,
-          h,
+          band.h,
         );
-        uploadBlock(surface, context, 0, y, height - y - h, width, h, pixels);
+        uploadBlock(surface, context, 0, band.y, height - band.y - band.h, width, band.h, pixels);
         done += 1;
         self.postMessage({ type: 'progress', id, done, total });
         await new Promise((resolve) => setTimeout(resolve, 0));

@@ -377,6 +377,29 @@ function highlightPage(page) {
   activeThumb?.classList.add('active');
 }
 
+/// Fraction of the page currently inside the scroll viewport, so a heavy page
+/// begins rasterising at the visible slice instead of always at its top.
+/// Rotation by 90/270 maps the page onto the perpendicular axis and is left
+/// without a hint; 180 flips the page coordinates.
+function visiblePageSlice(entry) {
+  if (state.rotation !== 0 && state.rotation !== 180) return null;
+  const scrollerRect = scroller.getBoundingClientRect();
+  const pageRect = entry.pageEl.getBoundingClientRect();
+  if (pageRect.height <= 0) return null;
+  const top = Math.max(0, scrollerRect.top - pageRect.top);
+  const bottom = Math.min(pageRect.height, scrollerRect.bottom - pageRect.top);
+  if (bottom <= top) return null;
+  let start = top / pageRect.height;
+  let end = bottom / pageRect.height;
+  if (state.rotation === 180) {
+    const flippedStart = 1 - end;
+    const flippedEnd = 1 - start;
+    start = flippedStart;
+    end = flippedEnd;
+  }
+  return { top: start, bottom: end };
+}
+
 function ensureRendered(page, generation) {
   if (generation !== state.renderGeneration) return;
   const entry = state.pageEls[page - 1];
@@ -398,6 +421,8 @@ function ensureRendered(page, generation) {
     dpi: state.dpi,
     renderer: state.renderer,
   };
+  const viewport = visiblePageSlice(entry);
+  if (viewport) render.viewport = viewport;
   if (canvas) {
     // An OffscreenCanvas is only cloneable through the transfer list.
     render.canvas = canvas;
