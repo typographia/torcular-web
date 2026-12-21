@@ -11,6 +11,8 @@ rust-version = "1.89"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+# Already in the graph through torcular-write; used for the shared annotation spec.
+serde_json = "1"
 torcular-syntax = { git = "https://github.com/typographia/torcular-syntax.git", rev = "32d00380acef207583580c6649ad647c29be82ed" }
 torcular-content = { git = "https://github.com/typographia/torcular-content.git", rev = "821f323bf648e3041ced5e6ada6101a5e236e25c" }
 torcular-layout = { git = "https://github.com/typographia/torcular-layout.git", rev = "871c3bb0cf1a2235d2edb051755edf430de99b55" }
@@ -34,6 +36,8 @@ default = []
 # wasm32-unknown-unknown additionally needs the env.__rquickjs_host_now_us
 # import supplied by the embedder (see torcular-js/qjs.rs).
 js-qjs = ["torcular-js/qjs"]
+# XFA packet/dataset bindings (xfa_kind/packets/packet/values/page_count).
+xfa = []
 
 [lints.rust]
 unsafe_code = "forbid"

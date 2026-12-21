@@ -1,0 +1,1526 @@
+    use super::*;
+    use torcular_syntax::lopdf::{
+        dictionary, Document as LopdfDocument, Object, Stream, StringFormat,
+    };
+
+    fn sample_pdf() -> Vec<u8> {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 10 10 Td (hello) Tj ET".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// Three or more pages whose content streams read `Page <n>`.
+    fn pages_pdf(pages: u32) -> Vec<u8> {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let mut kids = Vec::new();
+        for number in 1..=pages {
+            let content_id = document.add_object(Stream::new(
+                dictionary! {},
+                format!("BT 12 Tf 72 720 Td (Page {number}) Tj ET").into_bytes(),
+            ));
+            let page_id = document.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(pages_id),
+                "Contents" => Object::Reference(content_id),
+            });
+            kids.push(Object::Reference(page_id));
+        }
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => i64::from(pages),
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        document.trailer.set("Root", Object::Reference(catalog_id));
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn page_contents(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let document = LopdfDocument::load_mem(bytes).expect("parses");
+        document
+            .get_pages()
+            .values()
+            .map(|id| {
+                let mut content = document.get_page_content(*id);
+                while matches!(content.last().copied(), Some(b'\n' | b'\r' | b' ')) {
+                    content.pop();
+                }
+                content
+            })
+            .collect()
+    }
+
+    fn page_rotate(bytes: &[u8], page: u32) -> Option<i64> {
+        let document = LopdfDocument::load_mem(bytes).expect("parses");
+        let id = *document.get_pages().get(&page).expect("page");
+        document
+            .get_dictionary(id)
+            .expect("page dict")
+            .get(b"Rotate")
+            .ok()
+            .and_then(|value| value.as_i64().ok())
+    }
+
+    #[test]
+    fn page_operations_round_trip() {
+        let source = pages_pdf(3);
+        let document = TorcularDocument::open(&source).unwrap();
+
+        let extracted = document.extract_pages("1,3").unwrap();
+        let extracted_contents = page_contents(&extracted);
+        assert_eq!(extracted_contents.len(), 2);
+        assert!(extracted_contents[0].ends_with(b"(Page 1) Tj ET"));
+        assert!(extracted_contents[1].ends_with(b"(Page 3) Tj ET"));
+
+        let removed = document.remove_pages("2").unwrap();
+        let removed_contents = page_contents(&removed);
+        assert_eq!(removed_contents.len(), 2);
+        assert!(removed_contents[0].ends_with(b"(Page 1) Tj ET"));
+        assert!(removed_contents[1].ends_with(b"(Page 3) Tj ET"));
+
+        let rotated = document.rotate_page(2, 90).unwrap();
+        assert_eq!(page_contents(&rotated).len(), 3);
+        assert_eq!(page_rotate(&rotated, 2), Some(90));
+        assert_eq!(page_rotate(&rotated, 1), None);
+
+        let moved = document.move_page(3, 1).unwrap();
+        let moved_contents = page_contents(&moved);
+        assert_eq!(moved_contents.len(), 3);
+        assert!(moved_contents[0].ends_with(b"(Page 3) Tj ET"));
+        assert!(moved_contents[1].ends_with(b"(Page 1) Tj ET"));
+        assert!(moved_contents[2].ends_with(b"(Page 2) Tj ET"));
+
+        let merged = document.merge_with(&pages_pdf(1)).unwrap();
+        let merged_contents = page_contents(&merged);
+        assert_eq!(merged_contents.len(), 4);
+        assert!(merged_contents[0].ends_with(b"(Page 1) Tj ET"));
+        assert!(merged_contents[3].ends_with(b"(Page 1) Tj ET"));
+    }
+
+    /// One page showing two Helvetica runs on one baseline.
+    fn text_pdf_runs(first: &str, gap: f64, second: &str) -> Vec<u8> {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            format!("BT /F1 12 Tf 20 100 Td ({first}) Tj {gap} 0 Td ({second}) Tj ET").into_bytes(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+            },
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// One page showing `text` in Helvetica.
+    fn text_pdf(text: &str) -> Vec<u8> {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            format!("BT /F1 12 Tf 20 100 Td ({text}) Tj ET").into_bytes(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+            },
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// One page with a single text AcroForm field named `name`.
+    fn form_pdf() -> Vec<u8> {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let dr_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
+        });
+        let field_id = document.new_object_id();
+        let content_id =
+            document.add_object(Stream::new(dictionary! {}, b"0 0 400 300 re S".to_vec()));
+        document.objects.insert(
+            field_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "FT" => "Tx",
+                "T" => Object::String(b"name".to_vec().into(), StringFormat::Literal),
+                "Rect" => vec![
+                    Object::Integer(50),
+                    Object::Integer(200),
+                    Object::Integer(250),
+                    Object::Integer(230),
+                ],
+                "P" => Object::Reference(page_id),
+            }),
+        );
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => vec![Object::Reference(field_id)],
+            "DA" => Object::String(b"/Helv 10 Tf 0 g".to_vec().into(), StringFormat::Literal),
+            "DR" => Object::Reference(dr_id),
+        });
+        document.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(pages_id),
+                "Contents" => Object::Reference(content_id),
+                "Annots" => vec![Object::Reference(field_id)],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
+                },
+            }),
+        );
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// A one-page form with two text fields carrying stored values.
+    fn two_field_form_pdf() -> Vec<u8> {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let dr_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
+        });
+        let content_id =
+            document.add_object(Stream::new(dictionary! {}, b"0 0 400 300 re S".to_vec()));
+        let mut fields = Vec::new();
+        let mut field_ids = Vec::new();
+        for (index, (name, value)) in [("first", "alpha"), ("second", "beta")]
+            .iter()
+            .enumerate()
+        {
+            let field_id = document.new_object_id();
+            document.objects.insert(
+                field_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Annot",
+                    "Subtype" => "Widget",
+                    "FT" => "Tx",
+                    "T" => Object::String(name.as_bytes().to_vec().into(), StringFormat::Literal),
+                    "V" => Object::String(value.as_bytes().to_vec().into(), StringFormat::Literal),
+                    "Rect" => vec![
+                        Object::Integer(50),
+                        Object::Integer(200 - 40 * index as i64),
+                        Object::Integer(250),
+                        Object::Integer(230 - 40 * index as i64),
+                    ],
+                    "P" => Object::Reference(page_id),
+                }),
+            );
+            fields.push(Object::Reference(field_id));
+            field_ids.push(Object::Reference(field_id));
+        }
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => fields,
+            "DA" => Object::String(b"/Helv 10 Tf 0 g".to_vec().into(), StringFormat::Literal),
+            "DR" => Object::Reference(dr_id),
+        });
+        document.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(pages_id),
+                "Contents" => Object::Reference(content_id),
+                "Annots" => field_ids,
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
+                },
+            }),
+        );
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// A two-page sample for cache and damage tests.
+    fn two_page_pdf() -> Vec<u8> {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let mut kids = Vec::new();
+        for text in [b"first".as_slice(), b"second".as_slice()] {
+            let content_id = document.add_object(Stream::new(
+                dictionary! {},
+                format!(
+                    "BT /F1 12 Tf 10 10 Td ({}) Tj ET",
+                    String::from_utf8_lossy(text)
+                )
+                .into_bytes(),
+            ));
+            let page_id = document.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => content_id,
+            });
+            kids.push(Object::Reference(page_id));
+        }
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => 2,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn reports_the_page_count_without_a_browser() {
+        assert_eq!(page_count(&sample_pdf()).unwrap(), 1);
+    }
+
+    #[test]
+    fn text_lines_come_from_the_page_content() {
+        let document = TorcularDocument::open(&sample_pdf()).unwrap();
+        let lines = document.page_text_lines_impl(1).unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].text, "hello");
+        assert!(lines[0].width > 0.0);
+        assert!(lines[0].height > 0.0);
+    }
+
+    #[test]
+    fn text_runs_follow_page_rotation() {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 10 10 Td (rotated) Tj ET".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Rotate" => 90,
+            "Contents" => content_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let handle = TorcularDocument::open(&bytes).unwrap();
+        assert_eq!(handle.page_size_impl(1, 72.0).unwrap(), [792, 612]);
+        let lines = handle.page_text_lines_impl(1).unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].text, "rotated");
+        // Display space is top-down and the page is rotated 90 degrees, so
+        // the unrotated origin (10, 10) stays near the top-left and the text
+        // axis becomes top-to-bottom.
+        assert!((lines[0].origin_x - 10.0).abs() < 0.5, "{lines:?}");
+        assert!((lines[0].origin_y - 10.0).abs() < 0.5, "{lines:?}");
+        assert_eq!(lines[0].orientation, -90);
+    }
+
+    #[test]
+    fn text_layer_splits_table_cells_per_run() {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 10 10 Td (A) Tj 300 0 Td (B) Tj ET".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let handle = TorcularDocument::open(&bytes).unwrap();
+        let lines = handle.page_text_lines_impl(1).unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0].text.trim(), "A");
+        assert_eq!(lines[1].text, "B");
+    }
+
+    #[test]
+    fn invisible_ocr_text_is_selectable() {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        // Render mode 3 is how scanned PDFs carry an invisible OCR layer.
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 3 Tr 10 10 Td (OCR layer) Tj ET".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let handle = TorcularDocument::open(&bytes).unwrap();
+        let lines = handle.page_text_lines_impl(1).unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].text, "OCR layer");
+    }
+
+    #[test]
+    fn page_size_matches_the_rendered_pixmap() {
+        let document = TorcularDocument::open(&sample_pdf()).unwrap();
+        let size = document.page_size_impl(1, 72.0).unwrap();
+        assert_eq!(size, [612, 792]);
+    }
+
+    #[test]
+    fn tiles_reassemble_the_full_raster() {
+        let mut document = TorcularDocument::open(&sample_pdf()).unwrap();
+        let tile = 128u32;
+        let [cols, rows] = document.tile_grid_impl(1, 72.0, tile).unwrap();
+        let [width, height] = document.page_size_impl(1, 72.0).unwrap();
+        let mut stitched = vec![0u8; width as usize * height as usize * 4];
+        for ty in 0..rows {
+            for tx in 0..cols {
+                let tile_bytes = document.render_tile_impl(1, 72.0, tx, ty, tile).unwrap();
+                let tw = (width - tx * tile).min(tile) as usize;
+                let th = (height - ty * tile).min(tile) as usize;
+                assert_eq!(tile_bytes.len(), tw * th * 4);
+                for row in 0..th {
+                    let dst = (ty as usize * tile as usize + row) * width as usize * 4
+                        + tx as usize * tile as usize * 4;
+                    let src = row * tw * 4;
+                    stitched[dst..dst + tw * 4].copy_from_slice(&tile_bytes[src..src + tw * 4]);
+                }
+            }
+        }
+        // The stitched tiles must equal a straight full-page raster.
+        let mut full = TorcularDocument::open(&sample_pdf()).unwrap();
+        let info = full.page_info(1).unwrap().clone();
+        let display_list = full.page_display_list(&info).unwrap();
+        let viewport = Viewport::from_page_box(&info.page_box, 72.0);
+        let pixmap = render(&display_list, &viewport).unwrap();
+        assert_eq!(stitched, straight_alpha(pixmap.data()));
+    }
+
+    #[test]
+    fn form_values_round_trip_through_save() {
+        let bytes = form_pdf();
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let saved = editing
+            .save_with_values_impl(
+                &[FieldValue {
+                    name: "name".to_string(),
+                    value: "hello".to_string(),
+                }],
+                false,
+                false,
+            )
+            .expect("fills and saves");
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let fields = torcular_content::document_form_fields(&reloaded.document);
+        let field = fields.iter().find(|field| field.name == "name").unwrap();
+        assert_eq!(field.value.as_deref(), Some("hello"));
+        assert_eq!(field.page, Some(1));
+        assert!(field.rect.is_some());
+        assert_eq!(field.widgets.len(), 1);
+    }
+
+    #[test]
+    fn export_xfdf_lists_both_fields_and_current_values() {
+        let bytes = two_field_form_pdf();
+        let document = TorcularDocument::open(&bytes).unwrap();
+        let xml = document.export_xfdf().unwrap();
+        assert!(xml.contains("<fields>"), "{xml}");
+        assert!(xml.contains("name=\"first\""), "{xml}");
+        assert!(xml.contains("name=\"second\""), "{xml}");
+        assert!(xml.contains("<value>alpha</value>"), "{xml}");
+        assert!(xml.contains("<value>beta</value>"), "{xml}");
+    }
+
+    #[test]
+    fn import_xfdf_round_trips_a_changed_value() {
+        let bytes = two_field_form_pdf();
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let xml = editing.export_xfdf().unwrap();
+        let changed = xml.replace("<value>alpha</value>", "<value>gamma</value>");
+        assert_ne!(changed, xml);
+        let saved = editing.import_xfdf(&changed).unwrap();
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let fields = torcular_content::document_form_fields(&reloaded.document);
+        let first = fields.iter().find(|field| field.name == "first").unwrap();
+        assert_eq!(first.value.as_deref(), Some("gamma"));
+        let second = fields.iter().find(|field| field.name == "second").unwrap();
+        assert_eq!(second.value.as_deref(), Some("beta"));
+    }
+
+    #[test]
+    fn import_xfdf_ignores_unknown_fields() {
+        let bytes = two_field_form_pdf();
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let xml = r#"<?xml version="1.0"?>
+            <xfdf xmlns="http://ns.adobe.com/xfdf/">
+              <fields>
+                <field name="first"><value>known</value></field>
+                <field name="absent"><value>ignored</value></field>
+              </fields>
+            </xfdf>"#;
+        let saved = editing.import_xfdf(xml).unwrap();
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let fields = torcular_content::document_form_fields(&reloaded.document);
+        let first = fields.iter().find(|field| field.name == "first").unwrap();
+        assert_eq!(first.value.as_deref(), Some("known"));
+        let second = fields.iter().find(|field| field.name == "second").unwrap();
+        assert_eq!(second.value.as_deref(), Some("beta"));
+    }
+
+    #[test]
+    fn import_xfdf_rejects_malformed_xml_without_panicking() {
+        let bytes = two_field_form_pdf();
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let error = editing
+            .import_xfdf_impl(
+                "<xfdf><fields><field name=\"first\"><value>x</value></wrong></fields></xfdf>",
+            )
+            .unwrap_err();
+        assert!(error.contains("XFDF parse error"), "{error}");
+    }
+
+    #[test]
+    fn import_xfdf_requires_editing_like_save() {
+        let bytes = two_field_form_pdf();
+        let document = TorcularDocument::open(&bytes).unwrap();
+        let xml = document.export_xfdf().unwrap();
+        let xfdf_error = document.import_xfdf_impl(&xml).unwrap_err();
+        let save_error = document
+            .save_with_values_impl(&[], false, true)
+            .unwrap_err();
+        assert_eq!(xfdf_error, save_error);
+        assert!(xfdf_error.contains("reopen for editing") || xfdf_error.contains("open_for_editing"));
+        assert!(xfdf_error.contains("use open_for_editing"), "{xfdf_error}");
+    }
+
+    #[test]
+    fn search_highlights_the_exact_glyph_span() {
+        let document = TorcularDocument::open(&text_pdf("iiii WWWW")).unwrap();
+        let lines = document.page_text_lines_impl(1).unwrap();
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert!(!line.glyphs.is_empty(), "line has no glyph boxes");
+        let hits = document.search_hits_impl("WWWW", Some(1));
+        assert_eq!(hits.len(), 1);
+        let hit = &hits[0];
+        // Helvetica: WWWW is about 73% of `iiii WWWW` and starts near 27%.
+        // The old proportional highlight would be 44% wide at 44%.
+        assert!(
+            hit.left > line.left + line.width * 0.2,
+            "left {} line {} width {}",
+            hit.left,
+            line.left,
+            line.width
+        );
+        assert!(
+            hit.width > line.width * 0.6 && hit.width < line.width * 0.9,
+            "width {} line width {}",
+            hit.width,
+            line.width
+        );
+    }
+
+    #[test]
+    fn search_matches_and_highlights_across_runs() {
+        // 14 pt Td offset → ~0.28 em gap (inside pdfium's [0.102, 0.6]
+        // synthetic-space window); 20 pt was 0.78 em which is a column gap.
+        let document = TorcularDocument::open(&text_pdf_runs("iiii", 14.0, "WWWW")).unwrap();
+        let lines = document.page_text_lines_impl(1).unwrap();
+        // Same baseline: the runs share one layout line even though the
+        // selectable layer splits them.
+        let line_id = lines[0].line_id;
+        assert!(lines.iter().all(|line| line.line_id == line_id));
+        let line_width: f64 = lines.iter().map(|line| line.width).sum();
+        let hits = document.search_hits_impl("iiii WW", Some(1));
+        assert_eq!(hits.len(), 1, "{:?}", lines.iter().map(|l| &l.text));
+        let hit = &hits[0];
+        assert_eq!(hit.match_start, 0.0);
+        // The exact union covers both runs.  W is much wider than i, so
+        // 4i+gap+2W is ~65% of the sum-of-widths, not the 78% a proportional
+        // slice would give (7 of 9 chars).
+        assert!(
+            hit.width > line_width * 0.5 && hit.width < line_width * 0.95,
+            "{} vs {line_width}",
+            hit.width
+        );
+    }
+
+    #[test]
+    fn search_finds_line_text_per_page() {
+        let document = TorcularDocument::open(&sample_pdf()).unwrap();
+        // JS arrays are not usable in native tests; exercise the matching
+        // rule through the same text lines the wasm method walks.
+        let lines = document.page_text_lines_impl(1).unwrap();
+        assert!(lines
+            .iter()
+            .any(|line| line.text.to_lowercase().contains("hell")));
+        assert!(!lines
+            .iter()
+            .any(|line| line.text.to_lowercase().contains("absent")));
+    }
+
+    #[test]
+    fn lazy_open_renders_and_extracts_like_eager() {
+        let bytes = sample_pdf();
+        let mut eager = TorcularDocument::open(&bytes).unwrap();
+        let mut lazy = TorcularDocument::open_lazy(&bytes).unwrap();
+        assert_eq!(lazy.page_count(), eager.page_count());
+        let eager_tile = eager.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        let lazy_tile = lazy.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        assert_eq!(eager_tile, lazy_tile);
+
+        let eager_lines = eager.page_text_lines_impl(1).unwrap();
+        let lazy_lines = lazy.page_text_lines_impl(1).unwrap();
+        let texts = |lines: &[TextLine]| {
+            lines
+                .iter()
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(texts(&eager_lines), texts(&lazy_lines));
+        // The shell holds page dictionaries but not the content stream.
+        assert!(lazy.document.objects.len() < eager.document.objects.len());
+    }
+
+    #[test]
+    fn lazy_open_can_fill_and_save() {
+        let bytes = form_pdf();
+        let lazy = TorcularDocument::open_lazy(&bytes).unwrap();
+        let saved = lazy
+            .save_with_values_impl(
+                &[FieldValue {
+                    name: "name".to_string(),
+                    value: "lazy".to_string(),
+                }],
+                false,
+                false,
+            )
+            .expect("lazy save");
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let fields = torcular_content::document_form_fields(&reloaded.document);
+        let field = fields.iter().find(|field| field.name == "name").unwrap();
+        assert_eq!(field.value.as_deref(), Some("lazy"));
+    }
+
+    /// Outlines resolve named destinations through /Names /Dests; the lazy
+    /// closure must fetch that name tree and the page ids, but not the page
+    /// dictionaries (and therefore not their content streams).
+    /// Name trees nest through /Kids; the accessor must fetch those nodes
+    /// while still skipping the embedded file streams themselves.
+    #[test]
+    fn lazy_attachments_walk_nested_name_trees_without_file_bytes() {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let file_stream_id = document.add_object(Stream::new(
+            dictionary! { "Type" => "EmbeddedFile" },
+            b"hello".to_vec(),
+        ));
+        let spec_id = document.add_object(dictionary! {
+            "Type" => "Filespec",
+            "F" => Object::string_literal("a.txt"),
+            "UF" => Object::string_literal("a.txt"),
+            "EF" => dictionary! { "F" => Object::Reference(file_stream_id) },
+        });
+        let leaf_id = document.add_object(dictionary! {
+            "Names" => vec![Object::string_literal("a.txt"), Object::Reference(spec_id)],
+        });
+        let tree_id = document.add_object(dictionary! {
+            "Kids" => vec![Object::Reference(leaf_id)],
+        });
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+            "Names" => dictionary! { "EmbeddedFiles" => Object::Reference(tree_id) },
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let lazy = TorcularDocument::open_lazy(&bytes).unwrap();
+        let lazy_reader = lazy.lazy.as_ref().unwrap();
+        let document = lazy_reader
+            .catalog_document(&lazy.document, b"Names", &[b"EF", b"P"])
+            .unwrap();
+        let attachments = torcular_content::document_attachments(&document);
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].name, "a.txt");
+        assert!(!document.objects.contains_key(&file_stream_id));
+    }
+
+    #[test]
+    fn lazy_outline_resolves_named_destinations_without_page_content() {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 10 10 Td (body) Tj ET".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => Object::Reference(content_id),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let outlines_id = document.new_object_id();
+        let item_id = document.new_object_id();
+        let dests_id = document.new_object_id();
+        document.objects.insert(
+            outlines_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Outlines",
+                "First" => Object::Reference(item_id),
+                "Last" => Object::Reference(item_id),
+            }),
+        );
+        document.objects.insert(
+            item_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal("Chapter"),
+                "Parent" => Object::Reference(outlines_id),
+                "Dest" => Object::string_literal("D1"),
+            }),
+        );
+        document.objects.insert(
+            dests_id,
+            Object::Dictionary(dictionary! {
+                "Names" => vec![
+                    Object::string_literal("D1"),
+                    Object::Array(vec![
+                        Object::Reference(page_id),
+                        Object::Name(b"Fit".to_vec().into()),
+                    ]),
+                ],
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+            "Outlines" => Object::Reference(outlines_id),
+            "Names" => dictionary! { "Dests" => Object::Reference(dests_id) },
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let lazy = TorcularDocument::open_lazy(&bytes).unwrap();
+        let lazy_reader = lazy.lazy.as_ref().unwrap();
+        let document = lazy_reader
+            .catalog_document(&lazy.document, b"Outlines", &[b"P", b"EF"])
+            .unwrap();
+        let items = torcular_content::document_outlines(&document).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Chapter");
+        assert_eq!(items[0].page, Some(1));
+        assert!(!document.objects.contains_key(&content_id));
+    }
+
+    #[test]
+    fn ranged_shell_renders_like_eager_and_refuses_saving_holes() {
+        use torcular_syntax::lopdf::{LoadOptions, RangeSource, Reader};
+
+        #[derive(Debug)]
+        struct MemoryRange {
+            bytes: Vec<u8>,
+        }
+
+        impl RangeSource for MemoryRange {
+            fn len(&self) -> usize {
+                self.bytes.len()
+            }
+
+            fn read(&self, offset: usize, len: usize) -> Result<Vec<u8>, String> {
+                self.bytes
+                    .get(offset..offset + len)
+                    .map(<[u8]>::to_vec)
+                    .ok_or_else(|| format!("read {offset}+{len} past end"))
+            }
+        }
+
+        let bytes = sample_pdf();
+        let eager = TorcularDocument::open(&bytes).unwrap();
+        let reader = Reader::with_range_source(
+            Box::new(MemoryRange {
+                bytes: bytes.clone(),
+            }),
+            LoadOptions::default(),
+        )
+        .read_shell()
+        .unwrap();
+        assert!(reader.is_sparse());
+        let ranged = TorcularDocument::from_shell_reader(reader).unwrap();
+        assert_eq!(ranged.page_count(), eager.page_count());
+        let line_texts = |lines: &[TextLine]| {
+            lines
+                .iter()
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            line_texts(&ranged.page_text_lines_impl(1).unwrap()),
+            line_texts(&eager.page_text_lines_impl(1).unwrap())
+        );
+        let error = ranged
+            .save_with_values_impl(&[], false, false)
+            .expect_err("a sparse buffer must not be serialised");
+        assert!(error.contains("range source"), "{error}");
+        let annotation_error = ranged
+            .add_highlight_impl(1, &[[10.0, 10.0, 20.0, 20.0]], None, false)
+            .expect_err("a sparse buffer must not accept annotation edits");
+        assert_eq!(annotation_error, error);
+    }
+
+    #[test]
+    fn lazy_open_resolves_forms_on_demand() {
+        let bytes = form_pdf();
+        let lazy = TorcularDocument::open_lazy(&bytes).unwrap();
+        let form_document = lazy
+            .lazy
+            .as_ref()
+            .unwrap()
+            .catalog_document(&lazy.document, b"AcroForm", &[b"P"])
+            .unwrap();
+        let fields = torcular_content::document_form_fields(&form_document);
+        let field = fields.iter().find(|field| field.name == "name").unwrap();
+        assert_eq!(field.page, Some(1));
+    }
+
+    #[test]
+    fn streaming_loader_assembles_sequential_and_range_chunks() {
+        let bytes = sample_pdf();
+        let half = bytes.len() / 2;
+
+        let mut sequential = PdfLoader::new();
+        sequential.set_length(bytes.len() as u32).unwrap();
+        sequential.append(&bytes[..half]).unwrap();
+        sequential.append(&bytes[half..]).unwrap();
+        assert!(sequential.is_complete());
+        assert_eq!(sequential.received_bytes() as usize, bytes.len());
+        let document = sequential.parse(None, false).unwrap();
+        assert_eq!(document.page_count(), 1);
+
+        // Out-of-order ranges, as a JS Range fetcher would deliver them.
+        let mut ranged = PdfLoader::new();
+        ranged.set_length(bytes.len() as u32).unwrap();
+        ranged.append_at(half as u32, &bytes[half..]).unwrap();
+        assert!(!ranged.is_complete());
+        assert_eq!(ranged.missing_ranges_impl().len(), 1);
+        ranged.append_at(0, &bytes[..half]).unwrap();
+        assert!(ranged.is_complete());
+        let document = ranged.parse(None, false).unwrap();
+        assert_eq!(document.page_count(), 1);
+    }
+
+    #[test]
+    fn streaming_loader_rejects_missing_bytes() {
+        let bytes = sample_pdf();
+        let half = bytes.len() / 2;
+        let mut loader = PdfLoader::new();
+        loader.set_length(bytes.len() as u32).unwrap();
+        loader.append(&bytes[..half]).unwrap();
+        assert!(loader.parse(None, false).is_err());
+    }
+
+    #[test]
+    fn editing_open_saves_and_read_only_open_refuses() {
+        let bytes = sample_pdf();
+        let read_only = TorcularDocument::open(&bytes).unwrap();
+        assert!(read_only.save_with_values_impl(&[], false, false).is_err());
+
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let saved = editing
+            .save_with_values_impl(&[], false, false)
+            .expect("saves");
+        assert!(!saved.is_empty());
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        assert_eq!(reloaded.page_count(), 1);
+    }
+
+    #[test]
+    fn cache_limits_are_configurable_and_respected() {
+        let mut document = TorcularDocument::open(&sample_pdf()).unwrap();
+        // Defaults
+        assert_eq!(document.display_max_pages, 4);
+        assert_eq!(document.display_max_bytes, 48 * 1024 * 1024);
+        assert_eq!(document.text_cache.borrow().max_pages, 8);
+        assert_eq!(document.text_cache.borrow().max_bytes, 8 * 1024 * 1024);
+        assert_eq!(torcular_render::image_cache_budget(), 64 * 1024 * 1024);
+
+        // Apply tighter limits directly (setCacheLimits's impl does the same
+        // through JsValue on wasm; the fields are the mechanism).
+        document.display_max_pages = 1;
+        document.text_cache.borrow_mut().max_pages = 1;
+        torcular_render::set_image_cache_budget(1024);
+
+        // Render two pages; only the most recent stays cached.
+        document.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        document.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        assert!(document.cache.len() <= 1);
+
+        // Text extraction respects the 1-page limit.
+        let _ = document.page_text_lines_impl(1).unwrap();
+        assert!(document.text_cache.borrow().entries.len() <= 1);
+
+        // Restore defaults.
+        document.display_max_pages = 4;
+        document.text_cache.borrow_mut().max_pages = 8;
+        torcular_render::set_image_cache_budget(64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn text_cache_speeds_up_repeat_extraction_and_clears_on_evict() {
+        let mut document = TorcularDocument::open(&text_pdf("hello cache")).unwrap();
+        let first = document.page_text_lines_impl(1).unwrap();
+        // Second call comes from the cache; the result is identical.
+        let second = document.page_text_lines_impl(1).unwrap();
+        assert_eq!(first, second);
+
+        // forget_page clears the text entry together with the others.
+        document.forget_page(1).unwrap();
+        let lines = document.page_text_lines_impl(1).unwrap();
+        assert_eq!(lines, first);
+
+        // clearCache("text") clears only the text cache.
+        document.text_cache.borrow_mut().put(1, lines.clone());
+        document.clear_cache("text").unwrap();
+        assert!(document.text_cache.borrow().entries.is_empty());
+        // Other caches are unaffected (there is nothing to check for a
+        // one-page doc, but the call must not panic).
+        document.clear_cache("display").unwrap();
+        document.clear_cache("raster").unwrap();
+        document.clear_cache("images").unwrap();
+        document.clear_cache("all").unwrap();
+        // Unknown kinds are rejected.
+        assert!(document.clear_cache_impl("bogus").is_err());
+    }
+
+    #[test]
+    fn thumbnails_do_not_populate_the_page_render_caches() {
+        let mut document = TorcularDocument::open(&sample_pdf()).unwrap();
+        let (width, height, pixels) = document.thumbnail_impl(1, 120).unwrap();
+        assert!(width > 0 && height > 0);
+        assert_eq!(pixels.len(), width as usize * height as usize * 4);
+        assert!(document.cache.is_empty());
+        assert!(!document.raster_cached());
+        // A following page render still builds its own cache.
+        document.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        assert!(document.raster_cached());
+    }
+
+    #[test]
+    fn forgetting_a_page_releases_its_caches_and_rebuilds() {
+        let mut document = TorcularDocument::open(&sample_pdf()).unwrap();
+        document.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        assert!(document.raster_cached());
+        assert!(!document.cache.is_empty());
+        document.forget_page(1).unwrap();
+        assert!(!document.raster_cached());
+        assert!(document.cache.is_empty());
+        // Re-rendering after a release rebuilds the display list and bumps
+        // the damage token exactly once, like any other cache miss.
+        let version = document.page_version_impl(1).unwrap();
+        document.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        assert_eq!(document.page_version_impl(1).unwrap(), version + 1);
+        assert!(document.raster_cached());
+    }
+
+    #[test]
+    fn large_pages_bypass_the_full_page_raster() {
+        let mut document = TorcularDocument::open(&sample_pdf()).unwrap();
+        document.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        assert!(document.raster_cached());
+
+        let mut builder = LopdfDocument::new();
+        let pages_id = builder.new_object_id();
+        let content_id =
+            builder.add_object(Stream::new(dictionary! {}, b"0 0 10 10 re f".to_vec()));
+        let page_id = builder.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 4000.into(), 4000.into()],
+            "Contents" => content_id,
+        });
+        builder.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = builder.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        builder.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        builder.save_to(&mut bytes).unwrap();
+        let mut large = TorcularDocument::open(&bytes).unwrap();
+        let tile = large.render_tile_impl(1, 72.0, 0, 0, 64).unwrap();
+        assert_eq!(tile.len(), 64 * 64 * 4);
+        assert!(!large.raster_cached());
+    }
+
+    #[test]
+    fn cache_reuses_the_display_list_and_invalidate_bumps_the_version() {
+        let mut document = TorcularDocument::open(&two_page_pdf()).unwrap();
+        assert_eq!(document.page_version_impl(1).unwrap(), 0);
+        document.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
+        let renders_after_first = document.render_count();
+        assert_eq!(renders_after_first, 1);
+        document.render_tile_impl(1, 72.0, 1, 0, 256).unwrap();
+        assert_eq!(document.render_count(), renders_after_first);
+
+        // Tiles at another dpi and another page reuse their display lists.
+        document.render_tile_impl(1, 144.0, 0, 0, 256).unwrap();
+        assert_eq!(document.render_count(), renders_after_first);
+        document.render_tile_impl(2, 144.0, 0, 0, 256).unwrap();
+        assert_eq!(document.render_count(), renders_after_first + 1);
+        document.render_tile_impl(1, 144.0, 0, 0, 256).unwrap();
+        assert_eq!(document.render_count(), renders_after_first + 1);
+
+        // Damage: invalidate bumps only that page's version and forces a
+        // re-render.
+        let before = document.page_version_impl(1).unwrap();
+        let other = document.page_version_impl(2).unwrap();
+        document.invalidate_impl(1).unwrap();
+        assert_eq!(document.page_version_impl(1).unwrap(), before + 1);
+        assert_eq!(document.page_version_impl(2).unwrap(), other);
+        document.render_tile_impl(1, 144.0, 0, 0, 256).unwrap();
+        assert_eq!(document.render_count(), renders_after_first + 2);
+    }
+
+    #[test]
+    fn thumbnails_keep_the_page_aspect_ratio() {
+        let bytes = sample_pdf();
+        let mut document = TorcularDocument::open(&bytes).unwrap();
+        let (width, height, pixels) = document.thumbnail_impl(1, 120).unwrap();
+        assert!((100..=120).contains(&width), "{width}");
+        // US Letter is 8.5x11: the height follows the aspect ratio.
+        assert!((height as f64 / width as f64 - 792.0 / 612.0).abs() < 0.02);
+        assert_eq!(pixels.len(), width as usize * height as usize * 4);
+    }
+
+    #[test]
+    fn out_of_range_tiles_and_pages_are_errors_not_panics() {
+        let mut document = TorcularDocument::open(&sample_pdf()).unwrap();
+        assert!(document.render_tile_impl(9, 72.0, 0, 0, 256).is_err());
+        assert!(document.render_tile_impl(1, 72.0, 99, 0, 256).is_err());
+        assert!(document.render_tile_impl(1, 72.0, 0, 0, 0).is_err());
+        assert!(document.render_tile_impl(1, -1.0, 0, 0, 256).is_err());
+        assert!(document.tile_grid_impl(1, 72.0, 0).is_err());
+    }
+
+    #[test]
+    fn render_region_matches_the_full_raster_crop() {
+        let x = 3u32;
+        let y = 17u32;
+        let w = 100u32;
+        let h = 90u32;
+        let mut document = TorcularDocument::open(&sample_pdf()).unwrap();
+        let region = document.render_region_impl(1, 72.0, x, y, w, h).unwrap();
+        let [width, _height] = document.page_size_impl(1, 72.0).unwrap();
+
+        let mut full = TorcularDocument::open(&sample_pdf()).unwrap();
+        let info = full.page_info(1).unwrap().clone();
+        let display_list = full.page_display_list(&info).unwrap();
+        let viewport = Viewport::from_page_box(&info.page_box, 72.0);
+        let pixmap = render(&display_list, &viewport).unwrap();
+        let rgba = straight_alpha(pixmap.data());
+        let mut expected = Vec::with_capacity(w as usize * h as usize * 4);
+        for row in 0..h as usize {
+            let src = ((y as usize + row) * width as usize + x as usize) * 4;
+            expected.extend_from_slice(&rgba[src..src + w as usize * 4]);
+        }
+        assert_eq!(region, expected);
+    }
+
+    #[test]
+    fn render_region_rejects_out_of_bounds() {
+        let mut document = TorcularDocument::open(&sample_pdf()).unwrap();
+        assert!(document.render_region_impl(1, 72.0, 600, 0, 100, 10).is_err());
+        assert!(document.render_region_impl(1, 72.0, 0, 0, 0, 10).is_err());
+    }
+
+    #[test]
+    fn straight_alpha_recovers_partial_alpha_colours() {
+        // Premultiplied channels satisfy c <= a, so with a = 51 the straight
+        // colour is c * 255 / 51.
+        let premultiplied = [51u8, 34, 17, 51];
+        let straight = straight_alpha(&premultiplied);
+        assert_eq!(straight[3], 51);
+        assert_eq!(straight[0], 255);
+        assert_eq!(straight[1], (34 * 255 / 51) as u8);
+        assert_eq!(straight[2], (17 * 255 / 51) as u8);
+        // Opaque and fully transparent pixels stay untouched.
+        let edges = [10u8, 20, 30, 255, 0, 0, 0, 0];
+        assert_eq!(straight_alpha(&edges), edges.to_vec());
+    }
+
+    #[test]
+    fn straight_alpha_owned_matches_the_slice_path() {
+        let mut pixmap = torcular_render::Pixmap::new(2, 1).unwrap();
+        pixmap
+            .data_mut()
+            .copy_from_slice(&[51, 34, 17, 51, 10, 20, 30, 255]);
+        let expected = straight_alpha(pixmap.data());
+        assert_eq!(straight_alpha_owned(pixmap), expected);
+    }
+
+    #[test]
+    fn user_rect_round_trips_display_rect_for_all_rotations() {
+        use torcular_layout::{PageBox, Rect};
+
+        let crop = Rect::new(10_000_000, 20_000_000, 610_000_000, 820_000_000);
+        let to_micro = |value: f64| (value * 1_000_000.0).round() as i64;
+        let display_input = (37.5, 12.25, 120.0, 18.5);
+        let user_input = [52.0, 71.0, 211.0, 133.0];
+        for rotate in [0, 90, 180, 270] {
+            let info = PageInfo {
+                index: 1,
+                object_id: (1, 0),
+                page_box: PageBox {
+                    crop,
+                    rotate,
+                    ..PageBox::default()
+                },
+            };
+            // display -> user -> display
+            let user = user_rect(
+                &info,
+                display_input.0,
+                display_input.1,
+                display_input.2,
+                display_input.3,
+            );
+            let user_rect_micro = Rect::new(
+                to_micro(user[0]),
+                to_micro(user[1]),
+                to_micro(user[2]),
+                to_micro(user[3]),
+            );
+            let display = display_rect(&info, user_rect_micro);
+            for (expected, actual) in [
+                display_input.0,
+                display_input.1,
+                display_input.2,
+                display_input.3,
+            ]
+            .into_iter()
+            .zip([display.0, display.1, display.2, display.3])
+            {
+                assert!(
+                    (expected - actual).abs() < 1e-4,
+                    "rotate {rotate}: expected {expected}, got {actual}"
+                );
+            }
+            // user -> display -> user
+            let user_micro = Rect::new(
+                to_micro(user_input[0]),
+                to_micro(user_input[1]),
+                to_micro(user_input[2]),
+                to_micro(user_input[3]),
+            );
+            let display = display_rect(&info, user_micro);
+            let recovered = user_rect(&info, display.0, display.1, display.2, display.3);
+            for (expected, actual) in user_input.into_iter().zip(recovered) {
+                assert!(
+                    (expected - actual).abs() < 1e-4,
+                    "rotate {rotate}: expected {expected}, got {actual}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn annotation_helpers_add_highlight_ink_and_free_text_in_display_space() {
+        let bytes = sample_pdf();
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+
+        let highlight_quad = [50.0, 100.0, 200.0, 20.0];
+        let saved = editing
+            .add_highlight_impl(1, &[highlight_quad], Some("note"), false)
+            .unwrap();
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let annotations = reloaded.annotations_impl(Some(1));
+        let highlight = annotations
+            .iter()
+            .find(|annotation| annotation.subtype == "Highlight")
+            .expect("highlight annotation");
+        assert_eq!(highlight.contents.as_deref(), Some("note"));
+        let rect = highlight.rect.expect("highlight rect");
+        assert!((rect.0 - 50.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.1 - 100.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.2 - 200.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.3 - 20.0).abs() < 1e-3, "{rect:?}");
+
+        let strokes = vec![vec![(50.0, 60.0), (150.0, 120.0)]];
+        let saved = editing
+            .add_ink_impl(1, &strokes, [1.0, 0.0, 0.0], 2.0, false)
+            .unwrap();
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let annotations = reloaded.annotations_impl(Some(1));
+        let ink = annotations
+            .iter()
+            .find(|annotation| annotation.subtype == "Ink")
+            .expect("ink annotation");
+        let rect = ink.rect.expect("ink rect");
+        assert!((rect.0 - 50.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.1 - 60.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.2 - 100.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.3 - 60.0).abs() < 1e-3, "{rect:?}");
+
+        let saved = editing
+            .add_free_text_impl(1, [72.0, 80.0, 200.0, 40.0], "hello", 12.0, false)
+            .unwrap();
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let annotations = reloaded.annotations_impl(Some(1));
+        let free_text = annotations
+            .iter()
+            .find(|annotation| annotation.subtype == "FreeText")
+            .expect("freetext annotation");
+        let rect = free_text.rect.expect("freetext rect");
+        assert!((rect.0 - 72.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.1 - 80.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.2 - 200.0).abs() < 1e-3, "{rect:?}");
+        assert!((rect.3 - 40.0).abs() < 1e-3, "{rect:?}");
+    }
+
+    #[test]
+    fn annotation_incremental_save_keeps_original_prefix() {
+        let bytes = sample_pdf();
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let quad = [50.0, 100.0, 200.0, 20.0];
+        let incremental = editing.add_highlight_impl(1, &[quad], None, true).unwrap();
+        assert!(incremental.starts_with(&bytes));
+        assert!(incremental.len() > bytes.len());
+        let full = editing.add_highlight_impl(1, &[quad], None, false).unwrap();
+        assert!(!full.starts_with(&bytes));
+        let reloaded = TorcularDocument::open(&incremental).unwrap();
+        assert!(reloaded
+            .annotations_impl(Some(1))
+            .iter()
+            .any(|annotation| annotation.subtype == "Highlight"));
+    }
+
+    #[test]
+    fn annotation_saves_require_editing_like_form_save() {
+        let bytes = sample_pdf();
+        let read_only = TorcularDocument::open(&bytes).unwrap();
+        let form_error = read_only
+            .save_with_values_impl(&[], false, false)
+            .unwrap_err();
+        let highlight_error = read_only
+            .add_highlight_impl(1, &[[50.0, 100.0, 200.0, 20.0]], None, false)
+            .unwrap_err();
+        let ink_error = read_only
+            .add_ink_impl(
+                1,
+                &[vec![(10.0, 10.0), (20.0, 20.0)]],
+                [0.0, 0.0, 0.0],
+                1.0,
+                false,
+            )
+            .unwrap_err();
+        let free_text_error = read_only
+            .add_free_text_impl(1, [72.0, 80.0, 200.0, 40.0], "hello", 12.0, false)
+            .unwrap_err();
+        assert_eq!(highlight_error, form_error);
+        assert_eq!(ink_error, form_error);
+        assert_eq!(free_text_error, form_error);
+    }
+    #[test]
+    fn set_metadata_writes_only_the_given_keys_and_keeps_the_prefix() {
+        let bytes = sample_pdf();
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let saved = editing
+            .set_metadata_impl(&[("title".to_string(), "Hello".to_string())], true, true)
+            .expect("saves");
+        assert!(saved.starts_with(&bytes), "incremental keeps the prefix");
+
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let metadata = torcular_content::document_metadata(&reloaded.document);
+        assert_eq!(metadata.title.as_deref(), Some("Hello"));
+        // Untouched keys stay absent.
+        assert_eq!(metadata.author, None);
+    }
+
+    #[test]
+    fn set_metadata_ignores_unknown_keys() {
+        let bytes = sample_pdf();
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let saved = editing
+            .set_metadata_impl(&[("nonsense".to_string(), "x".to_string())], false, false)
+            .expect("saves");
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let metadata = torcular_content::document_metadata(&reloaded.document);
+        assert_eq!(metadata.title, None);
+    }
+
+    #[test]
+    fn apply_redactions_removes_the_text_and_reports_work() {
+        let bytes = text_pdf("SECRET");
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        // The fixture paints on a 612x792 page; one full-page region.
+        let (saved, report) = editing
+            .apply_redactions_impl(&[[1.0, 0.0, 0.0, 612.0, 792.0]], false, false)
+            .expect("redacts");
+        assert_eq!(report.pages_touched, 1);
+        assert!(report.operations_removed > 0, "{report:?}");
+        assert!(!report.saved_incrementally, "object removal forces a rewrite");
+        assert!(saved.len() > 0);
+
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let lines = reloaded.page_text_lines_impl(1).unwrap();
+        assert!(
+            lines.iter().all(|line| !line.text.contains("SECRET")),
+            "redacted text must be gone: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn apply_redactions_refuses_a_read_only_handle() {
+        let bytes = text_pdf("SECRET");
+        let read_only = TorcularDocument::open(&bytes).unwrap();
+        let error = read_only
+            .apply_redactions_impl(&[[1.0, 0.0, 0.0, 612.0, 792.0]], false, false)
+            .unwrap_err();
+        let form_error = read_only.save_with_values_impl(&[], false, false).unwrap_err();
+        assert_eq!(error, form_error);
+    }
+    #[test]
+    fn add_markup_creates_an_underline_and_keeps_the_prefix() {
+        let bytes = text_pdf("under me");
+        let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let saved = editing
+            .add_markup_impl(
+                1,
+                AnnotSubtype::Underline,
+                &[[72.0, 100.0, 80.0, 12.0]],
+                [1.0, 0.0, 0.0],
+                1.0,
+                None,
+                true,
+            )
+            .expect("saves");
+        assert!(saved.starts_with(&bytes), "incremental keeps the prefix");
+
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let annotations = reloaded.annotations_impl(Some(1));
+        assert!(
+            annotations.iter().any(|annotation| annotation.subtype == "Underline"),
+            "expected an underline, got {:?}",
+            annotations.iter().map(|a| a.subtype.clone()).collect::<Vec<_>>()
+        );
+    }
+    #[test]
+    fn manifest_covers_the_file_and_every_page() {
+        let bytes = text_pdf("manifest me");
+        let document = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let manifest = document.manifest_impl().expect("manifest");
+        assert_eq!(manifest.bytes, bytes.len());
+        assert_eq!(manifest.pages.len(), 1);
+        assert_eq!(manifest.file_sha256.len(), 64);
+        assert_eq!(manifest.root_sha256.len(), 64);
+    }

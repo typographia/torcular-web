@@ -22,12 +22,19 @@
 //   {type: 'cache-limits', id, limits}                set cache budgets
 //   {type: 'close',  id}                              drop the document
 //   {type: 'invalidate', id, page}
+//   {type: 'highlight', id, page, rects, contents, incremental} -> {type: 'saved', id, bytes}
+//   {type: 'ink',       id, page, strokes, color, borderWidth, incremental} -> {type: 'saved', id, bytes}
+//   {type: 'freetext',  id, page, rect, text, fontSize, incremental} -> {type: 'saved', id, bytes}
+//   {type: 'xfdf-out', id}                            export current field values
+//   {type: 'xfdf-in',  id, xml}                       apply values and save
 // Messages out:
 //   {type: 'ready',      id, pages}
 //   {type: 'read',       id, loaded, total}          data ingest progress
 //   {type: 'progress',   id, done, total}
 //   {type: 'done',       id, page, version, width, height}
 //   {type: 'text',       id, page, width, height, lines}
+//   {type: 'xfdf',       id, xml}
+//   {type: 'saved',      id, bytes}                    transferable PDF bytes
 //   {type: 'error',      id, message}
 
 import init, {
@@ -40,7 +47,15 @@ import { PdfFileRangeReader, PdfStreamLoader, PdfUrlRangeReader } from './loader
 
 let ready = null;
 const documents = new Map();
-// Where a document came from, for the on-demand signature report.
+
+/// Scripts (AcroForm actions, XFA calculations) run in the browser's own JS
+/// realm through the provider; the wasm build never embeds QuickJS.
+function attachHostJs(document) {
+  if (typeof document.set_js_provider === 'function') {
+    document.set_js_provider((code) => (0, eval)(code));
+  }
+  return document;
+}// Where a document came from, for the on-demand signature report.
 const sources = new Map();
 // Transferred OffscreenCanvas per rendered page.  The viewer releases pages
 // outside its ~10-page window (`release`), which zeroes the bitmap here; the
@@ -79,7 +94,20 @@ function webglSurface(canvas) {
   }
   let gl = null;
   try {
-    gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: false });
+    gl = canvas.getContext('webgl2', {
+      alpha: true,
+      premultipliedAlpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      desynchronized: false,
+      // A worker render yields (setTimeout) between tile batches; with the
+      // default preserveDrawingBuffer:false the compositor clears the drawing
+      // buffer on every yield, so only the last batch survives (a tall page
+      // showed just its bottom rows).  Keep the buffer across yields.
+      preserveDrawingBuffer: true,
+      powerPreference: 'high-performance',
+    });
   } catch (error) {
     gl = null;
   }
@@ -136,6 +164,7 @@ function webglSurface(canvas) {
     gl.useProgram(program);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     const surface = {
+      kind: 'webgl',
       gl,
       // One texture per uploaded block size.  Bands, tiles and previews of a
       // given size reuse the texture storage through texSubImage2D instead of
@@ -217,6 +246,10 @@ function uploadWebglTexture(surface, width, height, pixels) {
 // buffer in a Uint8ClampedArray view instead of copying it again, and the
 // WebGL path hands the same view to texImage2D/texSubImage2D untouched.
 function uploadBlock(surface, context, x, top, glY, width, height, pixels) {
+  if (surface?.kind === 'webgpu') {
+    webgpuTile(surface, x, top, width, height, pixels);
+    return;
+  }
   if (surface) {
     const gl = surface.gl;
     uploadWebglTexture(surface, width, height, pixels);
@@ -237,6 +270,9 @@ function uploadBlock(surface, context, x, top, glY, width, height, pixels) {
 // The follow-up high-resolution bands overwrite it band by band, so the
 // reader sees the page layout almost immediately after the display list.
 function uploadPreview(surface, context, width, height, pixels, pw, ph) {
+  if (surface?.kind === 'webgpu') {
+    return;
+  }
   if (surface) {
     const gl = surface.gl;
     uploadWebglTexture(surface, pw, ph, pixels);
@@ -367,6 +403,169 @@ function canRenderWholePage(width, height) {
   );
 }
 
+// WebGPU surface: the browser's Vulkan/D3D12/Metal path.  On Linux desktop
+// Chrome and Firefox both run WebGPU on Vulkan, so this is what "the Vulkan
+// branch" means once the engine is inside a wasm sandbox; WebGL2 is the
+// fallback where WebGPU is absent (Firefox ships it on Windows only as of
+// 141, Chrome has it everywhere, Safari from 26).  Tiles are copied into one
+// page-sized `rgba8unorm` texture and composited as straight-alpha content,
+// matching the WebGL2 path's `premultipliedAlpha: false`.
+function gpuShader() {
+  return [
+    'struct VSOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };',
+    '@vertex fn vs(@builtin(vertex_index) i: u32) -> VSOut {',
+    '  var p = array<vec2f, 6>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0),',
+    '                           vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0));',
+    '  var o: VSOut;',
+    '  o.pos = vec4f(p[i], 0.0, 1.0);',
+    '  o.uv = vec2f((p[i].x + 1.0) * 0.5, (1.0 - p[i].y) * 0.5);',
+    '  return o;',
+    '}',
+    '@group(0) @binding(0) var tex: texture_2d<f32>;',
+    '@group(0) @binding(1) var samp: sampler;',
+    '@fragment fn fs(in: VSOut) -> @location(0) vec4f {',
+    '  let c = textureSample(tex, samp, in.uv);',
+    '  return vec4f(c.rgb * c.a, c.a);',
+    '}',
+  ].join('\n');
+}
+
+async function webgpuSurface(canvas) {
+  if (canvas.__torcularGpu !== undefined) {
+    return canvas.__torcularGpu;
+  }
+  if (!navigator.gpu) {
+    canvas.__torcularGpu = null;
+    return null;
+  }
+  try {
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) {
+      throw new Error('no WebGPU adapter');
+    }
+    const device = await adapter.requestDevice();
+    const context = canvas.getContext('webgpu');
+    if (!context) {
+      throw new Error('no webgpu context');
+    }
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    context.configure({ device, format, alphaMode: 'premultiplied' });
+    const module = device.createShaderModule({ code: gpuShader() });
+    const pipeline = device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module, entryPoint: 'vs' },
+      fragment: { module, entryPoint: 'fs', targets: [{ format }] },
+      primitive: { topology: 'triangle-list' },
+    });
+    const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+    const surface = {
+      kind: 'webgpu',
+      device,
+      context,
+      pipeline,
+      sampler,
+      format,
+      texture: null,
+      textureView: null,
+      bindGroup: null,
+      size: [0, 0],
+    };
+    canvas.__torcularGpu = surface;
+    return surface;
+  } catch (error) {
+    console.warn('WebGPU unavailable, falling back:', error);
+    canvas.__torcularGpu = null;
+    return null;
+  }
+}
+
+function webgpuResize(surface, width, height) {
+  if (surface.size[0] === width && surface.size[1] === height) {
+    return;
+  }
+  surface.texture?.destroy();
+  surface.texture = surface.device.createTexture({
+    size: [width, height],
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+  surface.textureView = surface.texture.createView();
+  surface.bindGroup = surface.device.createBindGroup({
+    layout: surface.pipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: surface.textureView },
+      { binding: 1, resource: surface.sampler },
+    ],
+  });
+  surface.size = [width, height];
+}
+
+function webgpuPass(surface, clear, x, y, width, height) {
+  const encoder = surface.device.createCommandEncoder();
+  const pass = encoder.beginRenderPass({
+    colorAttachments: [
+      {
+        view: surface.context.getCurrentTexture().createView(),
+        loadOp: clear ? 'clear' : 'load',
+        storeOp: 'store',
+        clearValue: { r: 0, g: 0, b: 0, a: 0 },
+      },
+    ],
+  });
+  if (!clear) {
+    pass.setPipeline(surface.pipeline);
+    pass.setBindGroup(0, surface.bindGroup);
+    pass.setViewport(x, y, width, height, 0, 1);
+    pass.draw(6);
+  }
+  pass.end();
+  surface.device.queue.submit([encoder.finish()]);
+}
+
+/// Upload one tile into the page-sized texture.  Presentation is a separate,
+/// single pass ([`webgpuPresent`]): `getCurrentTexture()` returns a fresh
+/// swap-chain image per submit, so clearing/drawing once per tile presented
+/// only the last tile and left earlier ones (and the clear) behind.
+function webgpuTile(surface, x, y, width, height, pixels) {
+  surface.device.queue.writeTexture(
+    { texture: surface.texture },
+    new Uint8Array(pixels),
+    { bytesPerRow: width * 4, rowsPerImage: height },
+    { x, y, width, height },
+  );
+}
+
+/// One clear + one full-page quad: the whole page is presented in a single
+/// submit, straight-alpha texture times alpha (premultiplied swap chain).
+function webgpuPresent(surface, width, height) {
+  webgpuPass(surface, true, 0, 0, width, height);
+}
+
+/// Renderer selection: `webgpu` -> `webgl` -> `canvas2d`, so a host asks for
+/// the best available path and the engine reports what it actually used.
+async function pickSurface(canvas, requested) {
+  if (requested === 'canvas2d') {
+    return null;
+  }
+  // `auto` prefers WebGL2, the path the corpus and the smokes gate.  WebGPU
+  // stays opt-in (`renderer=webgpu`) until its blit has the same coverage;
+  // preferring it by default turned every page blank on drivers where the
+  // Dawn upload path does not present the tiles.
+  if (requested !== 'webgl' && requested !== 'auto') {
+    const gpu = await webgpuSurface(canvas);
+    if (gpu) {
+      return gpu;
+    }
+  }
+  const gl = webglSurface(canvas);
+  if (!gl) {
+    // WebGL2 is the floor: a PDF reader cannot silently degrade to CPU
+    // compositing, and every target (including Firefox on Linux) has WebGL2.
+    // `renderer=canvas2d` stays available as an explicit debug path only.
+    throw new Error('no WebGL2 surface; the GPU compositor is required');
+  }
+  return gl;
+}
 async function renderTiles(id, document, message) {
   const key = `${id}:${message.page}`;
   if (message.canvas) {
@@ -384,15 +583,17 @@ async function renderTiles(id, document, message) {
     return;
   }
   cancelled.delete(key);
+  const surface = await pickSurface(canvas, message.renderer || 'auto');
+  const context = surface ? null : canvas.getContext('2d');
   const [width, height] = document.page_size(message.page, message.dpi);
   // Size the bitmap before creating the context: the viewer keeps every page
   // placeholder at 1x1 until it renders, so the first render is the resize
   // that gives this canvas its real backing store.
   canvas.width = width;
   canvas.height = height;
-  const surface = message.renderer === 'webgl' ? webglSurface(canvas) : null;
-  const context = surface ? null : canvas.getContext('2d');
-  if (surface) {
+  if (surface?.kind === 'webgpu') {
+    webgpuResize(surface, width, height);
+  } else if (surface) {
     releaseWebglTextures(surface, width, height);
     surface.gl.viewport(0, 0, width, height);
     surface.gl.clearColor(0, 0, 0, 0);
@@ -460,7 +661,6 @@ async function renderTiles(id, document, message) {
         uploadBlock(surface, context, 0, band.y, height - band.y - band.h, width, band.h, pixels);
         done += 1;
         self.postMessage({ type: 'progress', id, done, total });
-        await new Promise((resolve) => setTimeout(resolve, 0));
       }
     } else {
       const pixels = document.render_tile(message.page, message.dpi, 0, 0, MAX_TILE);
@@ -470,7 +670,6 @@ async function renderTiles(id, document, message) {
       }
       uploadBlock(surface, context, 0, 0, 0, width, height, pixels);
       self.postMessage({ type: 'progress', id, done: 1, total: 1 });
-      await new Promise((resolve) => setTimeout(resolve, 0));
     }
   } else {
     const tile = 256;
@@ -519,9 +718,13 @@ async function renderTiles(id, document, message) {
       );
       done += 1;
       if (done % 8 === 0 || done === total) {
+        // Progress only: never yield between tiles.  A worker yield lets the
+        // compositor take (and clear) the drawing buffer, so an earlier batch
+        // vanished and a tall page showed only its last tiles.  Rendering one
+        // page is a synchronous CPU pass anyway, so the yield bought nothing
+        // but that race (preserveDrawingBuffer is still set for print and
+        // screenshot paths).
         self.postMessage({ type: 'progress', id, done, total });
-        // Yield so progress messages and cancellation can interleave.
-        await new Promise((resolve) => setTimeout(resolve, 0));
       }
     }
   }
@@ -532,6 +735,11 @@ async function renderTiles(id, document, message) {
     self.postMessage({ type: 'cancelled', id, page: message.page });
     return;
   }
+  if (surface?.kind === 'webgl') {
+    surface.gl.flush();
+  } else if (surface?.kind === 'webgpu') {
+    webgpuPresent(surface, width, height);
+  }
   self.postMessage({
     type: 'done',
     id,
@@ -539,7 +747,7 @@ async function renderTiles(id, document, message) {
     version: document.page_version(message.page),
     width,
     height,
-    renderer: surface ? 'webgl' : 'canvas2d',
+    renderer: surface ? surface.kind : 'canvas2d',
   });
 }
 
@@ -578,7 +786,7 @@ self.onmessage = async (event) => {
         // wasm-bindgen slices take a Uint8Array view, not the ArrayBuffer.
         const bytes = new Uint8Array(message.bytes);
         const document = new TorcularDocument(bytes);
-        documents.set(message.id, document);
+        documents.set(message.id, attachHostJs(document));
         self.postMessage(
           readyMessage(
             message.id,
@@ -596,7 +804,7 @@ self.onmessage = async (event) => {
             const document = TorcularDocument.openRanged(reader.length, (offset, length) =>
               reader.read(offset, length),
             );
-            documents.set(message.id, document);
+            documents.set(message.id, attachHostJs(document));
             sources.set(message.id, {
           kind: 'file',
           file: message.file,
@@ -634,7 +842,7 @@ self.onmessage = async (event) => {
           trust: message.trust || [],
           trustPem: message.trustPem || '',
         });
-        documents.set(message.id, document);
+        documents.set(message.id, attachHostJs(document));
         self.postMessage(readyMessage(message.id, document, signatures));
         break;
       }
@@ -646,7 +854,7 @@ self.onmessage = async (event) => {
               headers: message.headers,
             });
             const document = TorcularDocument.openRanged(reader.length, reader.read);
-            documents.set(message.id, document);
+            documents.set(message.id, attachHostJs(document));
             sources.set(message.id, {
           kind: 'url',
           url: message.url,
@@ -681,7 +889,7 @@ self.onmessage = async (event) => {
           trust: message.trust || [],
           trustPem: message.trustPem || '',
         });
-        documents.set(message.id, document);
+        documents.set(message.id, attachHostJs(document));
         self.postMessage(readyMessage(message.id, document, signatures));
         break;
       }
@@ -846,6 +1054,180 @@ self.onmessage = async (event) => {
         const bytes = document.save_with_form_values(
           message.assignments || [],
           !!message.flatten,
+          !!message.incremental,
+        );
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }
+      case 'manifest': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        self.postMessage({ type: 'manifest', id: message.id, manifest: document.manifest() });
+        break;
+      }
+      case 'a11y': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        self.postMessage({ type: 'a11y', id: message.id, report: document.a11y_report() });
+        break;
+      }
+      case 'images': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        self.postMessage({ type: 'images', id: message.id, page: message.page, images: document.page_images(message.page) });
+        break;
+      }
+      case 'sign': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.sign(
+          message.keyPem,
+          message.certPem,
+          message.reason ?? null,
+          message.location ?? null,
+          message.field ?? null,
+        );
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }      case 'markup': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.add_markup(
+          message.page,
+          message.subtype,
+          message.rects || [],
+          message.color || [1, 0.85, 0],
+          message.opacity ?? 0.4,
+          message.contents ?? null,
+          message.incremental !== false,
+        );
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }      case 'metadata-set': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.set_metadata(
+          message.edits || {},
+          !!message.syncXmp,
+          message.incremental !== false,
+        );
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }
+      case 'page-matrices': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        self.postMessage({
+          type: 'page-matrices',
+          id: message.id,
+          matrices: document.page_display_to_user_matrices(),
+        });
+        break;
+      }
+      case 'xfa': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        if (typeof document.xfa_kind !== 'function') {
+          throw new Error('this build has no xfa feature');
+        }
+        self.postMessage({
+          type: 'xfa',
+          id: message.id,
+          kind: document.xfa_kind(),
+          packets: document.xfa_packets(),
+          values: document.xfa_values(),
+          pageCount: document.xfa_page_count(),
+        });
+        break;
+      }
+      case 'xfa-packet': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const xml = typeof document.xfa_packet === 'function' ? document.xfa_packet(message.name) : null;
+        self.postMessage({ type: 'xfa-packet', id: message.id, name: message.name, xml });
+        break;
+      }
+      case 'annotate-spec': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.annotate_spec(message.spec, !!message.incremental);
+        // Keep the editing handle on the EDITED bytes: the next spec must
+        // apply on top of this one.  The viewer is not reopened (it keeps its
+        // pages, scroll position and text layers) — it only re-requests the
+        // annotations of the touched pages.
+        try {
+          document.free();
+        } catch {
+          // already released
+        }
+        documents.set(message.id, TorcularDocument.open_for_editing(bytes.slice()));
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }
+      case 'redact': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const result = document.apply_redactions(
+          message.regions || [],
+          !!message.fromAnnotations,
+          message.incremental !== false,
+        );
+        self.postMessage(
+          { type: 'saved', id: message.id, bytes: result.bytes, report: result.report },
+          [result.bytes.buffer],
+        );
+        break;
+      }
+      case 'xfdf-out': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        self.postMessage({
+          type: 'xfdf',
+          id: message.id,
+          xml: document.export_xfdf(),
+        });
+        break;
+      }
+      case 'xfdf-in': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.import_xfdf(message.xml);
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }
+      case 'highlight': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.add_highlight(
+          message.page,
+          message.rects || [],
+          message.contents ?? null,
+          !!message.incremental,
+        );
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }
+      case 'ink': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.add_ink(
+          message.page,
+          message.strokes || [],
+          message.color || [],
+          message.borderWidth ?? 1.5,
+          !!message.incremental,
+        );
+        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        break;
+      }
+      case 'freetext': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes = document.add_free_text(
+          message.page,
+          message.rect || [],
+          message.text ?? '',
+          message.fontSize ?? 12,
           !!message.incremental,
         );
         self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);

@@ -29,6 +29,12 @@ export interface Rect {
   bottom: number;
 }
 
+/** Flat display-space quad `[left, top, width, height]` in PDF points, top-left origin. */
+export type DisplayQuad = [number, number, number, number];
+
+/** A display-space point `[x, y]` in PDF points, top-left origin. */
+export type DisplayPoint = [number, number];
+
 /** Raster size `[width, height]` at the requested DPI. */
 export type PixelSize = Uint32Array;
 
@@ -53,6 +59,8 @@ export interface SearchHit {
   height: number;
   matchStart: number;
   matchLength: number;
+  /** Char offsets of the hit in the page's logical character stream. */
+  charIndices?: number[];
 }
 
 /** A text line for a DOM selection layer, in display-space points. */
@@ -70,8 +78,102 @@ export interface TextLine {
   rtl: boolean;
 }
 
+/**
+ * One bidi span of a `TextItem`: text, origin, advance, the owning line and
+ * its character range in that line (`spanStart`..`spanEnd`).
+ */
+export interface TextItemSpan {
+  text: string;
+  originX: number;
+  originY: number;
+  advanceX: number;
+  advanceY: number;
+  angle: number;
+  fontSize: number;
+  rtl: boolean;
+  vertical: boolean;
+  line: number;
+  spanStart: number;
+  spanEnd: number;
+  /** Present on the first span of a line. */
+  lineText?: string;
+  /** Present on the last span of a line. */
+  eol?: boolean;
+}
+
+/**
+ * Item-level text layer entry (display-space points, origin top-left):
+ * one shaped text item with its full matrix, so slanted/sheared text keeps
+ * its angle and vertical runs stay vertical.
+ */
+export interface TextItem {
+  text: string;
+  originX: number;
+  originY: number;
+  advanceX: number;
+  advanceY: number;
+  angle: number;
+  fontSize: number;
+  fontName: string;
+  vertical: boolean;
+  rtl: boolean;
+  textObject: number;
+  showObject: number;
+  glyphStart: number;
+  glyphLen: number;
+  line: number;
+  column: number;
+  eol: boolean;
+  /** Present on the first item of a line. */
+  lineText?: string;
+  /** Ordered bidi spans; present when the item has line spans. */
+  spans?: TextItemSpan[];
+  /** Marked-content id when the text is tagged. */
+  mcid?: number;
+}
+
+/** One signature field with its verification outcome. */
+export interface SignatureInfo {
+  name: string;
+  signed: boolean;
+  coversDocument: boolean;
+  byteRange: number[];
+  subFilter?: string;
+  filter?: string;
+  signerName?: string;
+  signingTime?: string;
+  reason?: string;
+  location?: string;
+  contactInfo?: string;
+  contentsLength: number;
+  verified: boolean;
+  status: string;
+  error?: string;
+  signerSubject?: string;
+  signerIssuer?: string;
+  digestAlgorithm?: string;
+  signedAttributes: boolean;
+  trusted: boolean;
+  trustError?: string;
+  signerSha256?: string;
+}
+
+/** One XFA packet (`template`, `datasets`, `config`, 鈥?; `bytes` is XML length. */
+export interface XfaPacket {
+  name: string;
+  bytes: number;
+}
+
+/** A static dataset leaf (`form1.address.city`). */
+export interface XfaValue {
+  path: string;
+  value: string;
+}
+
 /** An annotation as data (appearance streams already painted by `render_tile`). */
 export interface Annotation {
+  /** Object id `[object, generation]`; null for an inline dictionary. */
+  id: [number, number] | null;
   page: number;
   subtype: string;
   rect: Rect;
@@ -171,6 +273,82 @@ export interface FormAssignment {
   value: string;
 }
 
+/** Annotation subtypes `add_markup` can create. */
+export type MarkupSubtype =
+  | 'highlight'
+  | 'underline'
+  | 'strikeout'
+  | 'squiggly'
+  | 'square'
+  | 'circle'
+  | 'line'
+  | 'polygon'
+  | 'polyline';
+/** What a destructive edit did.  `savedIncrementally` is false when the
+ * writer had to rewrite the file (redaction removes objects). */
+/** Canonical content manifest for the opened file. */
+export interface Manifest {
+  fileSha256: string;
+  rootSha256: string;
+  version: string;
+  bytes: number;
+  pages: { index: number; contentSha256: string }[];
+}
+
+/** One accessibility node (a structure element or its content). */
+export interface A11yNode {
+  role: string;
+  alt: string | null;
+  actualText: string | null;
+  title: string | null;
+  lang: string | null;
+  page: number | null;
+  mcid: number | null;
+  kids: A11yNode[];
+}
+
+/** Accessibility report over the structure tree. */
+export interface A11yReport {
+  language: string | null;
+  figuresWithoutAlt: number;
+  nodes: A11yNode[];
+}
+
+/** One image XObject; `pixels` is RGBA8 when the codec could decode it. */
+export interface ExtractedImage {
+  page: number;
+  name: string;
+  width: number;
+  height: number;
+  bpc: number;
+  colourSpace: string;
+  filter: string | null;
+  isMask: boolean;
+  pixels?: Uint8Array;
+}
+
+export interface EditReport {
+  pagesTouched: number;
+  operationsRemoved: number;
+  annotationsRemoved: number;
+  objectsRemoved: number;
+  savedIncrementally: boolean;
+}
+
+/** A redaction region: `[page, left, bottom, right, top]` in PDF user space. */
+export type RedactionRegion = [number, number, number, number, number];
+
+/** Partial `/Info` update; unknown keys are ignored. */
+export interface MetadataEdit {
+  title?: string;
+  author?: string;
+  subject?: string;
+  keywords?: string;
+  creator?: string;
+  producer?: string;
+  creationDate?: string;
+  modDate?: string;
+}
 /** Document metadata. */
 export interface MetadataInfo {
   title: string | null;
@@ -284,6 +462,17 @@ export class PdfLoader {
   /** Missing byte ranges as `[[start, length], …]`, for diagnostics. */
   missing_ranges(): MissingRange[];
   /**
+   * Ranges the viewer should fetch first; identical to missingRanges when
+   * the file carries no linearization hints.  Each entry is a half-open
+   * `[start, end]` number pair, at most `count` of them.
+   */
+  priority_ranges(count: number): [number, number][];
+  /**
+   * Whether the bytes received so far parse as a linearized PDF with a
+   * decodable, non-empty first-page hint table.
+   */
+  has_linearization_hints(): boolean;
+  /**
    * Declares the final file size.  Without it a prefix alone looks
    * complete: the loader cannot know that trailing bytes exist.
    */
@@ -305,6 +494,12 @@ export class PdfLoader {
    * resolved from the held bytes on demand.
    */
   finish_lazy(): TorcularDocument;
+  /** Verifies the held file's signatures under the default (no-trust) policy. */
+  verify_signatures(): SignatureInfo[];
+  /** Verifies with a host pin list of signer SHA-256 fingerprints. */
+  verify_signatures_with_trust(fingerprints: string[]): SignatureInfo[];
+  /** Verifies with a host-supplied PEM root bundle. */
+  verify_signatures_with_trust_pem(pem: string): SignatureInfo[];
 }
 
 /**
@@ -312,6 +507,24 @@ export class PdfLoader {
  * re-parsing the file and without re-rasterising an unchanged page.
  */
 export class TorcularDocument {
+  /** Canonical manifest: file hash, per-page content hashes, root hash. */
+  manifest(): Manifest;
+
+  /** Accessibility report over the structure tree; null when untagged. */
+  a11y_report(): A11yReport | null;
+
+  /** Image XObjects on a page, decoded to RGBA8 through the one codec path. */
+  page_images(page: number): ExtractedImage[];
+
+  /** Signs with a PEM key + certificate (PAdES-Basic); returns the saved PDF. */
+  sign(
+    key_pem: string,
+    cert_pem: string,
+    reason: string | null,
+    location: string | null,
+    field: string | null,
+  ): Uint8Array;
+
   /**
    * Parses the PDF once and keeps it for later tile renders (read-only).
    */
@@ -384,6 +597,31 @@ export class TorcularDocument {
 
   /** Number of pages in the document. */
   page_count(): number;
+  /**
+   * Extracts the 1-based pages in `spec` (e.g. `"1-3,7"`) into a new PDF
+   * and returns its bytes.
+   */
+  extractPages(spec: string): Uint8Array;
+  /**
+   * Merges `other` after this document into a new PDF and returns its
+   * bytes.  `other` is parsed with an empty password.
+   */
+  mergeWith(other: Uint8Array): Uint8Array;
+  /**
+   * Removes the 1-based pages in `spec` (e.g. `"4"` or `"1-3,7"`) and
+   * returns the edited PDF bytes.  This handle is unchanged.
+   */
+  removePages(spec: string): Uint8Array;
+  /**
+   * Adds `deg` (a multiple of 90) to the 1-based page's `/Rotate` and
+   * returns the edited PDF bytes.  This handle is unchanged.
+   */
+  rotatePage(page: number, deg: number): Uint8Array;
+  /**
+   * Moves the 1-based `from` page so it starts at `to` and returns the
+   * edited PDF bytes.  This handle is unchanged.
+   */
+  movePage(from: number, to: number): Uint8Array;
   /** Raster size `[width, height]` of a page (1-based) at `dpi`. */
   page_size(page: number, dpi: number): PixelSize;
   /**
@@ -435,7 +673,12 @@ export class TorcularDocument {
    * layer of a scanned document.
    */
   page_text_runs(page: number): TextLine[];
-
+  /**
+   * Item-level text layer: one shaped `TextItem` per paint-order text item
+   * (display-space points, origin top-left, `/Rotate` applied) with line
+   * metadata and its ordered bidi `spans`.
+   */
+  page_text_items(page: number): TextItem[];
   /**
    * Case-insensitive text search.  One `SearchHit` per matching text line
    * (display-space points).  Pass `page` to search one page; without it
@@ -461,7 +704,7 @@ export class TorcularDocument {
   page_labels(): PageLabel[];
   /** Embedded files (`/EmbeddedFiles`): metadata only, no payload bytes. */
   attachments(): AttachmentInfo[];
-  /** Document metadata. */
+/** Document metadata. */
   metadata(): MetadataInfo;
   /** Tagged-PDF structure tree, when present. */
   structure(): StructureTree | null;
@@ -489,6 +732,120 @@ export class TorcularDocument {
   save_with_form_values(
     assignments: FormAssignment[],
     flatten: boolean,
+    incremental: boolean,
+  ): Uint8Array;
+  /**
+   * Serialises the current AcroForm field values as XFDF (the XML form of
+   * an AcroForm value set).  Fields without a value are omitted; read-only
+   * fields are kept.  Uses the same field pass as `form_fields()`, so the
+   * JS view and the XML cannot drift.  Does not require editing mode.
+   */
+  /**
+   * Updates `/Info` and, when `sync_xmp` is set, regenerates the XMP packet so
+   * the two agree.  Returns the saved PDF; requires an editing open.
+   */
+  /**
+   * Adds a standard markup or geometry annotation by name.  `rects` are
+   * display-space `[left, top, width, height]` quads; markup subtypes turn
+   * them into `/QuadPoints`, the rest use their bounding box.
+   */
+  /**
+   * Applies an annotation spec (creations, edits, deletes) and returns the
+   * saved bytes.  Schema: `torcular_write::annot_spec` (`annotations`,
+   * `edits` with an `id` pair, `deletes`).
+   */
+  annotate_spec(spec: string, incremental?: boolean): Uint8Array;
+  /** One [a, b, c, d, e, f] display->user matrix per page (ux = a*dx + b*dy + e). */
+  page_display_to_user_matrices(): number[][];
+  /**
+   * XFA reading API (available when the crate is built with the `xfa`
+   * feature).  Dynamic XFA scripts are not executed in wasm; run them in the
+   * host realm through `set_js_provider`.
+   */
+  xfa_kind(): 'static' | 'dynamic' | 'unknown' | null;
+  xfa_packet_names(): string[];
+  xfa_packets(): XfaPacket[];
+  xfa_packet(name: string): string | null;
+  xfa_values(): XfaValue[];
+  xfa_page_count(): number | null;
+
+  add_markup(
+    page: number,
+    subtype: MarkupSubtype,
+    rects: DisplayQuad[],
+    color: [number, number, number],
+    opacity: number,
+    contents: string | null,
+    incremental: boolean,
+  ): Uint8Array;
+  set_metadata(edits: MetadataEdit, sync_xmp: boolean, incremental: boolean): Uint8Array;
+
+  /**
+   * Applies redaction destructively.  `regions` are user-space rows; with
+   * `from_annotations` the document's `/Redact` marks are used instead.
+   */
+  apply_redactions(
+    regions: RedactionRegion[],
+    from_annotations: boolean,
+    incremental: boolean,
+  ): { bytes: Uint8Array; report: EditReport };
+  export_xfdf(): string;
+  /**
+   * Parses an XFDF field set, applies its values, and returns the saved
+   * PDF bytes.  Unknown field names are ignored; malformed XML throws.
+   * The document must be opened for editing (`open_for_editing` or
+   * `open_for_editing_with_password`) — the same requirement as
+   * `save_with_form_values`.  The save appends an incremental revision
+   * where the source allows it.
+   */
+  import_xfdf(xml: string): Uint8Array;
+  /**
+   * Adds a `/Highlight` annotation and returns the saved PDF bytes.
+   *
+   * `rects` are flat `[left, top, width, height]` quads in display-space
+   * points (top-left origin, page `/Rotate` applied) — the same space
+   * `links()`, `annotations()` and the text layer use.  `contents` is
+   * optional note text.  The result is the complete saved PDF (an
+   * incremental revision when `incremental` is true and the source allows
+   * it, otherwise a full rewrite).  Requires editing mode
+   * (`open_for_editing`); this handle is unchanged.
+   */
+  add_highlight(
+    page: number,
+    rects: DisplayQuad[],
+    contents: string | null,
+    incremental: boolean,
+  ): Uint8Array;
+  /**
+   * Adds an `/Ink` annotation and returns the saved PDF bytes.
+   *
+   * `strokes` is an array of strokes, each an array of `[x, y]` points in
+   * display-space points (top-left origin, page `/Rotate` applied);
+   * `color` is `[r, g, b]` in 0..1.  The result is the complete saved PDF
+   * (incremental when `incremental` is true and possible, otherwise full).
+   * Requires editing mode (`open_for_editing`); this handle is unchanged.
+   */
+  add_ink(
+    page: number,
+    strokes: DisplayPoint[][],
+    color: [number, number, number],
+    border_width: number,
+    incremental: boolean,
+  ): Uint8Array;
+  /**
+   * Adds a `/FreeText` annotation and returns the saved PDF bytes.
+   *
+   * `rect` is a flat `[left, top, width, height]` quad in display-space
+   * points (top-left origin, page `/Rotate` applied).  The result is the
+   * complete saved PDF (incremental when `incremental` is true and possible,
+   * otherwise full).  Requires editing mode (`open_for_editing`); this
+   * handle is unchanged.
+   */
+  add_free_text(
+    page: number,
+    rect: DisplayQuad,
+    text: string,
+    font_size: number,
     incremental: boolean,
   ): Uint8Array;
   /**
@@ -544,6 +901,18 @@ export function render_page_to_canvas(
   dpi: number,
   canvas: HTMLCanvasElement,
 ): void;
+
+/** Verifies the signatures of raw PDF bytes under the default (no-trust) policy. */
+export function verify_signatures(bytes: Uint8Array): SignatureInfo[];
+
+/** Like `verify_signatures`, with a host pin list of signer SHA-256 fingerprints. */
+export function verify_signatures_with_trust(
+  bytes: Uint8Array,
+  fingerprints: string[],
+): SignatureInfo[];
+
+/** Like `verify_signatures`, verifying the chain against a PEM root bundle. */
+export function verify_signatures_with_trust_pem(bytes: Uint8Array, pem: string): SignatureInfo[];
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 export type InitOutput = { memory: WebAssembly.Memory };
