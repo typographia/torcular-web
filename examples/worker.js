@@ -240,7 +240,7 @@ function planBands(height, viewport) {
         { y: first.y + PROGRESSIVE_FIRST_BAND_PX, h: first.h - PROGRESSIVE_FIRST_BAND_PX },
       );
     }
-    return bands;
+    return coalesceBands(bands);
   }
   const top = Math.max(0, Math.min(height, Math.round(viewport.top * height)));
   const bottom = Math.max(top, Math.min(height, Math.round(viewport.bottom * height)));
@@ -282,7 +282,25 @@ function planBands(height, viewport) {
     return 0;
   };
   rest.sort((a, b) => distance(a) - distance(b) || a.y - b.y);
-  return visible.concat(rest);
+  return coalesceBands(visible.concat(rest));
+}
+
+// After the small first band, merge consecutive bands up to 192 px.  Each
+// wasm renderRegion call re-walks the display list once; fewer, larger later
+// bands cut that overhead while the first pixels still arrive early.
+function coalesceBands(bands) {
+  if (bands.length <= 1) return bands;
+  const out = [bands[0]];
+  for (let index = 1; index < bands.length; index += 1) {
+    const band = bands[index];
+    const last = out.length > 1 ? out[out.length - 1] : null;
+    if (last && last.y + last.h === band.y && last.h + band.h <= PROGRESSIVE_BAND_PX * 2) {
+      last.h += band.h;
+    } else {
+      out.push({ ...band });
+    }
+  }
+  return out;
 }
 
 function canRenderWholePage(width, height) {
