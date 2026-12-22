@@ -171,6 +171,16 @@ impl TorcularDocument {
             "rasterBytes",
             &JsValue::from_f64(self.raster.as_ref().map_or(0, |raster| raster.rgba.len()) as f64),
         );
+        set_property(
+            &object,
+            "fontEntries",
+            &JsValue::from_f64(self.font_cache.entries() as f64),
+        );
+        set_property(
+            &object,
+            "fontBytes",
+            &JsValue::from_f64(self.font_cache.bytes() as f64),
+        );
         object.into()
     }
 

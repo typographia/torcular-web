@@ -428,6 +428,9 @@ export interface CacheStats {
   textMaxPages: number;
   textMaxBytes: number;
   imageCacheBudget: number;
+  rasterBytes: number;
+  fontEntries: number;
+  fontBytes: number;
 }
 
 /** Result of a `calculate`/`format` field action. */
@@ -656,6 +659,28 @@ export class TorcularDocument {
     tx: number,
     ty: number,
     tile: number,
+    maxMs: number,
+  ): Uint8Array;
+  /**
+   * Rasterises an arbitrary device-pixel region of the page without
+   * populating the full-page raster cache (used for progressive bands).
+   */
+  renderRegion(
+    page: number,
+    dpi: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+  ): Uint8Array;
+  /** `renderRegion` with a wall-clock deadline. */
+  renderRegionWithDeadline(
+    page: number,
+    dpi: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
     maxMs: number,
   ): Uint8Array;
   /** Number of page display lists built (not tile blits). */

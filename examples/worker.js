@@ -567,6 +567,18 @@ async function pickSurface(canvas, requested) {
   return gl;
 }
 async function renderTiles(id, document, message) {
+  const deadlineMs =
+    Number.isFinite(message.deadlineMs) && message.deadlineMs > 0
+      ? message.deadlineMs
+      : 30000;
+  const renderRegion = (page, dpi, x, y, width, height) =>
+    typeof document.renderRegionWithDeadline === 'function'
+      ? document.renderRegionWithDeadline(page, dpi, x, y, width, height, deadlineMs)
+      : document.renderRegion(page, dpi, x, y, width, height);
+  const renderTile = (page, dpi, tx, ty, tile) =>
+    typeof document.renderTileWithDeadline === 'function'
+      ? document.renderTileWithDeadline(page, dpi, tx, ty, tile, deadlineMs)
+      : document.render_tile(page, dpi, tx, ty, tile);
   const key = `${id}:${message.page}`;
   if (message.canvas) {
     canvases.set(key, message.canvas);
@@ -620,7 +632,7 @@ async function renderTiles(id, document, message) {
         const previewDpi = message.dpi * 0.25;
         const [previewWidth, previewHeight] = document.page_size(message.page, previewDpi);
         if (previewWidth > 0 && previewHeight > 0) {
-          const preview = document.renderRegion(
+          const preview = renderRegion(
             message.page,
             previewDpi,
             0,
@@ -650,7 +662,7 @@ async function renderTiles(id, document, message) {
           cancel();
           return;
         }
-        const pixels = document.renderRegion(
+        const pixels = renderRegion(
           message.page,
           message.dpi,
           0,
@@ -663,7 +675,7 @@ async function renderTiles(id, document, message) {
         self.postMessage({ type: 'progress', id, done, total });
       }
     } else {
-      const pixels = document.render_tile(message.page, message.dpi, 0, 0, MAX_TILE);
+      const pixels = renderTile(message.page, message.dpi, 0, 0, MAX_TILE);
       if (cancelled.has(key)) {
         cancel();
         return;
@@ -703,7 +715,7 @@ async function renderTiles(id, document, message) {
         cancel();
         return;
       }
-      const pixels = document.render_tile(message.page, message.dpi, tx, ty, tile);
+      const pixels = renderTile(message.page, message.dpi, tx, ty, tile);
       const tw = Math.min(tile, width - tx * tile);
       const th = Math.min(tile, height - ty * tile);
       uploadBlock(

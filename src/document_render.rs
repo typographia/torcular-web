@@ -98,8 +98,8 @@ impl TorcularDocument {
 
     fn prepare_page_impl(&mut self, page: u32) -> Result<u32, String> {
         let info = self.page_info(page)?.clone();
-        let display = self.display_for_page(&info)?;
-        Ok(display.estimated_bytes().min(u32::MAX as usize) as u32)
+        let (_, bytes) = self.display_for_page(&info)?;
+        Ok(bytes.min(u32::MAX as usize) as u32)
     }
 
     /// Rasterises the tile at column `tx`, row `ty` (tile size `tile`
@@ -139,6 +139,32 @@ impl TorcularDocument {
     ) -> Result<Vec<u8>, JsValue> {
         self.render_region_impl(page, dpi, x, y, width, height)
             .map_err(js_error)
+    }
+
+    /// [`render_region`](Self::render_region) with a wall-clock deadline.
+    ///
+    /// The worker uses this for progressive bands and previews so a
+    /// pathological page cannot pin the single worker thread forever; the
+    /// call returns a cancellation error once `max_ms` elapses.
+    #[wasm_bindgen(js_name = renderRegionWithDeadline)]
+    pub fn render_region_with_deadline(
+        &mut self,
+        page: u32,
+        dpi: f32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        max_ms: f64,
+    ) -> Result<Vec<u8>, JsValue> {
+        if !max_ms.is_finite() || max_ms <= 0.0 {
+            return Err(js_error("max_ms must be a positive finite number"));
+        }
+        let deadline = Instant::now() + Duration::from_secs_f64(max_ms / 1000.0);
+        with_render_deadline(Some(deadline), || {
+            self.render_region_impl(page, dpi, x, y, width, height)
+        })
+        .map_err(js_error)
     }
 
     /// [`render_tile`](Self::render_tile) with a wall-clock deadline.
@@ -197,7 +223,7 @@ impl TorcularDocument {
                 "region ({x},{y},{width},{height}) outside the {page_width}x{page_height} page"
             ));
         }
-        let display = self.display_for_page(&info)?;
+        let (display, _) = self.display_for_page(&info)?;
         let pixmap =
             render_tile(&display, &viewport, x, y, width, height).map_err(|error| error.message)?;
         Ok(opaque_rgba_owned(pixmap))
@@ -269,14 +295,15 @@ impl TorcularDocument {
     /// The parsed display list for `info`, from the cache or freshly built.
     /// Evicts whole pages (and their decoded images) to respect the display
     /// budget.
-    fn display_for_page(&mut self, info: &PageInfo) -> Result<Arc<DisplayList>, String> {
+    fn display_for_page(&mut self, info: &PageInfo) -> Result<(Arc<DisplayList>, usize), String> {
         if let Some(position) = self.cache.iter().position(|cache| cache.page == info.index) {
             // Touch the entry so eviction always drops the least recently
             // rendered page.
             let entry = self.cache.remove(position);
             let display = entry.display.clone();
+            let bytes = entry.bytes;
             self.cache.push(entry);
-            return Ok(display);
+            return Ok((display, bytes));
         }
         let display = Arc::new(self.page_display_list(info)?);
         let bytes = display.estimated_bytes();
@@ -307,7 +334,7 @@ impl TorcularDocument {
         self.renders += 1;
         let slot = (info.index - 1) as usize;
         self.versions[slot] = self.versions[slot].wrapping_add(1);
-        Ok(display)
+        Ok((display, bytes))
     }
 
     /// Rasterises one tile; shared by the wasm surface and tests.
@@ -338,7 +365,7 @@ impl TorcularDocument {
             return Err(format!("tile ({tx},{ty}) outside the {cols}x{rows} grid"));
         }
 
-        let display = self.display_for_page(&info)?;
+        let (display, _) = self.display_for_page(&info)?;
 
         let x0 = tx * tile;
         let y0 = ty * tile;
@@ -350,12 +377,25 @@ impl TorcularDocument {
         // are 3x slower when tiled).  Large pages rasterise only the tile, so
         // the allocation is bounded by the tile size, not the page size.
         let full_bytes = width as usize * height as usize * 4;
+        let full_tile = x0 == 0 && y0 == 0 && tw == width && th == height;
         if full_bytes <= FULL_RASTER_BUDGET {
+            // A single whole-page tile does not need a retained copy: a reader
+            // paints the canvas from the returned buffer and keeps the parsed
+            // display list for its next zoom.  Keep the full-page raster only
+            // for the tiled path, where re-walking the page per tile is the
+            // expensive part.
+            if full_tile {
+                let pixmap = render(&display, &viewport).map_err(|error| error.message)?;
+                return Ok(opaque_rgba_owned(pixmap));
+            }
             let fresh = !matches!(
                 &self.raster,
                 Some(raster) if raster.page == info.index && raster.dpi == dpi
             );
             if fresh {
+                // Release the stale page-sized raster before allocating the
+                // new one instead of holding both during the render.
+                self.raster = None;
                 let pixmap = render(&display, &viewport).map_err(|error| error.message)?;
                 self.raster = Some(RasterCache {
                     page: info.index,
