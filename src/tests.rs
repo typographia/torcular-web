@@ -1107,9 +1107,14 @@
         assert_eq!(pixels.len(), width as usize * height as usize * 4);
         assert!(document.cache.is_empty());
         assert!(!document.raster_cached());
-        // A following page render still builds its own cache.
+        // The thumbnail's parse is retained separately for the full render.
+        assert_eq!(document.preview_cache.len(), 1);
+        let renders = document.render_count();
         document.render_tile_impl(1, 72.0, 0, 0, 256).unwrap();
         assert!(document.raster_cached());
+        assert_eq!(document.render_count(), renders + 1);
+        assert!(document.preview_cache.is_empty());
+        assert_eq!(document.cache.len(), 1);
     }
 
     #[test]

@@ -54,10 +54,12 @@ impl TorcularDocument {
         let base_width = base.pixel_width().max(1);
         let dpi = 72.0 * max_width as f32 / base_width as f32;
         let [width, height] = self.page_size_impl(page, dpi)?;
-        // Thumbnails must not populate the page display-list/raster caches:
-        // the next real page render would evict them, and keeping a decoded
-        // full-resolution image per thumbnail defeats the bounded working set.
-        let display = self.page_display_list(&info)?;
+        // Thumbnails must not populate the active page display-list/raster
+        // caches: the next real page render would evict them.  They do keep a
+        // separate bounded preview display-list cache, because the parse has
+        // already happened and a later full-page render can reuse it.
+        let display = Arc::new(self.page_display_list(&info)?);
+        self.cache_preview_display(info.index, display.clone(), display.estimated_bytes());
         let viewport = Viewport::from_page_box(&info.page_box, dpi);
         // Bypass the decoded-image cache: a sidebar sweep of 500 thumbnails
         // would otherwise evict the page-render working set with
@@ -117,6 +119,30 @@ impl TorcularDocument {
             &js_sys::Uint8Array::from(pixels.as_slice()),
         );
         Ok(object.into())
+    }
+
+    fn cache_preview_display(&mut self, page: u32, display: Arc<DisplayList>, bytes: usize) {
+        if bytes > PREVIEW_DISPLAY_CACHE_BUDGET {
+            return;
+        }
+        self.preview_cache.retain(|entry| entry.page != page);
+        while !self.preview_cache.is_empty()
+            && (self.preview_cache.len() >= PREVIEW_DISPLAY_CACHE_PAGES
+                || self
+                    .preview_cache
+                    .iter()
+                    .map(|entry| entry.bytes)
+                    .sum::<usize>()
+                    .saturating_add(bytes)
+                    > PREVIEW_DISPLAY_CACHE_BUDGET)
+        {
+            self.preview_cache.remove(0);
+        }
+        self.preview_cache.push(DisplayCache {
+            page,
+            display,
+            bytes,
+        });
     }
 
     /// Number of page display lists built (not tile blits).
@@ -299,6 +325,7 @@ impl TorcularDocument {
         self.versions[(page_index - 1) as usize] =
             self.versions[(page_index - 1) as usize].wrapping_add(1);
         self.cache.retain(|cache| cache.page != page_index);
+        self.preview_cache.retain(|cache| cache.page != page_index);
         if self
             .raster
             .as_ref()
@@ -316,6 +343,7 @@ impl TorcularDocument {
     pub(crate) fn forget_page_impl(&mut self, page: u32) -> Result<(), String> {
         let page_index = self.page_info(page)?.index;
         self.cache.retain(|cache| cache.page != page_index);
+        self.preview_cache.retain(|cache| cache.page != page_index);
         if self
             .raster
             .as_ref()
@@ -342,6 +370,31 @@ impl TorcularDocument {
             let display = entry.display.clone();
             let bytes = entry.bytes;
             self.cache.push(entry);
+            return Ok((display, bytes));
+        }
+        if let Some(position) = self
+            .preview_cache
+            .iter()
+            .position(|cache| cache.page == info.index)
+        {
+            let entry = self.preview_cache.remove(position);
+            let display = entry.display.clone();
+            let bytes = entry.bytes;
+            while !self.cache.is_empty()
+                && (self.cache.len() >= self.display_max_pages
+                    || self.cache.iter().map(|entry| entry.bytes).sum::<usize>() + bytes
+                        > self.display_max_bytes)
+            {
+                self.cache.remove(0);
+            }
+            self.cache.push(DisplayCache {
+                page: info.index,
+                display: display.clone(),
+                bytes,
+            });
+            self.renders += 1;
+            let slot = (info.index - 1) as usize;
+            self.versions[slot] = self.versions[slot].wrapping_add(1);
             return Ok((display, bytes));
         }
         let display = Arc::new(self.page_display_list(info)?);

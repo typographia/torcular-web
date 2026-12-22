@@ -443,6 +443,9 @@ export interface CacheStats {
   windowBytes: number;
   displayPages: number;
   displayBytes: number;
+  /** Display lists first parsed by thumbnail rendering and retained for full renders. */
+  previewDisplayPages: number;
+  previewDisplayBytes: number;
   imageCacheBytes: number;
   textPages: number;
   textBytes: number;

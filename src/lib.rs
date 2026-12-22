@@ -56,6 +56,10 @@ pub struct TorcularDocument {
     pub(crate) pages: Vec<PageInfo>,
     /// Parsed pages, least-recently-used first.
     pub(crate) cache: Vec<DisplayCache>,
+    /// Display lists first built by thumbnail rendering, retained for a later
+    /// full-page render.  Separate from `cache` so a thumbnail sweep cannot
+    /// evict the active reading window.
+    pub(crate) preview_cache: Vec<DisplayCache>,
     /// JS-configurable display cache limits (defaults: 4 pages, 48 MB).
     pub(crate) display_max_pages: usize,
     pub(crate) display_max_bytes: usize,

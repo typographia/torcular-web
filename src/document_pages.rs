@@ -85,6 +85,7 @@ impl TorcularDocument {
             source,
             pages: info.pages,
             cache: Vec::new(),
+            preview_cache: Vec::new(),
             display_max_pages: DISPLAY_CACHE_PAGES,
             display_max_bytes: DISPLAY_CACHE_BUDGET,
             raster: None,

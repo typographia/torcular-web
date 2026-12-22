@@ -19,6 +19,13 @@ pub(crate) const DISPLAY_CACHE_PAGES: usize = 4;
 /// the cache at a bounded working set even when individual pages are large.
 pub(crate) const DISPLAY_CACHE_BUDGET: usize = 48 * 1024 * 1024;
 
+/// Thumbnail parsing already builds a page display list.  Keep a bounded
+/// secondary cache for those lists so a later full-page render can reuse the
+/// parse instead of rebuilding it.  This cache is separate from the four-page
+/// render cache, so a thumbnail sweep cannot evict the current reading window.
+pub(crate) const PREVIEW_DISPLAY_CACHE_PAGES: usize = 256;
+pub(crate) const PREVIEW_DISPLAY_CACHE_BUDGET: usize = 64 * 1024 * 1024;
+
 /// A full-page raster kept for pages small enough to afford one.  Large
 /// pages (high dpi, poster sizes) bypass it and rasterise tile by tile, so
 /// the working set stays bounded.

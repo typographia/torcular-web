@@ -127,6 +127,21 @@ impl TorcularDocument {
         );
         set_property(
             &object,
+            "previewDisplayPages",
+            &JsValue::from_f64(self.preview_cache.len() as f64),
+        );
+        set_property(
+            &object,
+            "previewDisplayBytes",
+            &JsValue::from_f64(
+                self.preview_cache
+                    .iter()
+                    .map(|entry| entry.bytes)
+                    .sum::<usize>() as f64,
+            ),
+        );
+        set_property(
+            &object,
             "imageCacheBytes",
             &JsValue::from_f64(torcular_render::image_cache_bytes() as f64),
         );
@@ -245,7 +260,10 @@ impl TorcularDocument {
 
     pub(crate) fn clear_cache_impl(&mut self, kind: &str) -> Result<(), String> {
         match kind {
-            "display" => self.cache.clear(),
+            "display" => {
+                self.cache.clear();
+                self.preview_cache.clear();
+            }
             "raster" => self.raster = None,
             "images" => {
                 self.image_cache.clear();
@@ -257,6 +275,7 @@ impl TorcularDocument {
             }
             "all" => {
                 self.cache.clear();
+                self.preview_cache.clear();
                 self.raster = None;
                 self.image_cache.clear();
                 self.font_cache = FontCache::new();
@@ -282,6 +301,7 @@ impl TorcularDocument {
             source: None,
             pages: info.pages,
             cache: Vec::new(),
+            preview_cache: Vec::new(),
             display_max_pages: DISPLAY_CACHE_PAGES,
             display_max_bytes: DISPLAY_CACHE_BUDGET,
             raster: None,
