@@ -140,7 +140,7 @@ pub use document_text::*;
 pub use geometry::*;
 pub use loader::*;
 pub use page_api::*;
-pub use ps_vm_debug::{TorcularPageSnapshotCache, TorcularPsVm};
+pub use ps_vm_debug::TorcularPsVm;
 pub use signatures::*;
 pub use text_types::*;
 pub use util::*;

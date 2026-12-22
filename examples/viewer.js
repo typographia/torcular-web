@@ -8,6 +8,14 @@
 
 import { buildTextLayer } from './text-layer.js';
 import { createCacheProvider } from './cache-provider.js';
+import {
+  getCachedPageContent,
+  getCachedPageSnapshot,
+  pageContentCacheKey,
+  pageSnapshotCacheKey,
+  putCachedPageContent,
+  putCachedPageSnapshot,
+} from './ps-page-cache.js';
 
 const ZOOM_STEP = 1.25;
 const MIN_ZOOM = 0.25;
@@ -1818,6 +1826,35 @@ window.torcularViewer = {
   setCacheProvider,
   getCacheProvider: () => state.cacheProvider,
   cache: cacheApi,
+  // Page content/snapshot helpers over the same unified CacheProvider.
+  pageContentCache: {
+    contentKey: (page, side = 'original') =>
+      pageContentCacheKey(state.sourceKey, side, page),
+    snapshotKey: (page, side = 'original') =>
+      pageSnapshotCacheKey(state.sourceKey, side, page),
+    getContent: (page, side = 'original') =>
+      getCachedPageContent(
+        state.cacheProvider,
+        pageContentCacheKey(state.sourceKey, side, page),
+      ),
+    putContent: (page, bytes, side = 'original') =>
+      putCachedPageContent(
+        state.cacheProvider,
+        pageContentCacheKey(state.sourceKey, side, page),
+        bytes,
+      ),
+    getSnapshot: (page, side = 'original') =>
+      getCachedPageSnapshot(
+        state.cacheProvider,
+        pageSnapshotCacheKey(state.sourceKey, side, page),
+      ),
+    putSnapshot: (page, bytes, side = 'original') =>
+      putCachedPageSnapshot(
+        state.cacheProvider,
+        pageSnapshotCacheKey(state.sourceKey, side, page),
+        bytes,
+      ),
+  },
   stats: () => window.torcularStats(),
   resources: () => window.torcularStats(),
   goToPage: (page) => scrollToPage(page),

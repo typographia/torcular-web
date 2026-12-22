@@ -2,6 +2,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { MemoryCacheProvider } from '../examples/cache-provider.js';
+import {
+  PAGE_CONTENT_PREFIX,
+  PAGE_SNAPSHOT_PREFIX,
+  getCachedPageContent,
+  getCachedPageSnapshot,
+  pageContentCacheKey,
+  pageSnapshotCacheKey,
+  putCachedPageContent,
+  putCachedPageSnapshot,
+} from '../examples/ps-page-cache.js';
 
 test('flat K/V supports batch reads and prefix-scoped diagnostics', async () => {
   const cache = new MemoryCacheProvider();
@@ -64,4 +74,29 @@ test('a provider without getMany can still be adapted by the viewer', async () =
   };
   const batch = await Promise.all(['a', 'missing', 'b'].map((key) => provider.get(key)));
   assert.deepEqual(batch, [1, null, 2]);
+});
+
+test('page content and snapshots reuse the unified CacheProvider prefixes', async () => {
+  const cache = new MemoryCacheProvider();
+  const contentKey = pageContentCacheKey('file:doc:1:2', 'original', 3);
+  const snapshotKey = pageSnapshotCacheKey('file:doc:1:2', 'translated', 3);
+  assert.ok(contentKey.startsWith(PAGE_CONTENT_PREFIX));
+  assert.ok(snapshotKey.startsWith(PAGE_SNAPSHOT_PREFIX));
+  assert.equal(await putCachedPageContent(cache, contentKey, new Uint8Array([1, 2, 3])), true);
+  assert.equal(await putCachedPageSnapshot(cache, snapshotKey, new Uint8Array([4, 5])), true);
+  assert.deepEqual([...(await getCachedPageContent(cache, contentKey))], [1, 2, 3]);
+  assert.deepEqual([...(await getCachedPageSnapshot(cache, snapshotKey))], [4, 5]);
+  assert.deepEqual(await cache.stats(PAGE_CONTENT_PREFIX), {
+    available: true,
+    entries: 1,
+    bytes: 3,
+  });
+  assert.deepEqual(await cache.stats(PAGE_SNAPSHOT_PREFIX), {
+    available: true,
+    entries: 1,
+    bytes: 2,
+  });
+  assert.equal(await cache.clear(PAGE_CONTENT_PREFIX), true);
+  assert.equal(await getCachedPageContent(cache, contentKey), null);
+  assert.deepEqual([...(await getCachedPageSnapshot(cache, snapshotKey))], [4, 5]);
 });

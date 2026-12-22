@@ -10,7 +10,7 @@ use std::sync::Arc;
 use torcular_content::ps_ir::PsProgram;
 use torcular_content::ps_vm::{
     compile_program_spanned, parse_ps_program_spanned, ContextRegister, ControlRegister,
-    DebugRegister, PageSnapshot, PageSnapshotCache, RunOutcome, StepOutcome, TraceFrame, Vm,
+    DebugRegister, PageContent, PageSnapshot, RunOutcome, StepOutcome, TraceFrame, Vm,
     VmCheckpoint, VmErrorReport, VmMode,
 };
 
@@ -323,73 +323,34 @@ impl TorcularPsVm {
             .restore_page_snapshot(&snapshot, program)
             .map_err(error_js)
     }
-}
 
-/// Bounded LRU cache of compact `PSPS` page snapshots for reader jumps.
-///
-/// Hosts keep one cache per document side (original/translated) and key by the
-/// page number stored in the snapshot header.  Entries are validated on
-/// insert; restoring still checks the program digest against the loaded VM.
-#[wasm_bindgen]
-pub struct TorcularPageSnapshotCache {
-    cache: PageSnapshotCache,
-}
-
-#[wasm_bindgen]
-impl TorcularPageSnapshotCache {
-    #[wasm_bindgen(constructor)]
-    pub fn new(max_entries: u32, max_bytes: f64) -> Self {
-        let max_bytes = if max_bytes.is_finite() && max_bytes >= 0.0 {
-            max_bytes as usize
-        } else {
-            0
-        };
-        Self {
-            cache: PageSnapshotCache::new(max_entries as usize, max_bytes),
-        }
+    /// Encodes a self-contained `PSPC` v1 page content (program IR + context
+    /// + compact VM snapshot).  Unlike `pageSnapshot`, this can be restored
+    /// without separately retaining the program IR.
+    #[wasm_bindgen(js_name = pageContent)]
+    pub fn page_content(&self) -> Result<Vec<u8>, JsValue> {
+        PageContent::from_vm(&self.vm)
+            .and_then(|content| content.encode())
+            .map_err(error_js)
     }
 
-    /// Validates and stores snapshot bytes for `page`; returns whether the
-    /// entry fit the byte budget and was inserted.
-    pub fn insert(&mut self, page: u32, bytes: &[u8]) -> Result<bool, JsValue> {
-        let snapshot = PageSnapshot::from_bytes(bytes.to_vec()).map_err(error_js)?;
-        Ok(self.cache.insert(u64::from(page), snapshot))
+    /// Encodes minimal `PSPC` v2 page content: page program IR + context
+    /// registers only (no VM stacks/dicts/save snapshot).  Use this when the
+    /// page PS is self-contained and starts from a fresh VM.
+    #[wasm_bindgen(js_name = pageProgramContent)]
+    pub fn page_program_content(&self) -> Result<Vec<u8>, JsValue> {
+        PageContent::from_vm_minimal(&self.vm)
+            .encode()
+            .map_err(error_js)
     }
 
-    /// Returns the cached snapshot bytes for `page` without decoding the VM.
-    pub fn get(&mut self, page: u32) -> Option<Vec<u8>> {
-        self.cache
-            .get(u64::from(page))
-            .map(|snapshot| snapshot.as_bytes().to_vec())
-    }
-
-    pub fn remove(&mut self, page: u32) -> bool {
-        self.cache.remove(u64::from(page)).is_some()
-    }
-
-    pub fn clear(&mut self) {
-        self.cache.clear();
-    }
-
-    #[wasm_bindgen(js_name = setLimits)]
-    pub fn set_limits(&mut self, max_entries: u32, max_bytes: f64) {
-        let max_bytes = if max_bytes.is_finite() && max_bytes >= 0.0 {
-            max_bytes as usize
-        } else {
-            0
-        };
-        self.cache.set_limits(max_entries as usize, max_bytes);
-    }
-
-    pub fn len(&self) -> u32 {
-        self.cache.len() as u32
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.cache.is_empty()
-    }
-
-    pub fn bytes(&self) -> f64 {
-        self.cache.bytes() as f64
+    /// Restores a self-contained `PSPC` v2 page content, replacing the loaded
+    /// program and VM state.  Debug counters and breakpoints are reset.
+    #[wasm_bindgen(js_name = restorePageContent)]
+    pub fn restore_page_content(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        let content = PageContent::decode(bytes).map_err(error_js)?;
+        content.restore_vm(&mut self.vm).map_err(error_js)?;
+        self.program = Some(std::sync::Arc::clone(content.program()));
+        Ok(())
     }
 }
