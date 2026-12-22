@@ -354,11 +354,8 @@ mod tests {
                 "ranges overlap or are unsorted: {pair:?}"
             );
         }
-        let covers = |start: u64, end: u64| {
-            plan.priority
-                .iter()
-                .any(|&(s, e)| s <= start && e >= end)
-        };
+        let covers =
+            |start: u64, end: u64| plan.priority.iter().any(|&(s, e)| s <= start && e >= end);
         assert!(covers(0, fixture.first_page_end));
         assert!(covers(
             fixture.hint_offset,

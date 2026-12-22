@@ -129,7 +129,10 @@ pub(crate) fn display_point(info: &PageInfo, x: i64, y: i64) -> (f64, f64) {
     }
 }
 
-pub(crate) fn structure_page_number(page: Option<torcular_syntax::ObjectId>, pages: &[PageInfo]) -> JsValue {
+pub(crate) fn structure_page_number(
+    page: Option<torcular_syntax::ObjectId>,
+    pages: &[PageInfo],
+) -> JsValue {
     page.and_then(|id| pages.iter().find(|info| info.object_id == id))
         .map_or(JsValue::NULL, |info| {
             JsValue::from_f64(f64::from(info.index))
@@ -271,7 +274,10 @@ pub(crate) fn user_bounds(rects: &[[f32; 4]]) -> [f32; 4] {
     }
     bounds
 }
-pub(crate) fn highlight_user_rects(info: &PageInfo, rects: &[[f64; 4]]) -> Result<Vec<[f32; 4]>, String> {
+pub(crate) fn highlight_user_rects(
+    info: &PageInfo,
+    rects: &[[f64; 4]],
+) -> Result<Vec<[f32; 4]>, String> {
     if rects.is_empty() {
         return Err("highlight needs at least one rect".to_string());
     }

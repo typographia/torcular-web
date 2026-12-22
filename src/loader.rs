@@ -230,7 +230,11 @@ impl PdfLoader {
         missing
     }
 
-    pub(crate) fn parse(mut self, password: Option<&str>, editing: bool) -> Result<TorcularDocument, String> {
+    pub(crate) fn parse(
+        mut self,
+        password: Option<&str>,
+        editing: bool,
+    ) -> Result<TorcularDocument, String> {
         if let Some((start, end)) = self.missing_ranges_impl().into_iter().next() {
             return Err(format!(
                 "PDF loader is missing bytes {start}..{end}; feed the remaining ranges before finish"

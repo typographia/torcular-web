@@ -203,9 +203,9 @@ impl TorcularDocument {
         contents: Option<String>,
         incremental: bool,
     ) -> Result<Vec<u8>, JsValue> {
-        let subtype: AnnotSubtype = subtype.parse().map_err(|_| {
-            js_error(format!("unknown annotation subtype {subtype:?}"))
-        })?;
+        let subtype: AnnotSubtype = subtype
+            .parse()
+            .map_err(|_| js_error(format!("unknown annotation subtype {subtype:?}")))?;
         let quads = parse_quads(&rects, "rects")?;
         let color = parse_color(&color)?;
         self.add_markup_impl(
@@ -263,8 +263,16 @@ impl TorcularDocument {
     pub fn manifest(&self) -> Result<js_sys::Object, JsValue> {
         let manifest = self.manifest_impl().map_err(js_error)?;
         let object = js_sys::Object::new();
-        set_property(&object, "fileSha256", &JsValue::from_str(&manifest.file_sha256));
-        set_property(&object, "rootSha256", &JsValue::from_str(&manifest.root_sha256));
+        set_property(
+            &object,
+            "fileSha256",
+            &JsValue::from_str(&manifest.file_sha256),
+        );
+        set_property(
+            &object,
+            "rootSha256",
+            &JsValue::from_str(&manifest.root_sha256),
+        );
         set_property(&object, "version", &JsValue::from_str(&manifest.version));
         set_property(&object, "bytes", &JsValue::from_f64(manifest.bytes as f64));
         let pages = js_sys::Array::new();
@@ -542,5 +550,4 @@ impl TorcularDocument {
             create_free_text_annotation(document, &spec).map(|_| ())
         })
     }
-
 }

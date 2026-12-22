@@ -77,7 +77,10 @@ impl TorcularDocument {
         save_document_bytes(document).map_err(js_error)
     }
 
-    pub(crate) fn from_document(document: Document, source: Option<PdfFile>) -> Result<Self, String> {
+    pub(crate) fn from_document(
+        document: Document,
+        source: Option<PdfFile>,
+    ) -> Result<Self, String> {
         crate::ps_jit::ensure_registered();
         let info = document_info(&document).map_err(|error| error.to_string())?;
         let count = info.pages.len();
@@ -273,9 +276,8 @@ impl TorcularDocument {
                 .and_then(|object| form_document.dereference(object).ok())
                 .map(|(_, object)| object.clone())
         });
-        let action_object = action_object.ok_or_else(|| {
-            "no submit-form action on the field or the AcroForm".to_string()
-        })?;
+        let action_object = action_object
+            .ok_or_else(|| "no submit-form action on the field or the AcroForm".to_string())?;
         let request = build_submit_request(form_document, &action_object)
             .ok_or_else(|| "the action is not /SubmitForm".to_string())?;
         let object = js_sys::Object::new();
@@ -371,5 +373,4 @@ impl TorcularDocument {
             }
         }
     }
-
 }

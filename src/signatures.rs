@@ -21,20 +21,14 @@ pub fn verify_signatures_with_trust(
             pins.push(value);
         }
     }
-    verify_signatures_with_policy(
-        bytes,
-        &torcular_content::FingerprintTrust::new(pins),
-    )
+    verify_signatures_with_policy(bytes, &torcular_content::FingerprintTrust::new(pins))
 }
 
 /// Verify with a host-supplied PEM root bundle (one or more CERTIFICATE
 /// blocks).  The browser can pass its own trust anchors without sharing the
 /// native CLI policy.
 #[wasm_bindgen]
-pub fn verify_signatures_with_trust_pem(
-    bytes: &[u8],
-    pem: &str,
-) -> Result<js_sys::Array, JsValue> {
+pub fn verify_signatures_with_trust_pem(bytes: &[u8], pem: &str) -> Result<js_sys::Array, JsValue> {
     let trust = torcular_content::ChainTrust::from_pem(pem).map_err(js_error)?;
     verify_signatures_with_policy(bytes, &trust)
 }
@@ -77,7 +71,11 @@ pub(crate) fn verify_signatures_with_policy(
             "contentsLength",
             &JsValue::from_f64(signature.contents_len as f64),
         );
-        set_property(&object, "verified", &JsValue::from_bool(verification.verified));
+        set_property(
+            &object,
+            "verified",
+            &JsValue::from_bool(verification.verified),
+        );
         set_property(&object, "status", &JsValue::from_str(&verification.status));
         set_optional_string(&object, "error", verification.error.as_deref());
         set_optional_string(
@@ -106,7 +104,11 @@ pub(crate) fn verify_signatures_with_policy(
             &JsValue::from_bool(verification.certificate_trusted),
         );
         set_optional_string(&object, "trustError", verification.trust_error.as_deref());
-        set_optional_string(&object, "signerSha256", verification.signer_sha256.as_deref());
+        set_optional_string(
+            &object,
+            "signerSha256",
+            verification.signer_sha256.as_deref(),
+        );
         array.push(&object);
     }
     Ok(array)

@@ -46,7 +46,9 @@ impl TorcularDocument {
     pub fn page_text_items(&self, page: u32) -> Result<js_sys::Array, JsValue> {
         let cached = {
             let cache = self.text_items_cache.borrow();
-            cache.iter().position(|(cached_page, _)| *cached_page == page)
+            cache
+                .iter()
+                .position(|(cached_page, _)| *cached_page == page)
         };
         if let Some(position) = cached {
             let mut cache = self.text_items_cache.borrow_mut();
@@ -58,7 +60,9 @@ impl TorcularDocument {
         let info = self.page_info(page).map_err(js_error)?.clone();
         let search = self.fonts.clone();
         let layout = if let Some(lazy) = &self.lazy {
-            let page_document = lazy.page_document(&self.document, &info).map_err(js_error)?;
+            let page_document = lazy
+                .page_document(&self.document, &info)
+                .map_err(js_error)?;
             let mut interpreter = Interpreter::for_text_with_search(
                 &page_document,
                 info.object_id,
@@ -121,7 +125,11 @@ impl TorcularDocument {
         // selection layer can render one DOM span per bidi span.
         let mut spans_by_item: std::collections::HashMap<
             u32,
-            Vec<(usize, &torcular_layout::TextItemLine, &torcular_layout::TextItemSpan)>,
+            Vec<(
+                usize,
+                &torcular_layout::TextItemLine,
+                &torcular_layout::TextItemSpan,
+            )>,
         > = std::collections::HashMap::new();
         for (line_index, line) in lines.iter().enumerate() {
             for span in &line.spans {
@@ -156,11 +164,31 @@ impl TorcularDocument {
             }
             set_property(&object, "matrix", &matrix);
             set_property(&object, "vertical", &JsValue::from_bool(item.vertical));
-            set_property(&object, "rtl", &JsValue::from_bool(item.dir == torcular_layout::TextDirection::Rtl));
-            set_property(&object, "textObject", &JsValue::from_f64(f64::from(item.text_object)));
-            set_property(&object, "showObject", &JsValue::from_f64(f64::from(item.show_object)));
-            set_property(&object, "glyphStart", &JsValue::from_f64(f64::from(item.glyph_start)));
-            set_property(&object, "glyphLen", &JsValue::from_f64(f64::from(item.glyph_len)));
+            set_property(
+                &object,
+                "rtl",
+                &JsValue::from_bool(item.dir == torcular_layout::TextDirection::Rtl),
+            );
+            set_property(
+                &object,
+                "textObject",
+                &JsValue::from_f64(f64::from(item.text_object)),
+            );
+            set_property(
+                &object,
+                "showObject",
+                &JsValue::from_f64(f64::from(item.show_object)),
+            );
+            set_property(
+                &object,
+                "glyphStart",
+                &JsValue::from_f64(f64::from(item.glyph_start)),
+            );
+            set_property(
+                &object,
+                "glyphLen",
+                &JsValue::from_f64(f64::from(item.glyph_len)),
+            );
             let (line, column, eol, line_text) = line_metadata
                 .get(&(index as u32))
                 .cloned()
@@ -503,5 +531,4 @@ impl TorcularDocument {
         self.text_cache.borrow_mut().put(page, lines.clone());
         Ok(lines)
     }
-
 }

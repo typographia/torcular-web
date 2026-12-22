@@ -151,7 +151,11 @@ pub(crate) fn parse_region_rows(regions: &js_sys::Array) -> Result<Vec<[f64; 5]>
 
 pub(crate) fn redaction_report_js(report: &RedactionReport) -> JsValue {
     let object = js_sys::Object::new();
-    set_property(&object, "pagesTouched", &JsValue::from_f64(report.pages_touched as f64));
+    set_property(
+        &object,
+        "pagesTouched",
+        &JsValue::from_f64(report.pages_touched as f64),
+    );
     set_property(
         &object,
         "operationsRemoved",
@@ -184,12 +188,16 @@ pub(crate) fn a11y_node_js(node: &torcular_content::a11y::A11yNode) -> JsValue {
     set_property(
         &object,
         "page",
-        &node.page.map_or(JsValue::NULL, |page| JsValue::from_f64(f64::from(page))),
+        &node
+            .page
+            .map_or(JsValue::NULL, |page| JsValue::from_f64(f64::from(page))),
     );
     set_property(
         &object,
         "mcid",
-        &node.mcid.map_or(JsValue::NULL, |mcid| JsValue::from_f64(f64::from(mcid))),
+        &node
+            .mcid
+            .map_or(JsValue::NULL, |mcid| JsValue::from_f64(f64::from(mcid))),
     );
     let kids = js_sys::Array::new();
     for kid in &node.kids {

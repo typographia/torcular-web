@@ -203,7 +203,12 @@ impl TorcularDocument {
                     box_right = box_right.max(run.left + run.width);
                     box_bottom = box_bottom.max(run.top + run.height);
                 }
-                let line_rect = rect_to_micro(box_left, box_top, box_right - box_left, box_bottom - box_top);
+                let line_rect = rect_to_micro(
+                    box_left,
+                    box_top,
+                    box_right - box_left,
+                    box_bottom - box_top,
+                );
                 let line_text = first.line_text.clone();
                 let char_count = line_text.chars().count();
                 let mut char_boxes = vec![torcular_layout::Rect::ZERO; char_count];
@@ -215,7 +220,8 @@ impl TorcularDocument {
                             break;
                         };
                         for glyph in &run.glyphs {
-                            let rect = rect_to_micro(glyph.left, glyph.top, glyph.width, glyph.height);
+                            let rect =
+                                rect_to_micro(glyph.left, glyph.top, glyph.width, glyph.height);
                             let from = glyph.start + offset;
                             let to = (glyph.end + offset).min(char_count);
                             for slot in from..to {
@@ -632,5 +638,4 @@ impl TorcularDocument {
         }
         array
     }
-
 }

@@ -25,23 +25,21 @@ use torcular_content::{
     FontCache, FontSearch, HostFont, ImageCache, Interpreter, LinkTarget, OutlineItem, PageInfo,
 };
 use torcular_js as js;
-use web_time::{Duration, Instant};
-use torcular_render::{
-    render, render_tile, with_render_deadline, DisplayList, Viewport,
-};
+use torcular_render::{render, render_tile, with_render_deadline, DisplayList, Viewport};
 use torcular_syntax::{
     lopdf::{Document, LoadOptions, Object as LopdfObject, Reader},
     PdfFile, DEFAULT_MAX_DECOMPRESSED_SIZE,
 };
+use torcular_write::annot_model::{create_annotation, AnnotSubtype, NewAnnotation};
 use torcular_write::annotation::{
     create_free_text_annotation, create_highlight_annotation, create_ink_annotation,
     FreeTextAnnotation, HighlightAnnotation, InkAnnotation,
 };
-use torcular_write::annot_model::{create_annotation, AnnotSubtype, NewAnnotation};
 use torcular_write::formfill::{write_with_filled_form, FieldValue};
 use torcular_write::metadata::InfoEdits;
-use torcular_write::sign::{sign as sign_document, SignOptions, SigningKey};
 use torcular_write::redact::{RedactionPlan, RedactionRegion, RedactionReport};
+use torcular_write::sign::{sign as sign_document, SignOptions, SigningKey};
+use web_time::{Duration, Instant};
 
 pub mod range_plan;
 
@@ -123,6 +121,7 @@ mod geometry;
 mod loader;
 mod page_api;
 mod ps_jit;
+mod ps_vm_debug;
 mod signatures;
 mod text_types;
 mod util;
@@ -141,10 +140,10 @@ pub use document_text::*;
 pub use geometry::*;
 pub use loader::*;
 pub use page_api::*;
+pub use ps_vm_debug::{TorcularPageSnapshotCache, TorcularPsVm};
 pub use signatures::*;
 pub use text_types::*;
 pub use util::*;
-
 
 #[cfg(test)]
 mod tests;

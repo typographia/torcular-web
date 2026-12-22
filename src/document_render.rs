@@ -47,7 +47,11 @@ impl TorcularDocument {
         Ok(object.into())
     }
 
-    pub(crate) fn thumbnail_impl(&mut self, page: u32, max_width: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    pub(crate) fn thumbnail_impl(
+        &mut self,
+        page: u32,
+        max_width: u32,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
         let max_width = max_width.clamp(16, 1024);
         let info = self.page_info(page)?.clone();
         let base = Viewport::from_page_box(&info.page_box, 72.0);
@@ -98,9 +102,7 @@ impl TorcularDocument {
         }
         let rotation = rotation.rem_euclid(360);
         if rotation % 90 != 0 {
-            return Err(js_error(
-                "rotation must be a multiple of 90 degrees",
-            ));
+            return Err(js_error("rotation must be a multiple of 90 degrees"));
         }
         let info = self.page_info(page)?.clone();
         let (display, _) = self.display_for_page(&info).map_err(js_error)?;
@@ -305,7 +307,12 @@ impl TorcularDocument {
     }
 
     /// Tile grid covering a page at `dpi`; shared by the wasm surface and tests.
-    pub(crate) fn tile_grid_impl(&self, page: u32, dpi: f32, tile: u32) -> Result<[u32; 2], String> {
+    pub(crate) fn tile_grid_impl(
+        &self,
+        page: u32,
+        dpi: f32,
+        tile: u32,
+    ) -> Result<[u32; 2], String> {
         if tile == 0 {
             return Err("tile size must be positive".to_string());
         }
@@ -516,5 +523,4 @@ impl TorcularDocument {
     pub(crate) fn raster_cached(&self) -> bool {
         self.raster.is_some()
     }
-
 }

@@ -242,7 +242,11 @@ impl LazyReader {
     /// excluded by id, so following /Parent or /Kids cannot pull in siblings.
     /// Skipping dictionary keys named `P` would also drop a resource whose
     /// name is `P` (a tiling pattern is commonly named that way).
-    pub(crate) fn page_document(&self, shell: &Document, page: &PageInfo) -> Result<Document, String> {
+    pub(crate) fn page_document(
+        &self,
+        shell: &Document,
+        page: &PageInfo,
+    ) -> Result<Document, String> {
         let skip_pages: HashSet<_> = shell
             .get_pages()
             .values()
@@ -331,7 +335,11 @@ pub(crate) fn collect_dict_refs(
 
 /// Collects indirect references from one object, skipping dictionary keys in
 /// `skip` (structural links that would pull in the whole document).
-pub(crate) fn collect_refs(object: &LopdfObject, skip: &[&[u8]], out: &mut Vec<torcular_syntax::ObjectId>) {
+pub(crate) fn collect_refs(
+    object: &LopdfObject,
+    skip: &[&[u8]],
+    out: &mut Vec<torcular_syntax::ObjectId>,
+) {
     match object {
         LopdfObject::Reference(id) => out.push(*id),
         LopdfObject::Array(array) => {
