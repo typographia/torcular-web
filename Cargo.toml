@@ -15,7 +15,7 @@ web-time = "1"
 # Already in the graph through torcular-write; used for the shared annotation spec.
 serde_json = "1"
 torcular-syntax = { git = "https://github.com/typographia/torcular-syntax.git", rev = "32d00380acef207583580c6649ad647c29be82ed" }
-torcular-content = { git = "https://github.com/typographia/torcular-content.git", rev = "821f323bf648e3041ced5e6ada6101a5e236e25c" }
+torcular-content = { git = "https://github.com/typographia/torcular-content.git", rev = "821f323bf648e3041ced5e6ada6101a5e236e25c", features = ["ps-jit"] }
 torcular-layout = { git = "https://github.com/typographia/torcular-layout.git", rev = "871c3bb0cf1a2235d2edb051755edf430de99b55" }
 torcular-render = { git = "https://github.com/typographia/torcular-render.git", rev = "0c6f1f7293d061487af0243408c4a970d592c8fc" }
 torcular-js = { git = "https://github.com/typographia/torcular-js.git", rev = "6b4b4bc8e927eb969c9350b2c48a6b8a4ee078d8" }

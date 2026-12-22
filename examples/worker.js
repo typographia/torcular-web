@@ -37,6 +37,7 @@
 //   {type: 'saved',      id, bytes}                    transferable PDF bytes
 //   {type: 'error',      id, message}
 
+import { installPsJitHost } from './ps-jit-host.mjs';
 import init, {
   TorcularDocument,
   verify_signatures,
@@ -46,6 +47,7 @@ import init, {
 import { PdfFileRangeReader, PdfStreamLoader, PdfUrlRangeReader } from './loader.js';
 import { PriorityQueue } from './render-queue.js';
 
+installPsJitHost();
 let ready = null;
 const documents = new Map();
 

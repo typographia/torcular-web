@@ -15,8 +15,10 @@
 // CPU rasteriser (straight-alpha RGBA written with putImageData), never
 // Canvas2D fillText.
 
+import { installPsJitHost } from './ps-jit-host.mjs';
 import init, { TorcularDocument } from './pkg/torcular_web.js';
 
+installPsJitHost();
 export const version = '0.1.0';
 export const build = 'torcular-pdfjs-compat';
 

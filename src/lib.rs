@@ -122,6 +122,7 @@ mod document_text;
 mod geometry;
 mod loader;
 mod page_api;
+mod ps_jit;
 mod signatures;
 mod text_types;
 mod util;

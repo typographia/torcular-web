@@ -78,6 +78,7 @@ impl TorcularDocument {
     }
 
     pub(crate) fn from_document(document: Document, source: Option<PdfFile>) -> Result<Self, String> {
+        crate::ps_jit::ensure_registered();
         let info = document_info(&document).map_err(|error| error.to_string())?;
         let count = info.pages.len();
         Ok(Self {

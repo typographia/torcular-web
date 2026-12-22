@@ -6,8 +6,10 @@
 // If module workers are unavailable (some webviews), the page falls back to
 // running the same tiles on the main thread so the demo always works.
 
+import { installPsJitHost } from './ps-jit-host.mjs';
 import { buildTextLayer as fillTextLayer, pageText } from './text-layer.js';
 
+installPsJitHost();
 const status = document.getElementById('status');
 const canvas = document.getElementById('page');
 const dpiInput = document.getElementById('dpi');

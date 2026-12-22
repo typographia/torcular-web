@@ -293,6 +293,7 @@ impl TorcularDocument {
     }
 
     pub(crate) fn from_shell_reader(reader: Reader<'static>) -> Result<TorcularDocument, JsValue> {
+        crate::ps_jit::ensure_registered();
         let document = reader.document.clone();
         let info = document_info(&document).map_err(|error| js_error(error.to_string()))?;
         let count = info.pages.len();
