@@ -60,6 +60,8 @@ const state = {
   cachePolicy: { mode: 'persistent' },
   sourceKey: '',
   cacheProvider: createCacheProvider(),
+  thumbPreviewData: new Map(),
+  thumbnailPrefetchScheduled: false,
   debug: {
     prefetchPages: PREFETCH_PAGES,
     renderDeadlineMs: 30000,
@@ -76,6 +78,8 @@ const state = {
     thumbnailCacheMisses: 0,
     thumbnailRendered: 0,
     pageCacheReleased: 0,
+    previewShown: 0,
+    previewLastMs: 0,
   },
   renderGeneration: 0,
   waiters: new Map(),
@@ -250,6 +254,8 @@ function onReady(message) {
   setZoomDisplay();
   state.currentPage = 1;
   state.rotations = new Map();
+  state.thumbPreviewData = new Map();
+  state.thumbnailPrefetchScheduled = false;
   updatePageDisplay();
   state.rendered.clear();
   state.pending.clear();
@@ -399,6 +405,13 @@ function buildPages() {
     canvas.setAttribute('aria-hidden', 'true');
     inner.appendChild(canvas);
 
+    const preview = document.createElement('canvas');
+    preview.className = 'page-preview';
+    preview.width = 1;
+    preview.height = 1;
+    preview.hidden = true;
+    inner.appendChild(preview);
+
     const textLayer = document.createElement('div');
     textLayer.className = 'text-layer';
     inner.appendChild(textLayer);
@@ -416,6 +429,7 @@ function buildPages() {
       pageEl,
       inner,
       canvas,
+      preview,
       textLayer,
       linkLayer,
       formLayer,
@@ -448,6 +462,7 @@ function buildPages() {
   state.pageObservers = { pageObserver, thumbObserver };
   attachForms();
   updatePageDisplay();
+  prefetchAllThumbnails();
   setStatus(`${state.pages} page(s) at ${Math.round(state.zoom * 100)}%`);
 }
 
@@ -469,6 +484,7 @@ function scrollToPage(page, { smooth = false } = {}) {
   state.currentPage = target;
   highlightPage(target);
   updatePageDisplay();
+  showPagePreview(target);
   entry.pageEl.scrollIntoView({ block: 'start', behavior: smooth ? 'smooth' : 'auto' });
   if (!entry.rendered) {
     ensureRendered(target, generation, { priority: 0, force: true });
@@ -513,6 +529,7 @@ function ensureRendered(page, generation, { priority = 5, force = false } = {}) 
   if (!entry || entry.rendered) return;
   const alreadyPending = state.pending.has(page);
   if (alreadyPending && !force) return;
+  showPagePreview(page);
   if (!alreadyPending) {
     state.pending.add(page);
     entry.pageEl.classList.add('loading');
@@ -569,7 +586,8 @@ function onPageDone(message) {
   entry.rendered = true;
   state.rendered.add(message.page);
   entry.pageEl.dataset.rendered = '1';
-  entry.pageEl.classList.remove('loading');
+  entry.pageEl.classList.remove('loading', 'has-preview');
+  entry.preview.hidden = true;
   state.counters.renderDone += 1;
   if (state.debug.traceRender) {
     console.debug('torcular render done', message.page, message.width, message.height);
@@ -639,6 +657,8 @@ function releasePage(page) {
   entry.rendered = false;
   entry.pageEl.classList.add('loading');
   delete entry.pageEl.dataset.rendered;
+  entry.preview.hidden = true;
+  entry.pageEl.classList.remove('has-preview');
   // The text layer and link layer are per-page DOM; dropping them keeps the
   // working set bounded together with the bitmap.
   entry.textLayer.replaceChildren();
@@ -665,7 +685,11 @@ function releasePage(page) {
 /// releases them.
 function trimPageWindow() {
   if (state.printing) return;
+  // The intersection observer can still report the previous window for one
+  // frame after a jump.  Keep the explicitly selected page in the render
+  // window so a stale trim cannot cancel the jump request before it starts.
   const keep = new Set(state.visiblePages);
+  keep.add(Math.min(Math.max(1, state.currentPage), Math.max(1, state.pages)));
   if (keep.size === 0) return;
   let lo = Number.POSITIVE_INFINITY;
   let hi = 0;
@@ -852,7 +876,74 @@ async function clearThumbnailCache() {
   }
 }
 
+function paintPagePreview(entry, thumb) {
+  if (!entry || !entry.preview || !thumb?.data || thumb.width <= 0 || thumb.height <= 0) {
+    return false;
+  }
+  entry.preview.width = thumb.width;
+  entry.preview.height = thumb.height;
+  const context = entry.preview.getContext('2d');
+  if (!context) return false;
+  context.putImageData(
+    new ImageData(new Uint8ClampedArray(thumb.data), thumb.width, thumb.height),
+    0,
+    0,
+  );
+  entry.preview.hidden = false;
+  entry.pageEl.classList.add('has-preview');
+  return true;
+}
+
+function showPagePreview(page) {
+  const entry = state.pageEls[page - 1];
+  if (!entry || entry.rendered) return;
+  const started = performance.now();
+  const cached = state.thumbPreviewData.get(page);
+  if (cached) {
+    if (paintPagePreview(entry, cached)) {
+      state.counters.previewShown += 1;
+      state.counters.previewLastMs = performance.now() - started;
+    }
+    return;
+  }
+  if (!state.debug.thumbnailKv || !state.sourceKey) return;
+  const key = thumbnailCacheKey(page, THUMBNAIL_WIDTH);
+  Promise.resolve(state.cacheProvider.get(key))
+    .then((thumb) => {
+      if (!thumb || !entry.preview || entry.rendered) return;
+      state.thumbPreviewData.set(page, thumb);
+      if (paintPagePreview(entry, thumb)) {
+        state.counters.previewShown += 1;
+        state.counters.previewLastMs = performance.now() - started;
+      }
+    })
+    .catch(() => {});
+}
+
+function prefetchAllThumbnails() {
+  if (state.thumbnailPrefetchScheduled || state.pages === 0) return;
+  state.thumbnailPrefetchScheduled = true;
+  const docId = state.docId;
+  let next = 1;
+  const pump = () => {
+    if (state.docId !== docId || next > state.pages) return;
+    const batch = [];
+    while (next <= state.pages && batch.length < 8) {
+      batch.push(next);
+      next += 1;
+    }
+    requestThumbnails(batch);
+    if (next <= state.pages) setTimeout(pump, 30);
+  };
+  setTimeout(pump, 0);
+}
+
 function drawThumbnail(entry, page, width, height, data) {
+  state.thumbPreviewData.set(page, {
+    width,
+    height,
+    data: new Uint8Array(data),
+  });
   entry.canvas.width = width;
   entry.canvas.height = height;
   const context = entry.canvas.getContext('2d');
@@ -928,6 +1019,12 @@ function onThumbnail(message) {
     console.debug('torcular thumbnail render', message.page, message.width, message.height);
   }
   drawThumbnail(entry, message.page, message.width, message.height, message.data);
+  if (
+    !entry.rendered &&
+    (message.page === state.currentPage || state.visiblePages.has(message.page))
+  ) {
+    paintPagePreview(entry, state.thumbPreviewData.get(message.page));
+  }
   putCachedThumbnail(message.page, message.width, message.height, message.data).catch(
     () => {},
   );
@@ -1600,6 +1697,8 @@ function debugRegisters() {
     'thumbnail.cache_misses': state.counters.thumbnailCacheMisses,
     'thumbnail.rendered': state.counters.thumbnailRendered,
     'page_cache.released': state.counters.pageCacheReleased,
+    'preview.shown': state.counters.previewShown,
+    'preview.last_ms': state.counters.previewLastMs,
   };
 }
 

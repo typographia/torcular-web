@@ -104,7 +104,7 @@ window.torcularViewer.debug.registers();
 // prefetch.pages, render.deadline_ms, thumbnail.kv, trace.render,
 // trace.thumbnail, cache.mode, cache.max_pages, cache.provider,
 // render.requested, render.done, render.cancelled, thumbnail.*,
-// page_cache.released
+// page_cache.released, preview.shown, preview.last_ms
 
 window.torcularViewer.debug.read('prefetch.pages');       // current value
 window.torcularViewer.debug.write('prefetch.pages', 8);   // 0..32
