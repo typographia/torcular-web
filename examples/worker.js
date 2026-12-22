@@ -44,6 +44,7 @@ import init, {
   verify_signatures_with_trust_pem,
 } from './pkg/torcular_web.js';
 import { PdfFileRangeReader, PdfStreamLoader, PdfUrlRangeReader } from './loader.js';
+import { PriorityQueue } from './render-queue.js';
 
 let ready = null;
 const documents = new Map();
@@ -64,20 +65,30 @@ const canvases = new Map();
 // Render jobs the viewer no longer needs (the page scrolled away before its
 // turn).  The tile loop checks this between yields and frees the bitmap.
 const cancelled = new Set();
+// Newest render request token per document:page.  A queued render whose token
+// was superseded is skipped, so a jump never renders an older copy first.
+const renderTokens = new Map();
 
 // One CPU-heavy job at a time (page raster, thumbnail, text extraction).  The
 // handlers are async and yield between tiles, so without this a thumbnail
 // requested by the sidebar can run inside the first page's render and delay
 // its paint.  Cancellation still arrives immediately: it is handled outside
 // the queue and only flips a flag the running job checks.
-let cpuQueue = Promise.resolve();
-function queueCpu(task) {
-  const run = cpuQueue.then(task, task);
-  cpuQueue = run.then(
-    () => {},
-    () => {},
-  );
-  return run;
+// Priority CPU queue: lower numbers run first.  Interactive render requests
+// and jumps use priority 0, visible pages 2, prefetch 5, text 15 and
+// thumbnails 20.  A single worker thread still executes jobs serially.
+const cpuQueue = new PriorityQueue();
+const workerCounters = {
+  renderStarted: 0,
+  renderDone: 0,
+  renderCancelled: 0,
+  renderSuperseded: 0,
+  thumbnailStarted: 0,
+  thumbnailDone: 0,
+  gpuCopies: 0,
+};
+function queueCpu(task, priority = 5) {
+  return cpuQueue.enqueue(task, priority);
 }
 
 async function core() {
@@ -541,6 +552,81 @@ function webgpuPresent(surface, width, height) {
   webgpuPass(surface, true, 0, 0, width, height);
 }
 
+// A small pool of reusable GPU contexts.  A WebGL2 context per page hits the
+// browser's active-context cap (~16) once the persistent page cache holds
+// several pages; the oldest contexts are then lost and their pages go blank.
+// Rendering into one shared surface per renderer, then copying the finished
+// page into the page's 2D canvas, keeps the context count bounded while
+// preserving every page bitmap.  Usage counters are reported by `stats`.
+const gpuSlots = new Map();
+const MAX_GPU_CONTEXTS = 2;
+function gpuSlot(requested) {
+  const kind = requested === 'webgpu' ? 'webgpu' : 'webgl';
+  let slot = gpuSlots.get(kind);
+  if (!slot) {
+    slot = {
+      kind,
+      canvas: new OffscreenCanvas(1, 1),
+      surface: undefined,
+      contexts: 0,
+      acquires: 0,
+      releases: 0,
+      renders: 0,
+    };
+    gpuSlots.set(kind, slot);
+  }
+  return slot;
+}
+
+async function acquireGpuSurface(requested) {
+  if (requested === 'canvas2d') return null;
+  const slot = gpuSlot(requested);
+  if (slot.surface === undefined) {
+    slot.surface = await pickSurface(slot.canvas, requested);
+    if (slot.surface) slot.contexts += 1;
+  }
+  if (!slot.surface) return null;
+  slot.acquires += 1;
+  return slot;
+}
+
+function releaseGpuSurface(slot) {
+  if (slot) slot.releases += 1;
+}
+
+function gpuResourceStats() {
+  let contexts = 0;
+  let acquires = 0;
+  let releases = 0;
+  let renders = 0;
+  const kinds = [];
+  for (const slot of gpuSlots.values()) {
+    contexts += slot.contexts;
+    acquires += slot.acquires;
+    releases += slot.releases;
+    renders += slot.renders;
+    if (slot.surface) kinds.push(slot.surface.kind);
+  }
+  return {
+    contexts,
+    acquires,
+    releases,
+    renders,
+    kinds,
+    slots: gpuSlots.size,
+    maxContexts: MAX_GPU_CONTEXTS,
+  };
+}
+
+async function copyGpuCanvasToPage(gpuCanvas, pageCanvas, width, height) {
+  const context = pageCanvas.getContext('2d');
+  if (!context) throw new Error('page canvas has no 2d context');
+  const bitmap = await createImageBitmap(gpuCanvas);
+  context.clearRect(0, 0, width, height);
+  context.drawImage(bitmap, 0, 0);
+  bitmap.close?.();
+}
+
 /// Renderer selection: `webgpu` -> `webgl` -> `canvas2d`, so a host asks for
 /// the best available path and the engine reports what it actually used.
 async function pickSurface(canvas, requested) {
@@ -591,21 +677,28 @@ async function renderTiles(id, document, message) {
     cancelled.delete(key);
     canvas.width = 0;
     canvas.height = 0;
+    workerCounters.renderCancelled += 1;
     self.postMessage({ type: 'cancelled', id, page: message.page });
     return;
   }
   cancelled.delete(key);
-  const surface = await pickSurface(canvas, message.renderer || 'auto');
-  const context = surface ? null : canvas.getContext('2d');
+  const gpu = await acquireGpuSurface(message.renderer || 'auto');
+  const surface = gpu?.surface ?? null;
+  const gpuCanvas = gpu?.canvas ?? null;
   const [width, height] = document.page_size(message.page, message.dpi);
-  // Size the bitmap before creating the context: the viewer keeps every page
-  // placeholder at 1x1 until it renders, so the first render is the resize
-  // that gives this canvas its real backing store.
+  // Size the page bitmap before creating its 2D context: the viewer keeps
+  // every placeholder at 1x1 until it renders.  GPU pages are rendered into
+  // the pooled surface and copied into this 2D canvas at the end.
   canvas.width = width;
   canvas.height = height;
+  const context = surface ? null : canvas.getContext('2d');
   if (surface?.kind === 'webgpu') {
+    gpuCanvas.width = width;
+    gpuCanvas.height = height;
     webgpuResize(surface, width, height);
   } else if (surface) {
+    gpuCanvas.width = width;
+    gpuCanvas.height = height;
     releaseWebglTextures(surface, width, height);
     surface.gl.viewport(0, 0, width, height);
     surface.gl.clearColor(0, 0, 0, 0);
@@ -616,6 +709,8 @@ async function renderTiles(id, document, message) {
     cancelled.delete(key);
     canvas.width = 0;
     canvas.height = 0;
+    releaseGpuSurface(gpu);
+    workerCounters.renderCancelled += 1;
     self.postMessage({ type: 'cancelled', id, page: message.page });
   };
 
@@ -744,6 +839,8 @@ async function renderTiles(id, document, message) {
     cancelled.delete(key);
     canvas.width = 0;
     canvas.height = 0;
+    releaseGpuSurface(gpu);
+    workerCounters.renderCancelled += 1;
     self.postMessage({ type: 'cancelled', id, page: message.page });
     return;
   }
@@ -752,6 +849,13 @@ async function renderTiles(id, document, message) {
   } else if (surface?.kind === 'webgpu') {
     webgpuPresent(surface, width, height);
   }
+  if (surface) {
+    await copyGpuCanvasToPage(gpuCanvas, canvas, width, height);
+    if (gpu) gpu.renders += 1;
+    workerCounters.gpuCopies += 1;
+  }
+  releaseGpuSurface(gpu);
+  workerCounters.renderDone += 1;
   self.postMessage({
     type: 'done',
     id,
@@ -952,7 +1056,18 @@ self.onmessage = async (event) => {
       case 'render': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
-        await queueCpu(() => renderTiles(message.id, document, message));
+        const key = `${message.id}:${message.page}`;
+        const token = (renderTokens.get(key) || 0) + 1;
+        renderTokens.set(key, token);
+        const priority = Number.isFinite(message.priority) ? message.priority : 5;
+        await queueCpu(() => {
+          if (renderTokens.get(key) !== token) {
+            workerCounters.renderSuperseded += 1;
+            return undefined;
+          }
+          workerCounters.renderStarted += 1;
+          return renderTiles(message.id, document, message);
+        }, priority);
         break;
       }
       case 'text': {
@@ -970,7 +1085,7 @@ self.onmessage = async (event) => {
             height,
             items: document.page_text_items(message.page),
           });
-        });
+        }, 15);
         break;
       }
       case 'sizes': {
@@ -987,12 +1102,14 @@ self.onmessage = async (event) => {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         await queueCpu(() => {
+          workerCounters.thumbnailStarted += 1;
           const thumbnail = document.page_thumbnail(message.page, message.width);
+          workerCounters.thumbnailDone += 1;
           self.postMessage(
             { type: 'thumbnail', id: message.id, page: message.page, ...thumbnail },
             [thumbnail.data.buffer],
           );
-        });
+        }, 20);
         break;
       }
       case 'links': {
@@ -1271,6 +1388,8 @@ self.onmessage = async (event) => {
             canvas.height = 0;
             canvases.delete(key);
           }
+          renderTokens.delete(key);
+          cancelled.delete(key);
           if (document) document.forget_page(page);
         }
         break;
@@ -1288,6 +1407,9 @@ self.onmessage = async (event) => {
         const prefix = `${message.id}:`;
         for (const key of cancelled) {
           if (key.startsWith(prefix)) cancelled.delete(key);
+        }
+        for (const key of renderTokens.keys()) {
+          if (key.startsWith(prefix)) renderTokens.delete(key);
         }
         for (const [key, canvas] of canvases) {
           if (key.startsWith(prefix)) {
@@ -1315,6 +1437,9 @@ self.onmessage = async (event) => {
           ...(document ? document.debugStats() : {}),
           liveCanvases,
           canvasBytes,
+          gpu: gpuResourceStats(),
+          counters: { ...workerCounters },
+          queue: cpuQueue.stats(),
           wasmMemoryBytes: TorcularDocument.wasmMemoryBytes(),
         });
         break;
@@ -1327,7 +1452,12 @@ self.onmessage = async (event) => {
         throw new Error(`unknown message ${message.type}`);
     }
   } catch (error) {
-    self.postMessage({ type: 'error', id: message.id, message: String(error) });
+    self.postMessage({
+      type: 'error',
+      id: message.id,
+      message: String(error),
+      stack: error?.stack || null,
+    });
   }
 };
 

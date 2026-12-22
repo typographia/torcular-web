@@ -25,7 +25,7 @@ use torcular_content::{
     FontCache, FontSearch, HostFont, ImageCache, Interpreter, LinkTarget, OutlineItem, PageInfo,
 };
 use torcular_js as js;
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 use torcular_render::{
     render, render_tile, with_render_deadline, DisplayList, Viewport,
 };

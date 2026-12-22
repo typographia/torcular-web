@@ -1,0 +1,126 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Torcular vs pdf.js compare</title>
+    <style>
+      :root { color-scheme: light; }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        height: 100%;
+        font-family: system-ui, sans-serif;
+        color: #1d2129;
+        background: #e9ebef;
+      }
+      body { display: flex; flex-direction: column; min-height: 100vh; }
+      header.toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.45rem;
+        align-items: center;
+        padding: 0.45rem 0.7rem;
+        background: #fff;
+        border-bottom: 1px solid #ccd0d6;
+        flex: 0 0 auto;
+      }
+      header.toolbar h1 { font-size: 1rem; margin: 0 0.35rem 0 0; font-weight: 600; }
+      button, select, input { font: inherit; }
+      button { padding: 0.18rem 0.5rem; }
+      #file { max-width: 230px; }
+      .group { display: inline-flex; align-items: center; gap: 0.25rem; font-size: 0.84rem; }
+      #page-input { width: 4.2rem; padding: 0.12rem; }
+      #zoom-slider { width: 110px; }
+      #zoom-label { min-width: 3.4em; text-align: right; font-variant-numeric: tabular-nums; }
+      #status { margin-left: auto; color: #53606e; font-size: 0.8rem; max-width: 48ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #diff { color: #1d4f91; font-size: 0.8rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+      .compare {
+        flex: 1;
+        min-height: 0;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: 1px;
+        background: #ccd0d6;
+      }
+      .pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: #eef0f3; }
+      .pane-title {
+        display: flex;
+        align-items: baseline;
+        gap: 0.5rem;
+        padding: 0.32rem 0.6rem;
+        background: #fff;
+        border-bottom: 1px solid #d8dce2;
+        font-size: 0.82rem;
+        flex: 0 0 auto;
+      }
+      .pane-title strong { font-size: 0.86rem; }
+      .pane-title .sub { color: #66707c; }
+      .pane-title .info { margin-left: auto; color: #53606e; font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
+      .viewport { position: relative; flex: 1; overflow: auto; padding: 0.9rem; }
+      .canvas-wrap { width: max-content; margin: 0 auto; }
+      canvas {
+        display: block;
+        background: #fff;
+        box-shadow: 0 2px 7px rgba(0, 0, 0, 0.22);
+      }
+      .error {
+        color: #b00020;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        padding: 0.5rem;
+        font-size: 0.82rem;
+      }
+      [hidden] { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <header class="toolbar">
+      <h1>Torcular vs pdf.js</h1>
+      <input id="file" type="file" accept="application/pdf" aria-label="Open a PDF" />
+      <span class="group">
+        <button id="prev" type="button" title="Previous page" aria-label="Previous page">&larr;</button>
+        <input id="page-input" type="number" min="1" value="1" aria-label="Page number" />
+        <span>/ <span id="page-total">0</span></span>
+        <button id="next" type="button" title="Next page" aria-label="Next page">&rarr;</button>
+      </span>
+      <span class="group">
+        <label for="zoom-slider">Zoom</label>
+        <input id="zoom-slider" type="range" min="0.25" max="3" step="0.05" value="1" />
+        <span id="zoom-label">100%</span>
+        <button id="fit-width" type="button">Fit width</button>
+      </span>
+      <span id="diff"></span>
+      <span id="status" role="status" aria-live="polite">choose a PDF</span>
+    </header>
+    <div class="compare">
+      <section class="pane" aria-label="Torcular rendering">
+        <div class="pane-title">
+          <strong>Torcular</strong>
+          <span class="sub">pdf.js-compatible API (wasm)</span>
+          <span class="info" id="info-torcular"></span>
+        </div>
+        <div class="viewport" id="viewport-torcular">
+          <div class="canvas-wrap" id="wrap-torcular">
+            <canvas id="canvas-torcular" aria-hidden="true"></canvas>
+          </div>
+          <div class="error" id="error-torcular" hidden></div>
+        </div>
+      </section>
+      <section class="pane" aria-label="pdf.js rendering">
+        <div class="pane-title">
+          <strong>pdf.js</strong>
+          <span class="sub">pdfjs-dist 6.5.438</span>
+          <span class="info" id="info-pdfjs"></span>
+        </div>
+        <div class="viewport" id="viewport-pdfjs">
+          <div class="canvas-wrap" id="wrap-pdfjs">
+            <canvas id="canvas-pdfjs" aria-hidden="true"></canvas>
+          </div>
+          <div class="error" id="error-pdfjs" hidden></div>
+        </div>
+      </section>
+    </div>
+    <script type="module" src="compare.js"></script>
+  </body>
+</html>

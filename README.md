@@ -65,6 +65,77 @@ decoders only instantiate their vector kernels when the target feature is on.
 Raster output can differ by one 8-bit step on antialiased edges; layout and
 text extraction are unchanged.
 
+## Viewer cache policy (browser host)
+
+The reference viewer keeps page bitmaps until the document is closed by
+default.  An embedder can manage the cache from the page JavaScript:
+
+```js
+// Available on the reference viewer page after it loads a document.
+window.torcularViewer.setCachePolicy({ mode: 'persistent' }); // default
+window.torcularViewer.setCachePolicy({ mode: 'window', maxPages: 8 });
+window.torcularViewer.releasePage(12);       // free one page bitmap + text/links
+window.torcularViewer.releaseAllPages();     // free all rendered page bitmaps
+window.torcularViewer.clearCache('display'); // wasm display/raster/text caches
+window.torcularViewer.stats();               // { renderedPages, canvasBytes, gpu, ... }
+```
+
+`stats().gpu` reports the reusable GPU surface pool: `contexts`, `acquires`,
+`releases`, `renders` and the actual backend `kinds`.  One shared WebGL2
+context is reused for every page and the finished raster is copied into the
+page's 2D canvas, so persistent page bitmaps do not exhaust the browser's
+active WebGL-context limit.
+
+`setCacheLimits({ displayPages, displayBytes, textPages, textBytes, imageBytes })`
+is forwarded to the wasm document.  `?cache=persistent` (default) and
+`?cache=window` select the initial policy; `?cache=window` uses the viewer's
+bounded 10-page window.  The compare page (`examples/compare.html`) loads the
+same `examples/pkg` bundle and the pinned pdfjs-dist assets prepared by
+`tools/serve-web-demo.sh`.
+
+### Debug registers and resource counters
+
+The full register contract is in
+`docs/notes/viewer-debug-registers.md`.  `window.torcularViewer.debug` exposes the viewer's control registers and
+read-only counters (also aliased as `window.torcularDebug`):
+
+```js
+window.torcularViewer.debug.registers();
+// prefetch.pages, render.deadline_ms, thumbnail.kv, trace.render,
+// trace.thumbnail, cache.mode, cache.max_pages, cache.provider,
+// render.requested, render.done, render.cancelled, thumbnail.*,
+// page_cache.released
+
+window.torcularViewer.debug.read('prefetch.pages');       // current value
+window.torcularViewer.debug.write('prefetch.pages', 8);   // 0..32
+window.torcularViewer.debug.write('render.deadline_ms', 15000);
+window.torcularViewer.debug.write('trace.render', 1);     // console traces
+const snapshot = await window.torcularViewer.debug.snapshot();
+// snapshot.worker contains document debugStats, gpu pool counters,
+// worker counters and the priority CPU queue; snapshot.thumbnailCache
+// contains the IndexedDB cache entry/byte counts.
+```
+
+The reference viewer uses a generic JS `CacheProvider` for its thumbnail K/V
+cache (default backend: IndexedDB).  Thumbnail keys include the source identity
+(file name/size/mtime or URL), page and width; a cache hit is drawn without
+asking wasm to rasterise the page again.  The cache survives reloads and is
+bounded only by the active backend's quota.  Hosts can replace the provider or
+inspect/clear it:
+
+```js
+window.torcularViewer.setCacheProvider(myCacheProvider); // get/getMany/set/...
+window.torcularViewer.cache.get(key);
+await window.torcularViewer.cache.getMany([key1, key2]);
+await window.torcularViewer.thumbnailCache.stats(); // { available, entries, bytes }
+await window.torcularViewer.thumbnailCache.clear();
+window.torcularViewer.thumbnailCache.setEnabled(false); // fall back to worker
+```
+
+Callers own prefixes such as `thumbnails|...`; the provider is a flat K/V store
+with batch `getMany`.  See `docs/notes/viewer-cache-provider.md` for the
+provider interface and a custom-backend example.
+
 Performance baseline: `tools/bench-wasm.sh file.pdf [...]` builds the Node
 bindings and times open/render/text/search/thumbnail against the real wasm
 module (see `docs/notes/wasm-performance.md`).

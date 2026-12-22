@@ -2,23 +2,24 @@
 //
 // The worker owns the wasm document; this page owns layout, lazy page
 // rendering, the DOM text layer, links, thumbnails, outline and search.
-// Only the pages near the viewport keep a bitmap, display list and text layer
-// (RENDER_WINDOW); thumbnails have their own bounded cache (THUMB_RETENTION).
-// A released page gets a fresh placeholder canvas and is re-rendered on
-// return.
+// Page bitmaps stay cached until the document is closed by default.  A host
+// can switch to the bounded viewport window through `window.torcularViewer`;
+// thumbnails keep their own bounded cache (THUMB_RETENTION).
 
 import { buildTextLayer } from './text-layer.js';
+import { createCacheProvider } from './cache-provider.js';
 
 const ZOOM_STEP = 1.25;
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 6;
 const BASE_DPI = 96;
 const DPR = Math.max(1, window.devicePixelRatio || 1);
-// Pages kept rendered around the viewport.  Each page holds a full-page
-// OffscreenCanvas bitmap, a display list and a DOM text layer, so the working
-// set must not grow with the document.  Outline data is small and stored once;
-// thumbnails have their own bounded cache below.
+// Pages rendered ahead of the viewport.  Visible pages use priority 2, this
+// prefetch window priority 5, so a jump to a distant page is not delayed by
+// speculative work.  Page bitmaps persist by default (see cachePolicy); the
+// bounded window mode uses RENDER_WINDOW around the visible pages.
 const RENDER_WINDOW = 10;
+const PREFETCH_PAGES = 4;
 const THUMB_RETENTION = 64;
 
 const statusEl = document.getElementById('status');
@@ -28,7 +29,9 @@ const thumbsEl = document.getElementById('thumbs');
 const outlineEl = document.getElementById('outline');
 const resultsEl = document.getElementById('results');
 const searchEl = document.getElementById('search');
-const zoomEl = document.getElementById('zoom');
+const zoomInput = document.getElementById('zoom-input');
+const pageInput = document.getElementById('page-input');
+const pageTotalEl = document.getElementById('page-total');
 const fieldsHeadingEl = document.getElementById('fields-heading');
 const fieldListEl = document.getElementById('field-list');
 const submitBtn = document.getElementById('submit-form');
@@ -52,13 +55,34 @@ const state = {
   pageEls: [],
   thumbEls: [],
   labels: [],
+  currentPage: 1,
+  rotations: new Map(),
+  cachePolicy: { mode: 'persistent' },
+  sourceKey: '',
+  cacheProvider: createCacheProvider(),
+  debug: {
+    prefetchPages: PREFETCH_PAGES,
+    renderDeadlineMs: 30000,
+    thumbnailKv: true,
+    traceRender: false,
+    traceThumbnail: false,
+  },
+  counters: {
+    renderRequested: 0,
+    renderDone: 0,
+    renderCancelled: 0,
+    thumbnailRequested: 0,
+    thumbnailCacheHits: 0,
+    thumbnailCacheMisses: 0,
+    thumbnailRendered: 0,
+    pageCacheReleased: 0,
+  },
   renderGeneration: 0,
   waiters: new Map(),
   formFields: [],
   signatures: [],
   assignments: new Map(),
   focusedField: null,
-  rotation: 0,
   source: null,
   restarts: 0,
   watchdog: null,
@@ -73,6 +97,17 @@ const state = {
 
 function setStatus(text) {
   statusEl.textContent = text;
+}
+
+function setZoomDisplay() {
+  zoomInput.value = String(Math.round(state.zoom * 100));
+}
+
+function updatePageDisplay() {
+  const total = Math.max(1, state.pages);
+  pageInput.max = String(total);
+  pageTotalEl.textContent = String(state.pages);
+  pageInput.value = String(Math.min(Math.max(1, state.currentPage), total));
 }
 
 function post(message) {
@@ -117,7 +152,7 @@ function handleMessage(message) {
         const fit = available / (widest * (96 / 72));
         state.zoom = Math.min(1.5, Math.max(MIN_ZOOM, fit));
         state.dpi = BASE_DPI * state.zoom * DPR;
-        zoomEl.textContent = `${Math.round(state.zoom * 100)}%`;
+        setZoomDisplay();
         post({ type: 'sizes', id: state.docId, dpi: state.dpi });
       } else if (message.dpi === state.dpi) {
         state.sizes = message.sizes;
@@ -166,6 +201,7 @@ function handleMessage(message) {
       // out of the window).  The page stays unrendered and is re-requested on
       // return.
       state.pending.delete(message.page);
+      state.counters.renderCancelled += 1;
       const entry = state.pageEls[message.page - 1];
       if (entry) {
         entry.rendered = false;
@@ -188,6 +224,9 @@ function handleMessage(message) {
       state.statsResolve = null;
       break;
     case 'error':
+      // Keep the worker stack in the console for diagnostics; the status bar
+      // only needs the concise message.
+      console.error('worker error', message.message, message.stack || '');
       setStatus(`error: ${message.message}`);
       break;
   }
@@ -200,9 +239,18 @@ function onReady(message) {
   state.pages = message.pages;
   state.labels = message.labels || [];
   state.sizes = [];
-  state.zoom = 1;
-  state.dpi = BASE_DPI;
-  zoomEl.textContent = '100%';
+  state.zoom = (
+    (() => {
+      const value = new URLSearchParams(location.search).get('zoom');
+      const parsed = Number(value);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+    })()
+  );
+  state.dpi = BASE_DPI * state.zoom * DPR;
+  setZoomDisplay();
+  state.currentPage = 1;
+  state.rotations = new Map();
+  updatePageDisplay();
   state.rendered.clear();
   state.pending.clear();
   state.visiblePages.clear();
@@ -211,7 +259,6 @@ function onReady(message) {
   state.formFields = [];
   state.signatures = message.signatures || [];
   state.assignments.clear();
-  state.rotation = 0;
   pagesEl.replaceChildren();
   thumbsEl.replaceChildren();
   state.pageEls = [];
@@ -235,9 +282,38 @@ function pageLabel(page) {
   return state.labels.find((entry) => entry.page === page)?.label || String(page);
 }
 
+function pageRotationTransform(rotation, cssWidth, cssHeight) {
+  switch (rotation) {
+    case 90:
+      return `translateX(${cssHeight}px) rotate(90deg)`;
+    case 180:
+      return `translate(${cssWidth}px, ${cssHeight}px) rotate(180deg)`;
+    case 270:
+      return `translateY(${cssWidth}px) rotate(270deg)`;
+    default:
+      return 'none';
+  }
+}
+
+function applyPageRotation(page) {
+  const entry = state.pageEls[page - 1];
+  if (!entry) return;
+  const [width, height] = state.sizes[page - 1] || [1, 1];
+  const cssWidth = width / DPR;
+  const cssHeight = height / DPR;
+  const rotation = state.rotations.get(page) ?? 0;
+  const quarter = rotation === 90 || rotation === 270;
+  entry.rotation = rotation;
+  entry.pageEl.style.width = `${quarter ? cssHeight : cssWidth}px`;
+  entry.pageEl.style.height = `${quarter ? cssWidth : cssHeight}px`;
+  entry.inner.style.width = `${cssWidth}px`;
+  entry.inner.style.height = `${cssHeight}px`;
+  entry.inner.style.transform = pageRotationTransform(rotation, cssWidth, cssHeight);
+}
+
 function buildPages() {
-  // A zoom/rotate rebuild creates fresh page canvases; drop the old bitmaps
-  // and caches instead of keeping a second window alive.
+  // A zoom rebuild creates fresh page canvases; drop the old bitmaps and
+  // caches instead of keeping a second set at the previous scale.
   const stale = [];
   for (let page = 1; page <= state.pageEls.length; page += 1) {
     if (state.pageEls[page - 1].rendered) stale.push(page);
@@ -262,7 +338,7 @@ function buildPages() {
         const page = Number(entry.target.dataset.page);
         if (entry.isIntersecting) {
           state.visiblePages.add(page);
-          ensureRendered(page, generation);
+          ensureRendered(page, generation, { priority: 2 });
         } else {
           state.visiblePages.delete(page);
         }
@@ -273,13 +349,15 @@ function buildPages() {
   );
   const thumbObserver = new IntersectionObserver(
     (entries) => {
+      const pages = [];
       for (const entry of entries) {
         if (entry.isIntersecting) {
           // Keep observing: an evicted thumbnail is requested again when the
           // user scrolls back to it.
-          requestThumbnail(Number(entry.target.dataset.page));
+          pages.push(Number(entry.target.dataset.page));
         }
       }
+      if (pages.length) requestThumbnails(pages);
     },
     // The aside scrolls, not the grid: rooting at `thumbsEl` would make every
     // thumbnail "intersect" its own full-height box and force a fetch of every
@@ -291,7 +369,8 @@ function buildPages() {
     const [width, height] = state.sizes[page - 1] || [1, 1];
     const cssWidth = width / DPR;
     const cssHeight = height / DPR;
-    const quarter = state.rotation === 90 || state.rotation === 270;
+    const rotation = state.rotations.get(page) ?? 0;
+    const quarter = rotation === 90 || rotation === 270;
     const pageEl = document.createElement('div');
     pageEl.className = 'page loading';
     pageEl.dataset.page = String(page);
@@ -305,12 +384,7 @@ function buildPages() {
     inner.className = 'page-inner';
     inner.style.width = `${cssWidth}px`;
     inner.style.height = `${cssHeight}px`;
-    inner.style.transform = {
-      0: 'none',
-      90: `translateX(${cssHeight}px) rotate(90deg)`,
-      180: `translate(${cssWidth}px, ${cssHeight}px) rotate(180deg)`,
-      270: `translateY(${cssWidth}px) rotate(270deg)`,
-    }[state.rotation];
+    inner.style.transform = pageRotationTransform(rotation, cssWidth, cssHeight);
     pageEl.appendChild(inner);
 
     const canvas = document.createElement('canvas');
@@ -338,7 +412,16 @@ function buildPages() {
     inner.appendChild(formLayer);
 
     pagesEl.appendChild(pageEl);
-    state.pageEls.push({ pageEl, inner, canvas, textLayer, linkLayer, formLayer, rendered: false });
+    state.pageEls.push({
+      pageEl,
+      inner,
+      canvas,
+      textLayer,
+      linkLayer,
+      formLayer,
+      rendered: false,
+      rotation,
+    });
     pageObserver.observe(pageEl);
 
     const thumb = document.createElement('div');
@@ -364,14 +447,33 @@ function buildPages() {
   }
   state.pageObservers = { pageObserver, thumbObserver };
   attachForms();
+  updatePageDisplay();
   setStatus(`${state.pages} page(s) at ${Math.round(state.zoom * 100)}%`);
 }
 
-function scrollToPage(page) {
-  const entry = state.pageEls[page - 1];
+function scrollToPage(page, { smooth = false } = {}) {
+  const target = Math.min(Math.max(1, Number(page) || 1), Math.max(1, state.pages));
+  const entry = state.pageEls[target - 1];
   if (!entry) return;
-  entry.pageEl.scrollIntoView({ block: 'start', behavior: 'smooth' });
-  highlightPage(page);
+  const generation = state.renderGeneration;
+  // A jump is interactive: cancel every queued page except the target, then
+  // request the target with the highest render priority.  The worker also
+  // supersedes an older render request for the same page.
+  const cancelled = [];
+  for (const pending of [...state.pending]) {
+    if (pending !== target && cancelPendingPage(pending)) cancelled.push(pending);
+  }
+  if (cancelled.length) {
+    post({ type: 'cancel', id: state.docId, pages: cancelled });
+  }
+  state.currentPage = target;
+  highlightPage(target);
+  updatePageDisplay();
+  entry.pageEl.scrollIntoView({ block: 'start', behavior: smooth ? 'smooth' : 'auto' });
+  if (!entry.rendered) {
+    ensureRendered(target, generation, { priority: 0, force: true });
+  }
+  prefetchFollowing(target);
 }
 
 let activeThumb = null;
@@ -386,7 +488,8 @@ function highlightPage(page) {
 /// Rotation by 90/270 maps the page onto the perpendicular axis and is left
 /// without a hint; 180 flips the page coordinates.
 function visiblePageSlice(entry) {
-  if (state.rotation !== 0 && state.rotation !== 180) return null;
+  const rotation = entry.rotation ?? 0;
+  if (rotation !== 0 && rotation !== 180) return null;
   const scrollerRect = scroller.getBoundingClientRect();
   const pageRect = entry.pageEl.getBoundingClientRect();
   if (pageRect.height <= 0) return null;
@@ -395,7 +498,7 @@ function visiblePageSlice(entry) {
   if (bottom <= top) return null;
   let start = top / pageRect.height;
   let end = bottom / pageRect.height;
-  if (state.rotation === 180) {
+  if (rotation === 180) {
     const flippedStart = 1 - end;
     const flippedEnd = 1 - start;
     start = flippedStart;
@@ -404,19 +507,25 @@ function visiblePageSlice(entry) {
   return { top: start, bottom: end };
 }
 
-function ensureRendered(page, generation) {
+function ensureRendered(page, generation, { priority = 5, force = false } = {}) {
   if (generation !== state.renderGeneration) return;
   const entry = state.pageEls[page - 1];
-  if (!entry || entry.rendered || state.pending.has(page)) return;
-  state.pending.add(page);
-  entry.pageEl.classList.add('loading');
+  if (!entry || entry.rendered) return;
+  const alreadyPending = state.pending.has(page);
+  if (alreadyPending && !force) return;
+  if (!alreadyPending) {
+    state.pending.add(page);
+    entry.pageEl.classList.add('loading');
+  }
   let canvas = null;
-  try {
-    canvas = entry.canvas.transferControlToOffscreen();
-  } catch {
-    // Already transferred (for example after a cache hit); the worker keeps
-    // the previous canvas for this page.
-    canvas = null;
+  if (!alreadyPending) {
+    try {
+      canvas = entry.canvas.transferControlToOffscreen();
+    } catch {
+      // Already transferred (for example after a cache hit); the worker keeps
+      // the previous canvas for this page.
+      canvas = null;
+    }
   }
   const render = {
     type: 'render',
@@ -424,7 +533,10 @@ function ensureRendered(page, generation) {
     page,
     dpi: state.dpi,
     renderer: state.renderer,
+    priority,
+    deadlineMs: state.debug.renderDeadlineMs,
   };
+  state.counters.renderRequested += 1;
   const viewport = visiblePageSlice(entry);
   if (viewport) render.viewport = viewport;
   if (canvas) {
@@ -434,8 +546,10 @@ function ensureRendered(page, generation) {
   } else {
     state.worker.postMessage(render);
   }
-  post({ type: 'text', id: state.docId, page });
-  post({ type: 'links', id: state.docId, page });
+  if (!alreadyPending) {
+    post({ type: 'text', id: state.docId, page });
+    post({ type: 'links', id: state.docId, page });
+  }
   armWatchdog();
 }
 
@@ -456,8 +570,44 @@ function onPageDone(message) {
   state.rendered.add(message.page);
   entry.pageEl.dataset.rendered = '1';
   entry.pageEl.classList.remove('loading');
+  state.counters.renderDone += 1;
+  if (state.debug.traceRender) {
+    console.debug('torcular render done', message.page, message.width, message.height);
+  }
   setStatus(`page ${message.page} of ${state.pages} — ${Math.round(state.zoom * 100)}%`);
+  if (message.page === state.currentPage) prefetchFollowing(message.page);
   scheduleTrim();
+}
+
+function updateCurrentPageFromViewport() {
+  if (!state.pageEls.length) return;
+  const top = scroller.getBoundingClientRect().top + 1;
+  let current = state.currentPage;
+  for (let page = 1; page <= state.pageEls.length; page += 1) {
+    const rect = state.pageEls[page - 1].pageEl.getBoundingClientRect();
+    if (rect.bottom > top) {
+      current = page;
+      break;
+    }
+  }
+  if (current !== state.currentPage) {
+    state.currentPage = current;
+    highlightPage(current);
+    updatePageDisplay();
+    prefetchFollowing(current);
+  }
+}
+
+function prefetchFollowing(page) {
+  if (!state.pages || state.printing) return;
+  const generation = state.renderGeneration;
+  const end = Math.min(state.pages, page + Math.max(0, Number(state.debug.prefetchPages) || 0));
+  for (let next = page + 1; next <= end; next += 1) {
+    const entry = state.pageEls[next - 1];
+    if (entry && !entry.rendered && !state.pending.has(next)) {
+      ensureRendered(next, generation, { priority: 5 });
+    }
+  }
 }
 
 function scheduleTrim() {
@@ -465,6 +615,7 @@ function scheduleTrim() {
   state.trimScheduled = true;
   requestAnimationFrame(() => {
     state.trimScheduled = false;
+    updateCurrentPageFromViewport();
     trimPageWindow();
   });
 }
@@ -504,12 +655,14 @@ function releasePage(page) {
   entry.canvas.replaceWith(canvas);
   entry.canvas = canvas;
   state.rendered.delete(page);
+  state.counters.pageCacheReleased += 1;
   return true;
 }
 
-/// Keeps at most RENDER_WINDOW pages rendered around the viewport.  Visible
-/// and in-flight pages are never released; everything else drops its bitmap
-/// (in the worker), display list and text layer.
+/// In bounded-window mode keeps at most RENDER_WINDOW pages rendered around
+/// the viewport.  The default persistent mode only cancels stale pending
+/// renders; page bitmaps remain until the document is closed or the host
+/// releases them.
 function trimPageWindow() {
   if (state.printing) return;
   const keep = new Set(state.visiblePages);
@@ -520,13 +673,17 @@ function trimPageWindow() {
     lo = Math.min(lo, page);
     hi = Math.max(hi, page);
   }
-  while (keep.size < RENDER_WINDOW) {
+  const renderWindow =
+    state.cachePolicy.mode === 'window' && Number(state.cachePolicy.maxPages) > 0
+      ? Number(state.cachePolicy.maxPages)
+      : RENDER_WINDOW;
+  while (keep.size < renderWindow) {
     let grown = false;
-    if (lo > 1 && keep.size < RENDER_WINDOW) {
+    if (lo > 1 && keep.size < renderWindow) {
       keep.add((lo -= 1));
       grown = true;
     }
-    if (hi < state.pages && keep.size < RENDER_WINDOW) {
+    if (hi < state.pages && keep.size < renderWindow) {
       keep.add((hi += 1));
       grown = true;
     }
@@ -541,6 +698,9 @@ function trimPageWindow() {
   }
   if (cancelled.length) {
     post({ type: 'cancel', id: state.docId, pages: cancelled });
+  }
+  if (state.cachePolicy.mode === 'persistent') {
+    return;
   }
   const released = [];
   for (let page = 1; page <= state.pages; page += 1) {
@@ -656,25 +816,121 @@ async function renderAllPages() {
   }
 }
 
+const THUMBNAIL_WIDTH = 120;
+const THUMBNAIL_PREFIX = 'thumbnails|';
+
+function thumbnailCacheKey(page, width) {
+  return `${THUMBNAIL_PREFIX}${state.sourceKey || 'unknown'}|${page}|${width}`;
+}
+
+async function putCachedThumbnail(page, width, height, data) {
+  if (!state.debug.thumbnailKv || !state.sourceKey) return false;
+  try {
+    return await state.cacheProvider.set(thumbnailCacheKey(page, width), {
+      width,
+      height,
+      data: new Uint8Array(data),
+    });
+  } catch {
+    return false;
+  }
+}
+
+async function thumbnailCacheStats() {
+  try {
+    return await state.cacheProvider.stats(THUMBNAIL_PREFIX);
+  } catch {
+    return { available: false, entries: 0, bytes: 0 };
+  }
+}
+
+async function clearThumbnailCache() {
+  try {
+    return await state.cacheProvider.clear(THUMBNAIL_PREFIX);
+  } catch {
+    return false;
+  }
+}
+
+function drawThumbnail(entry, page, width, height, data) {
+  entry.canvas.width = width;
+  entry.canvas.height = height;
+  const context = entry.canvas.getContext('2d');
+  const pixels = new Uint8ClampedArray(data);
+  context.putImageData(new ImageData(pixels, width, height), 0, 0);
+  entry.drawn = true;
+  entry.thumb.dataset.drawn = '1';
+  state.drawnThumbs.push(page);
+  trimThumbnails();
+}
+
+function requestThumbnails(pages) {
+  const width = THUMBNAIL_WIDTH;
+  const selected = [];
+  const seen = new Set();
+  for (const page of pages) {
+    if (seen.has(page)) continue;
+    seen.add(page);
+    const entry = state.thumbEls[page - 1];
+    if (!entry || entry.drawn || entry.requested) continue;
+    entry.requested = true;
+    state.counters.thumbnailRequested += 1;
+    selected.push({ page, entry });
+  }
+  if (selected.length === 0) return;
+
+  const renderMissing = (records) => {
+    for (const { page, entry } of records) {
+      if (!entry.requested || entry.drawn) continue;
+      state.counters.thumbnailCacheMisses += 1;
+      post({ type: 'thumbnail', id: state.docId, page, width });
+    }
+  };
+
+  if (!state.debug.thumbnailKv || !state.sourceKey) {
+    renderMissing(selected);
+    return;
+  }
+
+  const keys = selected.map(({ page }) => thumbnailCacheKey(page, width));
+  Promise.resolve(cacheGetMany(keys))
+    .then((values) => {
+      const missing = [];
+      selected.forEach(({ page, entry }, index) => {
+        if (!entry.requested || entry.drawn) return;
+        const cached = values?.[index];
+        if (cached && cached.width > 0 && cached.height > 0 && cached.data) {
+          entry.requested = false;
+          state.counters.thumbnailCacheHits += 1;
+          if (state.debug.traceThumbnail) {
+            console.debug('torcular thumbnail cache hit', page, width);
+          }
+          drawThumbnail(entry, page, cached.width, cached.height, cached.data);
+        } else {
+          missing.push({ page, entry });
+        }
+      });
+      renderMissing(missing);
+    })
+    .catch(() => renderMissing(selected));
+}
+
 function requestThumbnail(page) {
-  const entry = state.thumbEls[page - 1];
-  if (!entry || entry.drawn || entry.requested) return;
-  entry.requested = true;
-  post({ type: 'thumbnail', id: state.docId, page, width: 120 });
+  requestThumbnails([page]);
 }
 
 function onThumbnail(message) {
   const entry = state.thumbEls[message.page - 1];
   if (!entry) return;
-  entry.canvas.width = message.width;
-  entry.canvas.height = message.height;
-  const context = entry.canvas.getContext('2d');
-  const pixels = new Uint8ClampedArray(message.data);
-  context.putImageData(new ImageData(pixels, message.width, message.height), 0, 0);
-  entry.drawn = true;
-  entry.thumb.dataset.drawn = '1';
-  state.drawnThumbs.push(message.page);
-  trimThumbnails();
+  entry.requested = false;
+  state.counters.thumbnailRendered += 1;
+  if (state.debug.traceThumbnail) {
+    console.debug('torcular thumbnail render', message.page, message.width, message.height);
+  }
+  drawThumbnail(entry, message.page, message.width, message.height, message.data);
+  putCachedThumbnail(message.page, message.width, message.height, message.data).catch(
+    () => {},
+  );
 }
 
 function attachForms() {
@@ -1020,10 +1276,19 @@ function showSearchHit(hit) {
 }
 
 function setZoom(zoom) {
-  state.zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
+  state.zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(zoom) || 1));
   state.dpi = BASE_DPI * state.zoom * DPR;
-  zoomEl.textContent = `${Math.round(state.zoom * 100)}%`;
+  setZoomDisplay();
   post({ type: 'sizes', id: state.docId, dpi: state.dpi });
+}
+
+function commitZoomInput() {
+  const percent = Number(zoomInput.value);
+  if (Number.isFinite(percent) && percent > 0) {
+    setZoom(percent / 100);
+  } else {
+    setZoomDisplay();
+  }
 }
 
 function clearWatchdog() {
@@ -1135,6 +1400,7 @@ function openFile(file, { reset = true } = {}) {
   closeCurrentDocument();
   state.docId += 1;
   state.source = { kind: 'file', file };
+  state.sourceKey = `file:${file.name}:${file.size}:${file.lastModified || 0}`;
   if (reset) state.restarts = 0;
   state.rendered.clear();
   clearWatchdog();
@@ -1156,6 +1422,7 @@ function openUrl(url, { reset = true } = {}) {
   closeCurrentDocument();
   state.docId += 1;
   state.source = { kind: 'url', url };
+  state.sourceKey = `url:${url}`;
   if (reset) state.restarts = 0;
   state.rendered.clear();
   clearWatchdog();
@@ -1178,10 +1445,36 @@ document.getElementById('file').addEventListener('change', (event) => {
 
 document.getElementById('zoom-in').addEventListener('click', () => setZoom(state.zoom * ZOOM_STEP));
 document.getElementById('zoom-out').addEventListener('click', () => setZoom(state.zoom / ZOOM_STEP));
+function commitPageInput() {
+  const page = Number(pageInput.value);
+  if (Number.isFinite(page)) scrollToPage(page);
+  else updatePageDisplay();
+}
+pageInput.addEventListener('change', commitPageInput);
+pageInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    commitPageInput();
+    pageInput.blur();
+  }
+});
+document.getElementById('prev-page').addEventListener('click', () => scrollToPage(state.currentPage - 1));
+document.getElementById('next-page').addEventListener('click', () => scrollToPage(state.currentPage + 1));
+zoomInput.addEventListener('change', commitZoomInput);
+zoomInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    commitZoomInput();
+    zoomInput.blur();
+  }
+});
 document.getElementById('rotate').addEventListener('click', () => {
   if (!state.pages || !state.sizes.length) return;
-  state.rotation = (state.rotation + 90) % 360;
-  buildPages();
+  const page = Math.min(Math.max(1, state.currentPage), state.pages);
+  const rotation = ((state.rotations.get(page) ?? 0) + 90) % 360;
+  state.rotations.set(page, rotation);
+  applyPageRotation(page);
+  setStatus(`page ${page} rotated ${rotation}° — ${Math.round(state.zoom * 100)}%`);
 });
 
 document.getElementById('save').addEventListener('click', () => {
@@ -1253,6 +1546,197 @@ window.torcularStats = () =>
     }, 5000);
   });
 
+// Host cache policy and controls.  The default keeps every rendered page
+// bitmap until the document is closed; an embedder can switch to a bounded
+// viewport window or release individual pages from JS.
+function setCachePolicy(policy = {}) {
+  const mode = policy.mode === 'window' ? 'window' : 'persistent';
+  const maxPages = Number(policy.maxPages);
+  state.cachePolicy = {
+    mode,
+    maxPages: Number.isFinite(maxPages) && maxPages > 0 ? maxPages : RENDER_WINDOW,
+  };
+  scheduleTrim();
+  return { ...state.cachePolicy };
+}
+
+function releaseViewerPage(page) {
+  const target = Number(page);
+  if (!Number.isInteger(target) || target < 1 || target > state.pages) return false;
+  if (cancelPendingPage(target)) {
+    post({ type: 'cancel', id: state.docId, pages: [target] });
+  }
+  if (!releasePage(target)) return false;
+  post({ type: 'release', id: state.docId, pages: [target] });
+  return true;
+}
+
+function releaseAllViewerPages() {
+  const released = [];
+  for (let page = 1; page <= state.pages; page += 1) {
+    if (state.pageEls[page - 1]?.rendered && releasePage(page)) released.push(page);
+  }
+  if (released.length) {
+    post({ type: 'release', id: state.docId, pages: released });
+  }
+  return released.length;
+}
+
+function debugRegisters() {
+  return {
+    'prefetch.pages': state.debug.prefetchPages,
+    'render.deadline_ms': state.debug.renderDeadlineMs,
+    'thumbnail.kv': state.debug.thumbnailKv,
+    'trace.render': state.debug.traceRender,
+    'trace.thumbnail': state.debug.traceThumbnail,
+    'cache.mode': state.cachePolicy.mode,
+    'cache.max_pages': state.cachePolicy.maxPages,
+    'cache.provider': state.cacheProvider?.constructor?.name || 'custom',
+    'render.requested': state.counters.renderRequested,
+    'render.done': state.counters.renderDone,
+    'render.cancelled': state.counters.renderCancelled,
+    'thumbnail.requested': state.counters.thumbnailRequested,
+    'thumbnail.cache_hits': state.counters.thumbnailCacheHits,
+    'thumbnail.cache_misses': state.counters.thumbnailCacheMisses,
+    'thumbnail.rendered': state.counters.thumbnailRendered,
+    'page_cache.released': state.counters.pageCacheReleased,
+  };
+}
+
+function debugRead(name) {
+  const registers = debugRegisters();
+  if (!(name in registers)) throw new Error(`unknown debug register ${name}`);
+  return registers[name];
+}
+
+function debugWrite(name, value) {
+  switch (name) {
+    case 'prefetch.pages': {
+      const pages = Math.max(0, Math.min(32, Number(value) || 0));
+      state.debug.prefetchPages = pages;
+      return pages;
+    }
+    case 'render.deadline_ms': {
+      const deadline = Number(value);
+      if (!Number.isFinite(deadline) || deadline <= 0) {
+        throw new Error('render.deadline_ms must be positive');
+      }
+      state.debug.renderDeadlineMs = deadline;
+      return deadline;
+    }
+    case 'thumbnail.kv':
+      state.debug.thumbnailKv = Boolean(value);
+      return state.debug.thumbnailKv;
+    case 'trace.render':
+      state.debug.traceRender = Boolean(value);
+      return state.debug.traceRender;
+    case 'trace.thumbnail':
+      state.debug.traceThumbnail = Boolean(value);
+      return state.debug.traceThumbnail;
+    case 'cache.mode':
+      return setCachePolicy({ mode: value, maxPages: state.cachePolicy.maxPages }).mode;
+    case 'cache.max_pages':
+      return setCachePolicy({
+        mode: 'window',
+        maxPages: Math.max(1, Number(value) || RENDER_WINDOW),
+      }).maxPages;
+    default:
+      throw new Error(`debug register ${name} is read-only or unknown`);
+  }
+}
+
+async function debugSnapshot() {
+  const [worker, thumbnailCache] = await Promise.all([
+    window.torcularStats(),
+    thumbnailCacheStats(),
+  ]);
+  return {
+    viewer: {
+      cacheProvider: state.cacheProvider?.constructor?.name || 'custom',
+      pages: state.pages,
+      page: state.currentPage,
+      zoom: state.zoom,
+      rotation: state.pageEls[state.currentPage - 1]?.rotation ?? 0,
+      renderedPages: state.rendered.size,
+      pendingPages: [...state.pending],
+      visiblePages: [...state.visiblePages],
+      renderedThumbs: state.drawnThumbs.length,
+      renderGeneration: state.renderGeneration,
+    },
+    registers: debugRegisters(),
+    counters: { ...state.counters },
+    worker,
+    thumbnailCache,
+  };
+}
+
+function setCacheProvider(provider) {
+  if (!provider || typeof provider !== 'object') {
+    throw new TypeError('setCacheProvider expects an object');
+  }
+  for (const method of ['get', 'set', 'delete', 'clear', 'stats']) {
+    if (typeof provider[method] !== 'function') {
+      throw new TypeError(`cache provider is missing ${method}()`);
+    }
+  }
+  state.cacheProvider = provider;
+  return provider;
+}
+
+function cacheGetMany(keys) {
+  if (!Array.isArray(keys)) return Promise.reject(new TypeError('keys must be an array'));
+  if (typeof state.cacheProvider.getMany === 'function') {
+    return state.cacheProvider.getMany(keys);
+  }
+  return Promise.all(keys.map((key) => state.cacheProvider.get(key)));
+}
+
+const cacheApi = {
+  get: (key) => state.cacheProvider.get(key),
+  getMany: (keys) => cacheGetMany(keys),
+  set: (key, value) => state.cacheProvider.set(key, value),
+  delete: (key) => state.cacheProvider.delete(key),
+  clear: (prefix = '') => state.cacheProvider.clear(prefix),
+  stats: (prefix = '') => state.cacheProvider.stats(prefix),
+};
+
+const debugApi = {
+  registers: debugRegisters,
+  read: debugRead,
+  write: debugWrite,
+  snapshot: debugSnapshot,
+};
+
+window.torcularViewer = {
+  setCachePolicy,
+  getCachePolicy: () => ({ ...state.cachePolicy }),
+  releasePage: releaseViewerPage,
+  releaseAllPages: releaseAllViewerPages,
+  clearCache: (kind = 'all') => post({ type: 'cache-clear', id: state.docId, kind }),
+  setCacheLimits: (limits = {}) => post({ type: 'cache-limits', id: state.docId, limits }),
+  setCacheProvider,
+  getCacheProvider: () => state.cacheProvider,
+  cache: cacheApi,
+  stats: () => window.torcularStats(),
+  resources: () => window.torcularStats(),
+  goToPage: (page) => scrollToPage(page),
+  setZoomPercent: (percent) => setZoom(Number(percent) / 100),
+  thumbnailCache: {
+    stats: thumbnailCacheStats,
+    clear: clearThumbnailCache,
+    setEnabled: (enabled) => {
+      state.debug.thumbnailKv = Boolean(enabled);
+      return state.debug.thumbnailKv;
+    },
+  },
+  debug: debugApi,
+};
+window.torcularDebug = debugApi;
+
+const cacheMode = new URLSearchParams(location.search).get('cache');
+if (cacheMode === 'window' || cacheMode === 'persistent') {
+  state.cachePolicy = { mode: cacheMode, maxPages: RENDER_WINDOW };
+}
 const autoFile = new URLSearchParams(location.search).get('file');
 startWorker();
 if (autoFile) {
