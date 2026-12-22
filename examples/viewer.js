@@ -1019,11 +1019,13 @@ function onThumbnail(message) {
     console.debug('torcular thumbnail render', message.page, message.width, message.height);
   }
   drawThumbnail(entry, message.page, message.width, message.height, message.data);
+  const pageEntry = state.pageEls[message.page - 1];
   if (
-    !entry.rendered &&
+    pageEntry &&
+    !pageEntry.rendered &&
     (message.page === state.currentPage || state.visiblePages.has(message.page))
   ) {
-    paintPagePreview(entry, state.thumbPreviewData.get(message.page));
+    paintPagePreview(pageEntry, state.thumbPreviewData.get(message.page));
   }
   putCachedThumbnail(message.page, message.width, message.height, message.data).catch(
     () => {},

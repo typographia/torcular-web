@@ -98,6 +98,10 @@
         pointer-events: none;
         z-index: 1;
       }
+      /* `hidden` is only a UA rule (display:none); the author display:block
+         above wins over it.  Keep the cached thumbnail hidden once the full
+         raster is ready, otherwise it permanently covers the sharp canvas. */
+      .page .page-preview[hidden] { display: none; }
       .page.has-preview.loading::after { display: none; }
       .page .text-layer {
         position: absolute;
