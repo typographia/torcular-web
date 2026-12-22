@@ -80,6 +80,45 @@ impl TorcularDocument {
         Ok((width, height, pixels))
     }
 
+    /// Rasterises a whole page with a viewport rotation override (multiples
+    /// of 90).  Used by the pdf.js-compatible viewport API when a caller asks
+    /// for a rotation other than the page's intrinsic `/Rotate`; the normal
+    /// render path keeps using `render_tile` and its raster cache.
+    #[wasm_bindgen(js_name = renderPageRotated)]
+    pub fn render_page_rotated(
+        &mut self,
+        page: u32,
+        dpi: f32,
+        rotation: i32,
+    ) -> Result<JsValue, JsValue> {
+        if !dpi.is_finite() || dpi <= 0.0 {
+            return Err(js_error("dpi must be a positive finite number"));
+        }
+        let rotation = rotation.rem_euclid(360);
+        if rotation % 90 != 0 {
+            return Err(js_error(
+                "rotation must be a multiple of 90 degrees",
+            ));
+        }
+        let info = self.page_info(page)?.clone();
+        let (display, _) = self.display_for_page(&info).map_err(js_error)?;
+        let mut viewport = Viewport::from_page_box(&info.page_box, dpi);
+        viewport.rotate = rotation;
+        let width = viewport.pixel_width();
+        let height = viewport.pixel_height();
+        let pixmap = render(&display, &viewport).map_err(|error| js_error(error.message))?;
+        let pixels = opaque_rgba_owned(pixmap);
+        let object = js_sys::Object::new();
+        set_property(&object, "width", &JsValue::from_f64(f64::from(width)));
+        set_property(&object, "height", &JsValue::from_f64(f64::from(height)));
+        set_property(
+            &object,
+            "data",
+            &js_sys::Uint8Array::from(pixels.as_slice()),
+        );
+        Ok(object.into())
+    }
+
     /// Number of page display lists built (not tile blits).
     pub fn render_count(&self) -> u32 {
         self.renders

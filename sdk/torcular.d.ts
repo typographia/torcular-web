@@ -115,6 +115,8 @@ export interface TextItem {
   angle: number;
   fontSize: number;
   fontName: string;
+  /** Full text rendering matrix `[a, b, c, d, e, f]` in PDF user space. */
+  matrix: [number, number, number, number, number, number];
   vertical: boolean;
   rtl: boolean;
   textObject: number;
@@ -182,6 +184,7 @@ export interface Annotation {
   author: string | null;
   name: string | null;
   flags: number;
+  hasAppearance: boolean;
   color: string | null;
   uri: string | null;
   modificationDate: string | null;
@@ -388,6 +391,26 @@ export interface Thumbnail {
   height: number;
   /** Straight-alpha RGBA. */
   data: Uint8Array;
+}
+
+/** A rotated whole-page raster from `renderPageRotated`. */
+export interface RenderedPage {
+  width: number;
+  height: number;
+  /** Straight-alpha RGBA. */
+  data: Uint8Array;
+}
+
+/** Page geometry for pdf.js-compatible viewports. */
+export interface PageGeometry {
+  /** CropBox `[xMin, yMin, xMax, yMax]` in PDF user space (before `/Rotate`). */
+  view: [number, number, number, number];
+  /** Normalized `/Rotate` in degrees (0, 90, 180 or 270). */
+  rotate: number;
+  /** `/UserUnit` scale factor. */
+  userUnit: number;
+  /** Indirect page object reference. */
+  ref: { num: number; gen: number };
 }
 
 /** A host-supplied font for `set_host_fonts`. */
@@ -628,6 +651,11 @@ export class TorcularDocument {
   /** Raster size `[width, height]` of a page (1-based) at `dpi`. */
   page_size(page: number, dpi: number): PixelSize;
   /**
+   * Page geometry for pdf.js-compatible viewports: CropBox `view`,
+   * normalized `rotate`, `userUnit` and indirect object `ref`.
+   */
+  pageGeometry(page: number): PageGeometry;
+  /**
    * Damage token for a page: changes when the page's cached raster is
    * filled or dropped, so callers can keep their own tile copies.
    */
@@ -683,6 +711,12 @@ export class TorcularDocument {
     height: number,
     maxMs: number,
   ): Uint8Array;
+  /**
+   * Rasterises a whole page with a viewport rotation override (a multiple
+   * of 90 degrees).  Used by pdf.js-compatible viewports when the caller
+   * requests a rotation different from the page's intrinsic `/Rotate`.
+   */
+  renderPageRotated(page: number, dpi: number, rotation: number): RenderedPage;
   /** Number of page display lists built (not tile blits). */
   render_count(): number;
   /**
@@ -725,6 +759,8 @@ export class TorcularDocument {
   links(page?: number | null): LinkInfo[];
   /** Nested outline (bookmark) tree. */
   outline(): OutlineNode[];
+  /** Whether the catalog carries an explicit `/PageLabels` tree. */
+  hasPageLabels(): boolean;
   /** Page labels (`/PageLabels`) with 1-based pages. */
   page_labels(): PageLabel[];
   /** Embedded files (`/EmbeddedFiles`): metadata only, no payload bytes. */

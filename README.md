@@ -3,7 +3,9 @@
 Torcular's wasm/browser adapter and JavaScript SDK.  The Rust crate is the
 `wasm-bindgen` boundary; `sdk/` carries the TypeScript declarations and package
 metadata, and `examples/` holds the minimal demo, the continuous-scroll viewer,
-the loader and the worker.
+the loader, the worker and `pdfjs-compat.js` (a pdfjs-dist-shaped JS API; see
+`docs/notes/pdfjs-compat.md` in the umbrella repo and
+`tools/test-pdfjs-compat.sh`).
 
 ## Renderer chain: where "the Vulkan branch" goes
 

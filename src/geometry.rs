@@ -396,6 +396,66 @@ impl TorcularDocument {
         }
         array
     }
+
+    /// Page geometry for pdf.js-compatible viewports:
+    /// `{view: [xMin, yMin, xMax, yMax], rotate, userUnit, ref: {num, gen}}`.
+    /// `view` is the CropBox in PDF user space (before `/Rotate`), and
+    /// `rotate` is the page's normalized `/Rotate` in degrees.
+    #[wasm_bindgen(js_name = pageGeometry)]
+    pub fn page_geometry(&self, page: u32) -> Result<JsValue, JsValue> {
+        let info = self.page_info(page).map_err(js_error)?;
+        let crop = &info.page_box.crop;
+        let view = js_sys::Array::new();
+        for value in [
+            crop.left as f64 / 1_000_000.0,
+            crop.bottom as f64 / 1_000_000.0,
+            crop.right as f64 / 1_000_000.0,
+            crop.top as f64 / 1_000_000.0,
+        ] {
+            view.push(&JsValue::from_f64(value));
+        }
+        let object = js_sys::Object::new();
+        set_property(&object, "view", &view);
+        set_property(
+            &object,
+            "rotate",
+            &JsValue::from_f64(f64::from(info.page_box.rotate.rem_euclid(360))),
+        );
+        set_property(
+            &object,
+            "userUnit",
+            &JsValue::from_f64(info.page_box.user_unit_micro as f64 / 1_000_000.0),
+        );
+        let reference = js_sys::Object::new();
+        set_property(
+            &reference,
+            "num",
+            &JsValue::from_f64(f64::from(info.object_id.0)),
+        );
+        set_property(
+            &reference,
+            "gen",
+            &JsValue::from_f64(f64::from(info.object_id.1)),
+        );
+        set_property(&object, "ref", &reference);
+        Ok(object.into())
+    }
+}
+
+/// CropBox, normalized `/Rotate` and `/UserUnit` for tests and native hosts.
+#[cfg(test)]
+pub(crate) fn page_geometry_parts(info: &PageInfo) -> ([f64; 4], i32, f64) {
+    let crop = &info.page_box.crop;
+    (
+        [
+            crop.left as f64 / 1_000_000.0,
+            crop.bottom as f64 / 1_000_000.0,
+            crop.right as f64 / 1_000_000.0,
+            crop.top as f64 / 1_000_000.0,
+        ],
+        info.page_box.rotate.rem_euclid(360),
+        info.page_box.user_unit_micro as f64 / 1_000_000.0,
+    )
 }
 /// Affine display -> user matrix for a page box: `ux = a*dx + b*dy + e`,
 /// `uy = c*dx + d*dy + f` (display points are top-left origin after /Rotate).

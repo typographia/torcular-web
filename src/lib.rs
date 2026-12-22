@@ -102,6 +102,7 @@ pub(crate) struct AnnotationInfo {
     pub(crate) uri: Option<String>,
     pub(crate) modification_date: Option<String>,
     pub(crate) flags: u32,
+    pub(crate) has_appearance: bool,
     pub(crate) color: Option<[f32; 3]>,
 }
 

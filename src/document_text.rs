@@ -150,6 +150,11 @@ impl TorcularDocument {
             set_property(&object, "angle", &JsValue::from_f64(angle));
             set_property(&object, "fontSize", &JsValue::from_f64(item.font_size));
             set_property(&object, "fontName", &JsValue::from_str(&item.font));
+            let matrix = js_sys::Array::new();
+            for value in item.matrix {
+                matrix.push(&JsValue::from_f64(value));
+            }
+            set_property(&object, "matrix", &matrix);
             set_property(&object, "vertical", &JsValue::from_bool(item.vertical));
             set_property(&object, "rtl", &JsValue::from_bool(item.dir == torcular_layout::TextDirection::Rtl));
             set_property(&object, "textObject", &JsValue::from_f64(f64::from(item.text_object)));

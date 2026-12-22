@@ -266,6 +266,24 @@ impl TorcularDocument {
         hits
     }
 
+    /// Whether the catalog carries an explicit `/PageLabels` number tree.
+    /// `page_labels()` always returns effective labels (default numeric
+    /// labels included); pdf.js's `getPageLabels()` returns null when the
+    /// document has no label tree.
+    #[wasm_bindgen(js_name = hasPageLabels)]
+    pub fn has_page_labels(&self) -> bool {
+        let lazy_document = self.lazy.as_ref().and_then(|lazy| {
+            lazy.catalog_document(&self.document, b"PageLabels", &[b"P"])
+                .ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        document
+            .catalog()
+            .ok()
+            .and_then(|catalog| catalog.get(b"PageLabels").ok())
+            .is_some()
+    }
+
     /// Page labels (`/PageLabels`): `[{page, label}]` with 1-based pages.
     pub fn page_labels(&self) -> js_sys::Array {
         let array = js_sys::Array::new();
@@ -350,6 +368,11 @@ impl TorcularDocument {
                 "flags",
                 &JsValue::from_f64(f64::from(annotation.flags)),
             );
+            set_property(
+                &object,
+                "hasAppearance",
+                &JsValue::from_bool(annotation.has_appearance),
+            );
             match annotation.color {
                 Some([r, g, b]) => {
                     let color = js_sys::Array::new();
@@ -418,6 +441,7 @@ impl TorcularDocument {
                 uri: annotation.uri,
                 modification_date: annotation.modification_date,
                 flags: annotation.flags,
+                has_appearance: annotation.has_appearance,
                 color: annotation.color,
             });
         }

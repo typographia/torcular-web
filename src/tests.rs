@@ -441,6 +441,10 @@
 
         let handle = TorcularDocument::open(&bytes).unwrap();
         assert_eq!(handle.page_size_impl(1, 72.0).unwrap(), [792, 612]);
+        let (view, rotate, user_unit) = page_geometry_parts(handle.page_info(1).unwrap());
+        assert_eq!(view, [0.0, 0.0, 612.0, 792.0]);
+        assert_eq!(rotate, 90);
+        assert_eq!(user_unit, 1.0);
         let lines = handle.page_text_lines_impl(1).unwrap();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0].text, "rotated");
