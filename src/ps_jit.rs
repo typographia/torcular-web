@@ -105,6 +105,7 @@ export function ps_jit_host_free(slot) {
     thread_local! {
         static CACHE: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
         static NEXT_SLOT: Cell<usize> = const { Cell::new(0) };
+        static FREE_SLOTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         static REGISTERED: Cell<bool> = const { Cell::new(false) };
     }
 
@@ -121,7 +122,10 @@ export function ps_jit_host_free(slot) {
         REGISTERED.with(|flag| flag.set(true));
     }
 
-    fn next_slot() -> Option<usize> {
+    fn allocate_slot() -> Option<usize> {
+        if let Some(slot) = FREE_SLOTS.with(|free| free.borrow_mut().pop()) {
+            return Some(slot);
+        }
         NEXT_SLOT.with(|next| {
             let slot = next.get();
             if slot >= SLOT_COUNT {
@@ -132,18 +136,27 @@ export function ps_jit_host_free(slot) {
         })
     }
 
+    fn release_slot(slot: usize) {
+        FREE_SLOTS.with(|free| free.borrow_mut().push(slot));
+    }
+
     fn compile_slot(source: &str, inputs: usize, outputs: usize) -> Option<usize> {
         let compiled = compile_with(source, inputs, outputs, MemoryMode::Imported).ok()?;
-        let slot = next_slot()?;
+        let slot = allocate_slot()?;
         let table_slot = slot_table_index(slot);
         let ptr = compiled.bytes.as_ptr() as usize as u32;
         let len = compiled.bytes.len() as u32;
         let status = ps_jit_host_compile(ptr, len, table_slot, 0);
-        (status == 0).then_some(slot)
+        if status != 0 {
+            release_slot(slot);
+            return None;
+        }
+        Some(slot)
     }
 
     fn free_slot(slot: usize) {
         ps_jit_host_free(slot_table_index(slot));
+        release_slot(slot);
     }
 
     fn slot_for(source: &str, inputs: usize, outputs: usize) -> Option<usize> {
