@@ -10,8 +10,9 @@ use std::sync::Arc;
 use torcular_content::ps_ir::PsProgram;
 use torcular_content::ps_vm::{
     compile_program_spanned, parse_ps_program_spanned, ContextRegister, ControlRegister,
-    DebugRegister, PageContent, PageSnapshot, RunOutcome, StepOutcome, TraceFrame, Vm,
-    VmCheckpoint, VmErrorReport, VmMode,
+    DebugRegister, FontMetrics, HostCommand, HostRegister, ImageSpec, PageContent, PageSnapshot,
+    RunOutcome, StepOutcome, TraceFrame, Vm, VmCheckpoint, VmErrorReport, VmMode,
+    HOST_COMMAND_ARGS,
 };
 
 fn error_js(error: impl std::fmt::Display) -> JsValue {
@@ -37,6 +38,28 @@ fn frame_js(frame: &TraceFrame) -> JsValue {
         "stackDepth",
         JsValue::from_f64(f64::from(frame.stack_depth)),
     );
+    object.into()
+}
+
+fn host_command_js(command: &HostCommand) -> JsValue {
+    let object = js_sys::Object::new();
+    set_property(
+        &object,
+        "opcode",
+        JsValue::from_f64(f64::from(command.opcode)),
+    );
+    set_property(
+        &object,
+        "name",
+        command
+            .opcode_name()
+            .map_or(JsValue::NULL, JsValue::from_str),
+    );
+    let args = js_sys::Array::new_with_length(HOST_COMMAND_ARGS as u32);
+    for (index, value) in command.args.iter().enumerate() {
+        args.set(index as u32, JsValue::from_f64(f64::from(*value)));
+    }
+    set_property(&object, "args", args.into());
     object.into()
 }
 
@@ -84,6 +107,8 @@ fn control_register(name: &str) -> Result<ControlRegister, JsValue> {
         "step_limit" => Ok(ControlRegister::StepLimit),
         "debug_enabled" => Ok(ControlRegister::DebugEnabled),
         "sample_period" => Ok(ControlRegister::SamplePeriod),
+        "host_command_count" => Ok(ControlRegister::HostCommandCount),
+        "device_flags" => Ok(ControlRegister::DeviceFlags),
         other => Err(error_js(format!("unknown VM control register {other:?}"))),
     }
 }
@@ -170,12 +195,13 @@ impl TorcularPsVm {
         }
     }
 
-    /// 0 = Executed, 1 = PageBoundary, 2 = Completed.
+    /// 0 = Executed, 1 = PageBoundary, 2 = Completed, 3 = watchpoint.
     pub fn step(&mut self) -> Result<u32, JsValue> {
         match self.vm.step().map_err(error_js)? {
             StepOutcome::Executed => Ok(0),
             StepOutcome::PageBoundary => Ok(1),
             StepOutcome::Completed => Ok(2),
+            StepOutcome::Breakpoint => Ok(3),
         }
     }
 
@@ -262,7 +288,7 @@ impl TorcularPsVm {
         span_js(self.vm.source_span(proc, pc))
     }
 
-    /// Encodes a self-contained `PSVC` v4 checkpoint for the unit host.
+    /// Encodes a self-contained `PSVC` v6 checkpoint for the unit host.
     pub fn checkpoint(&self) -> Result<Vec<u8>, JsValue> {
         self.vm.checkpoint().encode().map_err(error_js)
     }
@@ -299,7 +325,135 @@ impl TorcularPsVm {
         self.vm.clear_context();
     }
 
-    /// Encodes a compact `PSPS` v1 page snapshot.  The program IR is kept by
+    /// Stops after an instruction changes one context register.
+    #[wasm_bindgen(js_name = setContextWatchpoint)]
+    pub fn set_context_watchpoint(&mut self, name: &str) -> Result<(), JsValue> {
+        let register = ContextRegister::from_name(name)
+            .ok_or_else(|| error_js(format!("unknown context register {name:?}")))?;
+        self.vm.set_context_watchpoint(register);
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = clearContextWatchpoint)]
+    pub fn clear_context_watchpoint(&mut self, name: &str) -> Result<(), JsValue> {
+        let register = ContextRegister::from_name(name)
+            .ok_or_else(|| error_js(format!("unknown context register {name:?}")))?;
+        self.vm.clear_context_watchpoint(register);
+        Ok(())
+    }
+
+    /// Reads one numeric host/device register by name.
+    #[wasm_bindgen(js_name = readHost)]
+    pub fn read_host(&self, name: &str) -> Result<f64, JsValue> {
+        let register = HostRegister::from_name(name)
+            .ok_or_else(|| error_js(format!("unknown host register {name:?}")))?;
+        Ok(f64::from(self.vm.read_host(register)))
+    }
+
+    /// Writes one numeric host/device register by name.
+    #[wasm_bindgen(js_name = writeHost)]
+    pub fn write_host(&mut self, name: &str, value: f64) -> Result<(), JsValue> {
+        if !value.is_finite() {
+            return Err(error_js("host register value must be finite"));
+        }
+        let register = HostRegister::from_name(name)
+            .ok_or_else(|| error_js(format!("unknown host register {name:?}")))?;
+        self.vm.write_host(register, value as f32);
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = clearHost)]
+    pub fn clear_host(&mut self) {
+        self.vm.clear_host();
+    }
+
+    /// Registers glyph advances for a numeric font id (simple 1-byte codes).
+    #[wasm_bindgen(js_name = defineFont)]
+    pub fn define_font(&mut self, id: u32, widths: &[f32], default_width: f32) {
+        self.vm
+            .define_font(id, FontMetrics::new(widths.to_vec(), default_width));
+    }
+
+    #[wasm_bindgen(js_name = clearFonts)]
+    pub fn clear_fonts(&mut self) {
+        self.vm.clear_fonts();
+    }
+
+    /// Reclaims save frames no reachable save object can restore.
+    /// Registers 8-bit packed image samples for a numeric image id.
+    #[wasm_bindgen(js_name = defineImage)]
+    pub fn define_image(&mut self, id: u32, width: u32, height: u32, components: u8, data: &[u8]) {
+        self.vm.define_image(
+            id,
+            ImageSpec {
+                width,
+                height,
+                components,
+                data: data.to_vec(),
+            },
+        );
+    }
+
+    #[wasm_bindgen(js_name = clearImages)]
+    pub fn clear_images(&mut self) {
+        self.vm.clear_images();
+    }
+
+    /// Returns the registered image samples for `id`.
+    #[wasm_bindgen(js_name = imageData)]
+    pub fn image_data(&self, id: u32) -> Option<Vec<u8>> {
+        self.vm.image_spec(id).map(|image| image.data.clone())
+    }
+
+    #[wasm_bindgen(js_name = saveFrameCount)]
+    pub fn save_frame_count(&self) -> f64 {
+        self.vm.save_frame_count() as f64
+    }
+
+    /// Reads one glyph advance (text-space units at font size 1).
+    #[wasm_bindgen(js_name = fontWidth)]
+    pub fn font_width(&self, id: u32, code: u16) -> Option<f32> {
+        self.vm.font_metrics(id).map(|metrics| metrics.width(code))
+    }
+
+    /// Stops after an instruction changes one host/device register.
+    #[wasm_bindgen(js_name = setHostWatchpoint)]
+    pub fn set_host_watchpoint(&mut self, name: &str) -> Result<(), JsValue> {
+        let register = HostRegister::from_name(name)
+            .ok_or_else(|| error_js(format!("unknown host register {name:?}")))?;
+        self.vm.set_host_watchpoint(register);
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = clearHostWatchpoint)]
+    pub fn clear_host_watchpoint(&mut self, name: &str) -> Result<(), JsValue> {
+        let register = HostRegister::from_name(name)
+            .ok_or_else(|| error_js(format!("unknown host register {name:?}")))?;
+        self.vm.clear_host_watchpoint(register);
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = clearWatchpoints)]
+    pub fn clear_watchpoints(&mut self) {
+        self.vm.clear_watchpoints();
+    }
+
+    #[wasm_bindgen(js_name = hostCommandCount)]
+    pub fn host_command_count(&self) -> f64 {
+        self.vm.host_command_count() as f64
+    }
+
+    /// Drains pending numeric host commands: `[{opcode, name, args:[...]}]`.
+    #[wasm_bindgen(js_name = takeHostCommands)]
+    pub fn take_host_commands(&mut self) -> js_sys::Array {
+        self.vm
+            .take_host_commands()
+            .iter()
+            .map(host_command_js)
+            .collect::<js_sys::Array>()
+    }
+
+    /// Encodes a compact `PSPS` v3 page snapshot.  The program IR is kept by
     /// this VM and replaced by its 32-byte digest in the payload, so a page
     /// jump snapshot stays small regardless of program size.
     #[wasm_bindgen(js_name = pageSnapshot)]
@@ -324,7 +478,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes a self-contained `PSPC` v1 page content (program IR + context
+    /// Encodes a self-contained `PSPC` v5 page content (program IR + context
     /// + compact VM snapshot).  Unlike `pageSnapshot`, this can be restored
     /// without separately retaining the program IR.
     #[wasm_bindgen(js_name = pageContent)]
@@ -334,7 +488,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes minimal `PSPC` v2 page content: page program IR + context
+    /// Encodes minimal `PSPC` v5 page content: page program IR + context
     /// registers only (no VM stacks/dicts/save snapshot).  Use this when the
     /// page PS is self-contained and starts from a fresh VM.
     #[wasm_bindgen(js_name = pageProgramContent)]
@@ -344,7 +498,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Restores a self-contained `PSPC` v2 page content, replacing the loaded
+    /// Restores a self-contained `PSPC` v5 page content, replacing the loaded
     /// program and VM state.  Debug counters and breakpoints are reset.
     #[wasm_bindgen(js_name = restorePageContent)]
     pub fn restore_page_content(&mut self, bytes: &[u8]) -> Result<(), JsValue> {

@@ -107,6 +107,9 @@ export function ps_jit_host_free(slot) {
         static NEXT_SLOT: Cell<usize> = const { Cell::new(0) };
         static FREE_SLOTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         static REGISTERED: Cell<bool> = const { Cell::new(false) };
+        /// Reused operand-stack/scratch region; avoids a 32 KiB allocation
+        /// on every sampled-shading batch.
+        static SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     }
 
     const MAX_PROGRAMS: usize = 64;
@@ -209,14 +212,22 @@ export function ps_jit_host_free(slot) {
             return Some(Vec::new());
         }
         let mut output = vec![0.0f32; count * outputs];
-        let scratch = vec![0.0f32; STACK_BYTES as usize / 4];
-        let status = call_slot(
-            slot,
-            scratch.as_ptr() as usize as u32,
-            input_data.as_ptr() as usize as u32,
-            output.as_mut_ptr() as usize as u32,
-            count as u32,
-        );
+        let slots = STACK_BYTES as usize / 4;
+        let status = SCRATCH.with(|scratch| {
+            let Ok(mut scratch) = scratch.try_borrow_mut() else {
+                return None;
+            };
+            if scratch.len() < slots {
+                scratch.resize(slots, 0.0);
+            }
+            Some(call_slot(
+                slot,
+                scratch.as_ptr() as usize as u32,
+                input_data.as_ptr() as usize as u32,
+                output.as_mut_ptr() as usize as u32,
+                count as u32,
+            ))
+        })?;
         (status == 0).then_some(output)
     }
 }

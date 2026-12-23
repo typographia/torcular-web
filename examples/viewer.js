@@ -9,6 +9,7 @@
 import { buildTextLayer } from './text-layer.js';
 import { createCacheProvider } from './cache-provider.js';
 import {
+  createPageJumpScheduler,
   getCachedPageContent,
   getCachedPageSnapshot,
   pageContentCacheKey,
@@ -1827,6 +1828,16 @@ window.torcularViewer = {
   getCacheProvider: () => state.cacheProvider,
   cache: cacheApi,
   // Page content/snapshot helpers over the same unified CacheProvider.
+  // Per-document dual-VM page-jump scheduler over the same CacheProvider.
+  // The caller supplies the wasm VM factory (`() => new TorcularPsVm()`).
+  createPageScheduler: (createVm, options = {}) =>
+    createPageJumpScheduler({
+      provider: state.cacheProvider,
+      sourceKey: options.sourceKey || state.sourceKey,
+      revision: options.revision ?? 0,
+      createVm,
+      sides: options.sides,
+    }),
   pageContentCache: {
     contentKey: (page, side = 'original') =>
       pageContentCacheKey(state.sourceKey, side, page),

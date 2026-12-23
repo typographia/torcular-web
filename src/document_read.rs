@@ -9,6 +9,28 @@ impl TorcularDocument {
         self.pages.len() as u32
     }
 
+    /// Serialized minimal PSPC page content for a 1-based page: PDF content
+    /// lowered to the PostScript VM, with resolved page fonts.  Unsupported
+    /// resource/image pages return an error so the caller can keep the legacy
+    /// renderer.
+    #[wasm_bindgen(js_name = pageContent)]
+    pub fn page_content(&self, page: u32) -> Result<Vec<u8>, JsValue> {
+        let info = self.page_info(page).map_err(js_error)?;
+        let mut context = torcular_content::ps_vm::ContextRegisters::default();
+        context.write(
+            torcular_content::ps_vm::ContextRegister::PageIndex,
+            f32::from(page.saturating_sub(1) as u16),
+        );
+        let content = torcular_content::ps_vm::pdf_page_content(
+            &self.document,
+            info.object_id,
+            context,
+            torcular_content::ps_vm::VmMode::PostScript,
+        )
+        .map_err(js_error)?;
+        content.encode().map_err(js_error)
+    }
+
     /// Raster size of a page (1-based) at `dpi` as `[width, height]`, using
     /// the same rounding as the CPU renderer.
     pub fn page_size(&self, page: u32, dpi: f32) -> Result<Box<[u32]>, JsValue> {

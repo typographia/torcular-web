@@ -11,6 +11,7 @@ import {
   pageSnapshotCacheKey,
   putCachedPageContent,
   putCachedPageSnapshot,
+  createPageJumpScheduler,
 } from '../examples/ps-page-cache.js';
 
 test('flat K/V supports batch reads and prefix-scoped diagnostics', async () => {
@@ -99,4 +100,68 @@ test('page content and snapshots reuse the unified CacheProvider prefixes', asyn
   assert.equal(await cache.clear(PAGE_CONTENT_PREFIX), true);
   assert.equal(await getCachedPageContent(cache, contentKey), null);
   assert.deepEqual([...(await getCachedPageSnapshot(cache, snapshotKey))], [4, 5]);
+});
+
+class FakePsVm {
+  constructor() {
+    this.source = null;
+    this.mode = null;
+    this.restored = null;
+    this.page = 0;
+  }
+
+  loadSource(source, mode) {
+    this.source = source;
+    this.mode = mode;
+    return true;
+  }
+
+  pageProgramContent() {
+    return new Uint8Array([this.source?.length || 0, this.mode || 0]);
+  }
+
+  pageContent() {
+    return new Uint8Array([9, 9, this.source?.length || 0]);
+  }
+
+  restorePageContent(bytes) {
+    this.restored = [...bytes];
+    this.page += 1;
+    return true;
+  }
+}
+
+test('dual-VM page scheduler keys per side and invalidates by revision/epoch', async () => {
+  const cache = new MemoryCacheProvider();
+  const created = [];
+  const scheduler = createPageJumpScheduler({
+    provider: cache,
+    sourceKey: 'file:doc:1',
+    revision: 7,
+    createVm: () => {
+      const vm = new FakePsVm();
+      created.push(vm);
+      return vm;
+    },
+  });
+  await scheduler.compilePage(3, '1 2 add showpage', 'original', 0);
+  assert.equal(created.length, 1);
+  assert.ok(scheduler.cacheKey('original', 3).includes('|r7|e0|'));
+  assert.ok(scheduler.cacheKey('translated', 3).includes('|translated|'));
+  const loaded = await scheduler.loadPage(3, 'original');
+  assert.ok(loaded);
+  assert.equal(loaded.page, 1);
+  assert.equal(await scheduler.loadPage(4, 'original'), null);
+  assert.equal(scheduler.currentPage('original'), 3);
+
+  await scheduler.savePage(3, 'translated', { full: true });
+  assert.equal(created.length, 2, 'each side owns an independent VM');
+  const oldKey = scheduler.cacheKey('original', 3);
+  scheduler.invalidate(8);
+  assert.equal(scheduler.revision(), 8);
+  assert.equal(scheduler.epoch(), 1);
+  assert.notEqual(scheduler.cacheKey('original', 3), oldKey);
+  assert.equal(await scheduler.loadPage(3, 'original'), null);
+  await scheduler.compilePage(3, '1 2 add', 'original', 0);
+  assert.equal(created.length, 3, 'invalidate drops the old VMs');
 });

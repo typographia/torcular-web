@@ -60,3 +60,86 @@ export function getCachedPageSnapshot(provider, cacheKey) {
 export function putCachedPageSnapshot(provider, cacheKey, bytes) {
   return putBytes(provider, cacheKey, bytes);
 }
+
+// Dual-VM page-jump scheduler.  The viewer owns one scheduler per document
+// revision; `createVm` is normally `() => new TorcularPsVm()` from the wasm
+// bundle.  Original and translated sides have independent VMs and cache keys;
+// `invalidate()` advances an epoch so stale entries are never restored.
+export function createPageJumpScheduler({
+  provider,
+  sourceKey,
+  revision = 0,
+  createVm,
+  sides = ['original', 'translated'],
+} = {}) {
+  if (!provider || typeof provider.get !== 'function' || typeof provider.set !== 'function') {
+    throw new TypeError('page scheduler needs a CacheProvider');
+  }
+  if (typeof createVm !== 'function') {
+    throw new TypeError('page scheduler needs a createVm factory');
+  }
+  const sideNames = [...new Set(sides)];
+  const states = new Map();
+  let epoch = 0;
+  let revisionValue = revision;
+
+  const sideState = (side) => {
+    const name = side || 'original';
+    if (!sideNames.includes(name)) {
+      sideNames.push(name);
+    }
+    let entry = states.get(name);
+    if (!entry) {
+      entry = { vm: createVm(), page: null };
+      states.set(name, entry);
+    }
+    return entry;
+  };
+
+  const cacheKey = (side, page) =>
+    pageContentCacheKey(`${sourceKey || 'unknown'}|r${revisionValue}|e${epoch}`, side, page);
+
+  const load = async (page, side = 'original') => {
+    const entry = sideState(side);
+    const bytes = await getCachedPageContent(provider, cacheKey(side, page));
+    if (!bytes) return null;
+    entry.vm.restorePageContent(bytes);
+    entry.page = page;
+    return entry.vm;
+  };
+
+  const store = async (page, side = 'original', { full = false } = {}) => {
+    const entry = sideState(side);
+    const bytes = full ? entry.vm.pageContent() : entry.vm.pageProgramContent();
+    await putCachedPageContent(provider, cacheKey(side, page), bytes);
+    entry.page = page;
+    return bytes;
+  };
+
+  // Compile a self-contained page PS program and store the minimal content
+  // (page IR + context), which is the default page-jump entry.
+  const compilePage = async (page, source, side = 'original', mode = 0) => {
+    const entry = sideState(side);
+    entry.vm.loadSource(source, mode);
+    return store(page, side);
+  };
+
+  const vmFor = (side = 'original') => sideState(side).vm;
+
+  return {
+    loadPage: load,
+    savePage: store,
+    compilePage,
+    vmFor,
+    cacheKey,
+    currentPage: (side = 'original') => sideState(side).page,
+    invalidate(nextRevision = revisionValue) {
+      revisionValue = nextRevision;
+      epoch += 1;
+      states.clear();
+    },
+    epoch: () => epoch,
+    revision: () => revisionValue,
+    sides: () => [...sideNames],
+  };
+}
