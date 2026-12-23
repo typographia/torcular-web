@@ -56,6 +56,7 @@ showpage</textarea>
           </div>
         </section>
         <section><h2>Status</h2><pre id="debug"></pre></section>
+        <section><h2>Source span</h2><pre id="span"></pre></section>
         <section><h2>Operand stack</h2><pre id="stack"></pre></section>
         <section><h2>Host commands</h2><pre id="commands"></pre></section>
         <section><h2>Trace / samples</h2><pre id="trace"></pre></section>
@@ -79,6 +80,8 @@ showpage</textarea>
           debug[name] = vm.readDebug(name);
         }
         $('debug').textContent = JSON.stringify(debug, null, 2);
+        const span = vm.currentSpan();
+        $('span').textContent = span ? JSON.stringify(span, null, 2) : '';
         $('stack').textContent = JSON.stringify(vm.operands());
         $('commands').textContent = JSON.stringify(vm.takeHostCommands(), null, 2);
         $('trace').textContent = JSON.stringify({ trace: vm.trace(), samples: vm.samples() }, null, 2);
