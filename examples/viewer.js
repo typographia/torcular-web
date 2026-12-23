@@ -10,6 +10,7 @@ import { buildTextLayer } from './text-layer.js';
 import { createCacheProvider } from './cache-provider.js';
 import {
   createPageJumpScheduler,
+  createPsPagePipeline,
   getCachedPageContent,
   getCachedPageSnapshot,
   pageContentCacheKey,
@@ -77,6 +78,7 @@ const state = {
     return params.get('ps') === '1' || params.get('render') === 'ps' ? 'ps' : 'worker';
   })(),
   psPath: null,
+  psPathPromise: null,
   pageContentRequests: new Map(),
   thumbPreviewData: new Map(),
   thumbnailPrefetchScheduled: false,
@@ -98,6 +100,20 @@ const state = {
     pageCacheReleased: 0,
     previewShown: 0,
     previewLastMs: 0,
+    psJumpCount: 0,
+    psJumpCacheHits: 0,
+    psJumpCacheMisses: 0,
+    psJumpFetches: 0,
+    psJumpCancelled: 0,
+    psPrefetched: 0,
+    psPrefetchCacheHits: 0,
+    psPrefetchFailures: 0,
+    psPrefetchCancelled: 0,
+    psFetchLastMs: 0,
+    psCacheLastMs: 0,
+    psRestoreLastMs: 0,
+    psRenderLastMs: 0,
+    psTotalLastMs: 0,
   },
   renderGeneration: 0,
   waiters: new Map(),
@@ -356,6 +372,7 @@ function buildPages() {
     post({ type: 'release', id: state.docId, pages: stale });
   }
   state.renderGeneration += 1;
+  state.psPath?.pipeline?.cancelPending();
   state.rendered.clear();
   state.pending.clear();
   state.visiblePages.clear();
@@ -560,61 +577,163 @@ function requestPageContent(page) {
   });
 }
 
-/// Lazily creates the main-thread wasm VM and the dual-side page scheduler.
-/// The worker still owns the parsed document; the main thread only restores
-/// the PSPC page it receives from the worker.
+/// Lazily creates the main-thread wasm VM, the page scheduler and the
+/// priority pipeline.  The worker still owns the parsed document; the main
+/// thread only restores the PSPC page it receives from the worker.
 async function ensurePsPath() {
   if (state.psPath) return state.psPath;
-  const module = await import('./pkg/torcular_web.js');
-  await module.default();
-  state.psPath = {
-    module,
-    scheduler: createPageJumpScheduler({
+  if (state.psPathPromise) return state.psPathPromise;
+  const docId = state.docId;
+  const sourceKey = state.sourceKey;
+  const promise = (async () => {
+    const module = await import('./pkg/torcular_web.js');
+    await module.default();
+    if (docId !== state.docId) return null;
+    const scheduler = createPageJumpScheduler({
       provider: state.cacheProvider,
-      sourceKey: state.sourceKey,
-      revision: state.docId,
+      sourceKey,
+      revision: docId,
       createVm: () => new module.TorcularPsVm(),
       sides: ['original'],
-    }),
-  };
-  return state.psPath;
+    });
+    const pipeline = createPsPagePipeline({
+      scheduler,
+      provider: state.cacheProvider,
+      // Background prefetch fetches run two at a time; an interactive jump
+      // takes a reserved slot.  Restore+render is serialized per side.
+      concurrency: 2,
+      fetchPageContent: (page) => requestPageContent(page),
+      renderPage: async (page, vm, meta) => {
+        if (meta.generation !== undefined && meta.generation !== state.renderGeneration) {
+          return null;
+        }
+        const entry = state.pageEls[page - 1];
+        if (!entry) return null;
+        const geometry = meta.geometry || state.geometries[page - 1] || null;
+        const [width, height] = state.sizes[page - 1] || [1, 1];
+        entry.canvas.width = Math.max(1, Math.round(width));
+        entry.canvas.height = Math.max(1, Math.round(height));
+        const renderer = await import('./ps-renderer.js');
+        return renderer.renderPageContent(vm, entry.canvas, {
+          dpi: state.dpi,
+          geometry,
+          width: entry.canvas.width,
+          height: entry.canvas.height,
+        });
+      },
+    });
+    if (docId !== state.docId) {
+      pipeline.invalidate(docId + 1);
+      return null;
+    }
+    state.psPath = { module, scheduler, pipeline };
+    return state.psPath;
+  })();
+  state.psPathPromise = promise;
+  try {
+    return await promise;
+  } finally {
+    if (state.psPathPromise === promise) state.psPathPromise = null;
+  }
 }
 
-async function renderPsPage(page, generation) {
-  const ps = await ensurePsPath();
-  if (generation !== state.renderGeneration) return null;
-  let vm = await ps.scheduler.loadPage(page, 'original');
-  let geometry = state.geometries[page - 1] || null;
-  if (!vm) {
-    const fetched = await requestPageContent(page);
-    if (generation !== state.renderGeneration) return null;
-    geometry = fetched.geometry || geometry;
-    await putCachedPageContent(
-      state.cacheProvider,
-      ps.scheduler.cacheKey('original', page),
-      fetched.bytes,
-    );
-    vm = await ps.scheduler.loadPage(page, 'original');
-    if (!vm) throw new Error(`page ${page} content could not be restored`);
+function recordPsRenderOutcome(outcome) {
+  const timings = outcome.timings || {};
+  const counters = state.counters;
+  counters.psJumpCount += 1;
+  if (outcome.cached) counters.psJumpCacheHits += 1;
+  else {
+    counters.psJumpCacheMisses += 1;
+    counters.psJumpFetches += 1;
   }
+  counters.psFetchLastMs = timings.fetchMs || 0;
+  counters.psCacheLastMs = timings.cacheMs || 0;
+  counters.psRestoreLastMs = timings.restoreMs || 0;
+  counters.psRenderLastMs = timings.renderMs || 0;
+  counters.psTotalLastMs = timings.totalMs || 0;
+}
+
+async function renderPsPage(page, generation, { priority = 0 } = {}) {
+  const ps = await ensurePsPath();
+  if (!ps || generation !== state.renderGeneration) return null;
+  const outcome = await ps.pipeline.schedule(page, { priority, generation });
+  if (!outcome || outcome.cancelled) {
+    if (outcome?.cancelled) state.counters.psJumpCancelled += 1;
+    return null;
+  }
+  if (outcome.prefetched) return null;
+  recordPsRenderOutcome(outcome);
   if (generation !== state.renderGeneration) return null;
   const entry = state.pageEls[page - 1];
   if (!entry) return null;
-  const [width, height] = state.sizes[page - 1] || [1, 1];
-  entry.canvas.width = Math.max(1, Math.round(width));
-  entry.canvas.height = Math.max(1, Math.round(height));
-  const renderer = await import('./ps-renderer.js');
-  const result = await renderer.renderPageContent(vm, entry.canvas, {
-    dpi: state.dpi,
-    geometry,
+  return {
+    page,
     width: entry.canvas.width,
     height: entry.canvas.height,
-  });
-  if (generation !== state.renderGeneration) return null;
-  return { page, width: entry.canvas.width, height: entry.canvas.height, result };
+    result: outcome.result,
+    outcome,
+  };
 }
 
-function ensureRenderedPs(page, generation, { force = false } = {}) {
+/// Caches PSPC content for pages neighbouring the current view without
+/// drawing them.  Priority 5 keeps this behind visible/urgent work, and the
+/// pipeline bounds background concurrency and dedupes pages already in flight.
+function prefetchPsNeighbors(page) {
+  if (!state.pages || state.printing || state.pageRenderMode !== 'ps') return;
+  const ahead = Math.max(0, Math.min(32, Number(state.debug.prefetchPages) || 0));
+  if (!ahead) return;
+  const generation = state.renderGeneration;
+  const candidates = new Set();
+  for (let offset = 1; offset <= ahead; offset += 1) {
+    const next = page + offset;
+    if (next >= 1 && next <= state.pages) candidates.add(next);
+  }
+  if (page > 1) candidates.add(page - 1);
+  for (const visible of state.visiblePages) {
+    for (const offset of [1, -1]) {
+      const neighbour = visible + offset;
+      if (neighbour >= 1 && neighbour <= state.pages) candidates.add(neighbour);
+    }
+  }
+  const limit = Math.max(1, ahead) + 1;
+  const pages = [...candidates]
+    .filter(
+      (candidate) =>
+        candidate !== page &&
+        !state.pending.has(candidate) &&
+        !state.pageEls[candidate - 1]?.rendered,
+    )
+    .slice(0, limit);
+  if (!pages.length) return;
+  ensurePsPath()
+    .then((ps) => {
+      if (!ps || generation !== state.renderGeneration || state.pageRenderMode !== 'ps') return;
+      for (const candidate of pages) {
+        ps.pipeline
+          .prefetch(candidate, { generation })
+          .then((outcome) => {
+            if (!outcome || outcome.cancelled) {
+              state.counters.psPrefetchCancelled += 1;
+              return;
+            }
+            if (outcome.prefetched) {
+              state.counters.psPrefetched += 1;
+              if (outcome.cached) state.counters.psPrefetchCacheHits += 1;
+            }
+          })
+          .catch((error) => {
+            state.counters.psPrefetchFailures += 1;
+            console.warn('PS prefetch failed', candidate, error);
+          });
+      }
+    })
+    .catch((error) => {
+      state.counters.psPrefetchFailures += 1;
+      console.warn('PS prefetch unavailable', error);
+    });
+}
+
+function ensureRenderedPs(page, generation, { force = false, priority = 2 } = {}) {
   if (generation !== state.renderGeneration) return;
   const entry = state.pageEls[page - 1];
   if (!entry || entry.rendered) return;
@@ -626,7 +745,7 @@ function ensureRenderedPs(page, generation, { force = false } = {}) {
   post({ type: 'text', id: state.docId, page });
   post({ type: 'links', id: state.docId, page });
   armWatchdog();
-  renderPsPage(page, generation)
+  renderPsPage(page, generation, { priority })
     .then((done) => {
       if (!done) return;
       onPageDone(done);
@@ -643,7 +762,7 @@ function ensureRenderedPs(page, generation, { force = false } = {}) {
 
 function ensureRendered(page, generation, { priority = 5, force = false } = {}) {
   if (state.pageRenderMode === 'ps') {
-    ensureRenderedPs(page, generation, { force });
+    ensureRenderedPs(page, generation, { force, priority });
     return;
   }
   if (generation !== state.renderGeneration) return;
@@ -740,6 +859,10 @@ function updateCurrentPageFromViewport() {
 
 function prefetchFollowing(page) {
   if (!state.pages || state.printing) return;
+  if (state.pageRenderMode === 'ps') {
+    prefetchPsNeighbors(page);
+    return;
+  }
   const generation = state.renderGeneration;
   const end = Math.min(state.pages, page + Math.max(0, Number(state.debug.prefetchPages) || 0));
   for (let next = page + 1; next <= end; next += 1) {
@@ -1565,8 +1688,13 @@ function closeCurrentDocument() {
     request.reject(new Error('document closed'));
   }
   state.pageContentRequests.clear();
-  state.psPath?.scheduler?.invalidate(state.docId + 1);
+  if (state.psPath?.pipeline) {
+    state.psPath.pipeline.invalidate(state.docId + 1);
+  } else {
+    state.psPath?.scheduler?.invalidate(state.docId + 1);
+  }
   state.psPath = null;
+  state.psPathPromise = null;
   state.visiblePages.clear();
   state.drawnThumbs = [];
   state.printing = false;
@@ -1829,6 +1957,20 @@ function debugRegisters() {
     'page_cache.released': state.counters.pageCacheReleased,
     'preview.shown': state.counters.previewShown,
     'preview.last_ms': state.counters.previewLastMs,
+    'ps.jump.count': state.counters.psJumpCount,
+    'ps.jump.cache_hits': state.counters.psJumpCacheHits,
+    'ps.jump.cache_misses': state.counters.psJumpCacheMisses,
+    'ps.jump.fetches': state.counters.psJumpFetches,
+    'ps.jump.cancelled': state.counters.psJumpCancelled,
+    'ps.prefetched': state.counters.psPrefetched,
+    'ps.prefetch.cache_hits': state.counters.psPrefetchCacheHits,
+    'ps.prefetch.cancelled': state.counters.psPrefetchCancelled,
+    'ps.prefetch.failures': state.counters.psPrefetchFailures,
+    'ps.jump.fetch_last_ms': state.counters.psFetchLastMs,
+    'ps.jump.cache_last_ms': state.counters.psCacheLastMs,
+    'ps.jump.restore_last_ms': state.counters.psRestoreLastMs,
+    'ps.jump.render_last_ms': state.counters.psRenderLastMs,
+    'ps.jump.total_last_ms': state.counters.psTotalLastMs,
   };
 }
 
@@ -1894,6 +2036,7 @@ async function debugSnapshot() {
     },
     registers: debugRegisters(),
     counters: { ...state.counters },
+    psMetrics: state.psPath?.pipeline?.metrics?.() ?? null,
     worker,
     thumbnailCache,
   };
@@ -1988,6 +2131,7 @@ window.torcularViewer = {
   stats: () => window.torcularStats(),
   resources: () => window.torcularStats(),
   pageRenderMode: () => state.pageRenderMode,
+  psMetrics: () => state.psPath?.pipeline?.metrics?.() ?? null,
   goToPage: (page) => scrollToPage(page),
   setZoomPercent: (percent) => setZoom(Number(percent) / 100),
   thumbnailCache: {

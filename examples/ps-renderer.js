@@ -25,14 +25,17 @@
 // host command carries the register snapshot in force when it was emitted.
 //
 // Known gaps:
-//   - Text is drawn per byte with a fallback CSS family; embedded font
-//     programs, encodings and shaping are not resolved.  The VM has already
+//   - Text is drawn per byte with a fallback CSS family and a WinAnsi/CP1252
+//     byte map (the common simple-font encoding).  Embedded font programs,
+//     CID fonts, encodings and shaping are not resolved; the VM has already
 //     advanced the text matrix, so positions follow the PDF metrics, but the
-//     glyph face is the host's choice.
+//     glyph face is the host's choice.  `fontResolver(fontId)` can supply a
+//     CSS family (or `{family, weight, style}`).
 //   - Non-separable blend modes and soft masks are ignored (the VM exposes
 //     only numeric registers, not their operands).
 //   - Raw and DCT/JPX images decode here; CCITT/JBIG2 payloads need a host
-//     imageDecoder callback.
+//     `imageDecoder(id, vm)` callback returning a CanvasImageSource/ImageBitmap
+//     (or null).  No CCITT/JBIG2 decoder is bundled in the browser example.
 
 const IDENTITY = [1, 0, 0, 1, 0, 0];
 
@@ -58,6 +61,26 @@ export function translateMatrix(x, y) {
 
 export function scaleMatrix(x, y) {
   return [x, 0, 0, y, 0, 0];
+}
+
+// WinAnsiEncoding / CP1252 high-byte map for simple 1-byte fonts.
+const CP1252_HIGH = {
+  0x80: '\u20AC', 0x82: '\u201A', 0x83: '\u0192', 0x84: '\u201E',
+  0x85: '\u2026', 0x86: '\u2020', 0x87: '\u2021', 0x88: '\u02C6',
+  0x89: '\u2030', 0x8A: '\u0160', 0x8B: '\u2039', 0x8C: '\u0152',
+  0x8E: '\u017D', 0x91: '\u2018', 0x92: '\u2019', 0x93: '\u201C',
+  0x94: '\u201D', 0x95: '\u2022', 0x96: '\u2013', 0x97: '\u2014',
+  0x98: '\u02DC', 0x99: '\u2122', 0x9A: '\u0161', 0x9B: '\u203A',
+  0x9C: '\u0153', 0x9E: '\u017E', 0x9F: '\u0178',
+};
+
+/// Decodes one simple-font byte using WinAnsi/CP1252; control bytes with no
+/// printable character return an empty string.
+export function decodeTextCode(code) {
+  const value = Number(code) & 0xff;
+  if (value < 0x20 || value === 0x7f) return '';
+  if (value >= 0x80 && value <= 0x9f) return CP1252_HIGH[value] || '';
+  return String.fromCharCode(value);
 }
 
 /// Maps page user space to canvas pixels for a crop box at `geometry` and the
@@ -89,11 +112,14 @@ export function baseMatrix({ width, height, dpi = 72, geometry = null } = {}) {
   const top = bottom + boxHeight;
   switch (((Number(box.rotate) || 0) % 360 + 360) % 360) {
     case 90:
-      return [0, -scale, scale, 0, -scale * bottom, scale * right];
+      // Display space is (y - bottom, x - left).
+      return [0, scale, scale, 0, -scale * bottom, -scale * left];
     case 180:
-      return [-scale, 0, 0, -scale, scale * right, scale * top];
+      // Display space is (right - x, y - bottom).
+      return [-scale, 0, 0, scale, scale * right, -scale * bottom];
     case 270:
-      return [0, scale, -scale, 0, scale * top, -scale * left];
+      // Display space is (top - y, right - x).
+      return [0, -scale, -scale, 0, scale * top, scale * right];
     default:
       return [scale, 0, 0, -scale, -scale * left, scale * top];
   }
@@ -241,11 +267,15 @@ export function createPsPageRenderer({
   let segments = [];
   let commandCount = 0;
   let skipped = 0;
+  let saveDepth = 0;
 
   const familyFor = (fontId) => {
     if (typeof fontResolver === 'function') {
       const resolved = fontResolver(fontId);
-      if (resolved) return resolved;
+      if (typeof resolved === 'string' && resolved) return resolved;
+      if (resolved && typeof resolved === 'object' && resolved.family) {
+        return resolved.family;
+      }
     }
     return fontFamily;
   };
@@ -318,7 +348,9 @@ export function createPsPageRenderer({
     const renderMode = text[2] || 0;
     const rise = Number(text[6]) || 0;
     const code = args[7] | 0;
-    if (code < 32 || code === 127 || renderMode === 3) return;
+    if (renderMode === 3) return;
+    const glyph = decodeTextCode(code);
+    if (!glyph) return;
     const fontId = args[0] | 0;
     const textMatrix = [args[1], args[2], args[3], args[4], args[5], args[6]];
     let matrix = multiplyMatrix(base, state.ctm || IDENTITY);
@@ -332,7 +364,6 @@ export function createPsPageRenderer({
     target.fillStyle = cssColor(state.fill);
     target.strokeStyle = cssColor(state.stroke);
     target.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
-    const glyph = String.fromCharCode(code);
     if (renderMode === 1) {
       target.strokeText(glyph, 0, 0);
     } else if (renderMode === 2) {
@@ -420,19 +451,33 @@ export function createPsPageRenderer({
           break;
         case 20:
           target.save();
+          saveDepth += 1;
           break;
         case 21:
-          target.restore();
+          // Match a stray restore_state with the nearest save_state; an
+          // unbalanced restore is a no-op rather than corrupting the host
+          // canvas' own save stack.
+          if (saveDepth > 0) {
+            target.restore();
+            saveDepth -= 1;
+          }
           break;
         default:
+          // Opcodes 22..33 are the colour/line/text-state command bridge;
+          // every host command already carries the register snapshot in
+          // force at emission, so they are deliberately ignored here.
           // BeginText/EndText/SetFont/SetTextMatrix/SetPageDevice/ShowPage/
-          // Concat carry state already captured per command.
+          // Concat and unknown opcodes are no-ops as well.
           break;
       }
     }
   };
 
   const begin = () => {
+    while (saveDepth > 0) {
+      target.restore();
+      saveDepth -= 1;
+    }
     target.setTransform(1, 0, 0, 1, 0, 0);
     target.globalAlpha = 1;
     target.fillStyle = background;

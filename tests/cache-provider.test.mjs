@@ -183,22 +183,43 @@ test('PS Canvas2D base matrix maps crop boxes and page rotation', () => {
     [upright[0] * 110 + upright[4], upright[3] * 220 + upright[5]],
     [100, 0],
   );
-  // /Rotate 90 swaps axes on the rotated canvas.
-  const rotated = baseMatrix({
+  // /Rotate 90 uses display space (y-bottom, x-left); the crop moves onto a
+  // 200x100 canvas with the user bottom-left at the canvas top-left.
+  const map = (matrix) => (point) => [
+    matrix[0] * point[0] + matrix[2] * point[1] + matrix[4],
+    matrix[1] * point[0] + matrix[3] * point[1] + matrix[5],
+  ];
+  const r90 = map(baseMatrix({
     width: 200,
     height: 100,
     dpi: 72,
     geometry: { ...crop, rotate: 90 },
-  });
-  // /Rotate 90: crop bottom-left lands at the rotated bottom-left and the
-  // crop top-right lands at the top-right of the 200x100 canvas.
-  const map = (point) => [
-    rotated[0] * point[0] + rotated[2] * point[1] + rotated[4],
-    rotated[1] * point[0] + rotated[3] * point[1] + rotated[5],
-  ];
-  assert.deepEqual(map([10, 20]), [0, 100]);
-  assert.deepEqual(map([110, 220]), [200, 0]);
-  assert.deepEqual(map([10, 220]), [200, 100]);
+  }));
+  assert.deepEqual(r90([10, 20]), [0, 0]);
+  assert.deepEqual(r90([110, 20]), [0, 100]);
+  assert.deepEqual(r90([10, 220]), [200, 0]);
+  assert.deepEqual(r90([110, 220]), [200, 100]);
+
+  // /Rotate 180 uses display space (right-x, y-bottom).
+  const r180 = map(baseMatrix({
+    width: 100,
+    height: 200,
+    dpi: 72,
+    geometry: { ...crop, rotate: 180 },
+  }));
+  assert.deepEqual(r180([10, 20]), [100, 0]);
+  assert.deepEqual(r180([110, 220]), [0, 200]);
+
+  // /Rotate 270 uses display space (top-y, right-x).
+  const r270 = map(baseMatrix({
+    width: 200,
+    height: 100,
+    dpi: 72,
+    geometry: { ...crop, rotate: 270 },
+  }));
+  assert.deepEqual(r270([10, 20]), [200, 100]);
+  assert.deepEqual(r270([110, 220]), [0, 0]);
+  assert.deepEqual(r270([10, 220]), [0, 100]);
 });
 
 test('PS renderer composes matrices and converts colour state', () => {
