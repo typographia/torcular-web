@@ -1,0 +1,124 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Torcular PostScript VM debugger</title>
+    <style>
+      :root { color-scheme: light; }
+      * { box-sizing: border-box; }
+      body { margin: 0; font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; height: 100vh; display: flex; flex-direction: column; }
+      header { display: flex; gap: .5rem; align-items: center; padding: .5rem .7rem; border-bottom: 1px solid #ccd0d6; background: #f6f7f9; }
+      header h1 { font-size: .95rem; margin: 0 .8rem 0 0; font-family: system-ui, sans-serif; }
+      button, select, input { font: inherit; }
+      button { padding: .15rem .55rem; }
+      main { display: flex; flex: 1; min-height: 0; }
+      #source { flex: 1; min-width: 0; border: 0; border-right: 1px solid #ccd0d6; padding: .6rem; resize: none; font: inherit; }
+      aside { width: 42%; min-width: 320px; overflow: auto; padding: .6rem; }
+      section { margin-bottom: .8rem; }
+      h2 { font: 600 .8rem system-ui, sans-serif; margin: 0 0 .3rem; text-transform: uppercase; letter-spacing: .04em; color: #53606e; }
+      pre { margin: 0; padding: .4rem; background: #f6f7f9; overflow: auto; max-height: 14rem; }
+      .row { display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; }
+      #status { color: #53606e; }
+      .err { color: #a40000; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>PostScript VM debugger</h1>
+      <button id="load">Load</button>
+      <button id="run">Run</button>
+      <button id="step">Step</button>
+      <button id="reset">Reset debug</button>
+      <select id="mode"><option value="0">PostScript</option><option value="1">Type4</option></select>
+      <span id="status">loading wasm...</span>
+    </header>
+    <main>
+      <textarea id="source" spellcheck="false">% PostScript source
+/x 10 def
+x 2 mul
+1 2 3 add add
+gsave 2 setlinewidth grestore
+(AB) show
+showpage</textarea>
+      <aside>
+        <section>
+          <h2>Control</h2>
+          <div class="row">
+            <label>breakpoint proc <input id="bp-proc" type="number" value="0" style="width:5em"></label>
+            <label>pc <input id="bp-pc" type="number" value="0" style="width:5em"></label>
+            <button id="bp-set">Set</button>
+            <button id="bp-clear">Clear</button>
+          </div>
+          <div class="row">
+            <label>watch context <input id="watch-context" value="line_width" style="width:11em"></label>
+            <button id="watch-set">Watch</button>
+            <button id="watch-clear">Clear</button>
+          </div>
+        </section>
+        <section><h2>Status</h2><pre id="debug"></pre></section>
+        <section><h2>Operand stack</h2><pre id="stack"></pre></section>
+        <section><h2>Host commands</h2><pre id="commands"></pre></section>
+        <section><h2>Trace / samples</h2><pre id="trace"></pre></section>
+        <section><h2>Last error</h2><pre id="error" class="err"></pre></section>
+      </aside>
+    </main>
+    <script type="module">
+      import init, { TorcularPsVm } from './pkg/torcular_web.js';
+
+      const $ = (id) => document.getElementById(id);
+      let vm = null;
+
+      const outcomeName = (value) => ({ 0: 'completed', 1: 'page-boundary', 2: 'breakpoint' }[value] ?? String(value));
+      const stepName = (value) => ({ 0: 'executed', 1: 'page-boundary', 2: 'completed', 3: 'watchpoint' }[value] ?? String(value));
+
+      function refresh() {
+        if (!vm) return;
+        const debug = {};
+        for (const name of ['steps', 'stack_depth', 'stack_peak', 'execution_depth', 'dict_depth',
+          'pages_emitted', 'last_opcode', 'current_proc', 'current_pc', 'breakpoint_hits', 'errors']) {
+          debug[name] = vm.readDebug(name);
+        }
+        $('debug').textContent = JSON.stringify(debug, null, 2);
+        $('stack').textContent = JSON.stringify(vm.operands());
+        $('commands').textContent = JSON.stringify(vm.takeHostCommands(), null, 2);
+        $('trace').textContent = JSON.stringify({ trace: vm.trace(), samples: vm.samples() }, null, 2);
+        const error = vm.lastError();
+        $('error').textContent = error ? JSON.stringify(error, null, 2) : '';
+      }
+
+      function load() {
+        try {
+          vm = new TorcularPsVm();
+          vm.loadSource($('source').value, Number($('mode').value));
+          $('status').textContent = 'loaded';
+          refresh();
+        } catch (error) {
+          $('status').textContent = String(error);
+        }
+      }
+
+      $('load').onclick = load;
+      $('run').onclick = () => {
+        if (!vm) return;
+        try { $('status').textContent = `run: ${outcomeName(vm.run())}`; } catch (error) { $('status').textContent = String(error); }
+        refresh();
+      };
+      $('step').onclick = () => {
+        if (!vm) return;
+        try { $('status').textContent = `step: ${stepName(vm.step())}`; } catch (error) { $('status').textContent = String(error); }
+        refresh();
+      };
+      $('reset').onclick = () => { if (vm) { vm.clearWatchpoints(); vm.clearBreakpoints(); refresh(); } };
+      $('bp-set').onclick = () => { if (vm) { vm.setBreakpoint(Number($('bp-proc').value) >>> 0, Number($('bp-pc').value) >>> 0); refresh(); } };
+      $('bp-clear').onclick = () => { if (vm) { vm.clearBreakpoints(); refresh(); } };
+      $('watch-set').onclick = () => {
+        if (!vm) return;
+        try { vm.setContextWatchpoint($('watch-context').value); $('status').textContent = 'watch set'; } catch (error) { $('status').textContent = String(error); }
+      };
+      $('watch-clear').onclick = () => { if (vm) { vm.clearWatchpoints(); refresh(); } };
+
+      await init();
+      load();
+    </script>
+  </body>
+</html>

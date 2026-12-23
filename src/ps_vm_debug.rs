@@ -227,6 +227,17 @@ impl TorcularPsVm {
         Ok(self.vm.read_debug(debug_register(name)?) as f64)
     }
 
+    /// Numeric operand values (top to bottom), for debugger UIs.
+    #[wasm_bindgen(js_name = operands)]
+    pub fn operands(&self) -> js_sys::Array {
+        self.vm
+            .operands()
+            .iter()
+            .filter_map(torcular_content::ps_vm::Value::as_number)
+            .map(|value| JsValue::from_f64(f64::from(value)))
+            .collect::<js_sys::Array>()
+    }
+
     #[wasm_bindgen(js_name = readOpcodeCount)]
     pub fn read_opcode_count(&self, opcode: u8) -> f64 {
         self.vm.read_opcode_count(opcode) as f64
