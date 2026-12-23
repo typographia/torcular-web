@@ -10,8 +10,8 @@ use std::sync::Arc;
 use torcular_content::ps_ir::PsProgram;
 use torcular_content::ps_vm::{
     compile_program_spanned, parse_ps_program_spanned, ContextRegister, ControlRegister,
-    DebugRegister, FontMetrics, HostCommand, HostRegister, ImageSpec, PageContent, PageSnapshot,
-    RunOutcome, StepOutcome, TraceFrame, Vm, VmCheckpoint, VmErrorReport, VmMode,
+    DebugRegister, FontMetrics, HostCommand, HostRegister, ImageFilter, ImageSpec, PageContent,
+    PageSnapshot, RunOutcome, StepOutcome, TraceFrame, Vm, VmCheckpoint, VmErrorReport, VmMode,
     HOST_COMMAND_ARGS,
 };
 
@@ -390,7 +390,11 @@ impl TorcularPsVm {
         self.vm.clear_fonts();
     }
 
-    /// Reclaims save frames no reachable save object can restore.
+    #[wasm_bindgen(js_name = gcSaves)]
+    pub fn gc_saves(&mut self) {
+        self.vm.gc_saves();
+    }
+
     /// Registers 8-bit packed image samples for a numeric image id.
     #[wasm_bindgen(js_name = defineImage)]
     pub fn define_image(&mut self, id: u32, width: u32, height: u32, components: u8, data: &[u8]) {
@@ -400,9 +404,36 @@ impl TorcularPsVm {
                 width,
                 height,
                 components,
+                filter: ImageFilter::Raw,
                 data: data.to_vec(),
             },
         );
+    }
+
+    /// Registers a DCT/JPX/CCITT/JBIG2 payload for a numeric image id.
+    #[wasm_bindgen(js_name = defineImageFiltered)]
+    pub fn define_image_filtered(
+        &mut self,
+        id: u32,
+        width: u32,
+        height: u32,
+        components: u8,
+        filter: u8,
+        data: &[u8],
+    ) -> Result<(), JsValue> {
+        let filter = ImageFilter::from_u8(filter)
+            .ok_or_else(|| error_js("unknown image filter".to_string()))?;
+        self.vm.define_image(
+            id,
+            ImageSpec {
+                width,
+                height,
+                components,
+                filter,
+                data: data.to_vec(),
+            },
+        );
+        Ok(())
     }
 
     #[wasm_bindgen(js_name = clearImages)]
@@ -489,7 +520,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes a self-contained `PSPC` v5 page content (program IR + context
+    /// Encodes a self-contained `PSPC` v6 page content (program IR + context
     /// + compact VM snapshot).  Unlike `pageSnapshot`, this can be restored
     /// without separately retaining the program IR.
     #[wasm_bindgen(js_name = pageContent)]
@@ -499,7 +530,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes minimal `PSPC` v5 page content: page program IR + context
+    /// Encodes minimal `PSPC` v6 page content: page program IR + context
     /// registers only (no VM stacks/dicts/save snapshot).  Use this when the
     /// page PS is self-contained and starts from a fresh VM.
     #[wasm_bindgen(js_name = pageProgramContent)]
@@ -509,7 +540,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Restores a self-contained `PSPC` v5 page content, replacing the loaded
+    /// Restores a self-contained `PSPC` v6 page content, replacing the loaded
     /// program and VM state.  Debug counters and breakpoints are reset.
     #[wasm_bindgen(js_name = restorePageContent)]
     pub fn restore_page_content(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
