@@ -54,6 +54,7 @@ const state = {
   zoom: 1,
   dpi: BASE_DPI,
   sizes: [],
+  geometries: [],
   rendered: new Set(),
   pending: new Set(),
   visiblePages: new Set(),
@@ -69,6 +70,14 @@ const state = {
   cachePolicy: { mode: 'persistent' },
   sourceKey: '',
   cacheProvider: createCacheProvider(),
+  // 'worker' is the tile rasteriser; 'ps' runs a PSPC page on a main-thread
+  // TorcularPsVm and paints the host command stream with Canvas2D.
+  pageRenderMode: (() => {
+    const params = new URLSearchParams(location.search);
+    return params.get('ps') === '1' || params.get('render') === 'ps' ? 'ps' : 'worker';
+  })(),
+  psPath: null,
+  pageContentRequests: new Map(),
   thumbPreviewData: new Map(),
   thumbnailPrefetchScheduled: false,
   debug: {
@@ -169,6 +178,7 @@ function handleMessage(message) {
         post({ type: 'sizes', id: state.docId, dpi: state.dpi });
       } else if (message.dpi === state.dpi) {
         state.sizes = message.sizes;
+        state.geometries = message.geometries || [];
         buildPages();
       }
       break;
@@ -236,6 +246,14 @@ function handleMessage(message) {
       });
       state.statsResolve = null;
       break;
+    case 'page-content': {
+      const request = state.pageContentRequests.get(message.page);
+      if (!request) break;
+      state.pageContentRequests.delete(message.page);
+      if (message.error) request.reject(new Error(message.error));
+      else request.resolve({ bytes: message.bytes, geometry: message.geometry });
+      break;
+    }
     case 'error':
       // Keep the worker stack in the console for diagnostics; the status bar
       // only needs the concise message.
@@ -252,6 +270,7 @@ function onReady(message) {
   state.pages = message.pages;
   state.labels = message.labels || [];
   state.sizes = [];
+  state.geometries = [];
   state.zoom = (
     (() => {
       const value = new URLSearchParams(location.search).get('zoom');
@@ -532,7 +551,101 @@ function visiblePageSlice(entry) {
   return { top: start, bottom: end };
 }
 
+function requestPageContent(page) {
+  return new Promise((resolve, reject) => {
+    const previous = state.pageContentRequests.get(page);
+    previous?.reject(new Error('superseded'));
+    state.pageContentRequests.set(page, { resolve, reject });
+    post({ type: 'page-content', id: state.docId, page });
+  });
+}
+
+/// Lazily creates the main-thread wasm VM and the dual-side page scheduler.
+/// The worker still owns the parsed document; the main thread only restores
+/// the PSPC page it receives from the worker.
+async function ensurePsPath() {
+  if (state.psPath) return state.psPath;
+  const module = await import('./pkg/torcular_web.js');
+  await module.default();
+  state.psPath = {
+    module,
+    scheduler: createPageJumpScheduler({
+      provider: state.cacheProvider,
+      sourceKey: state.sourceKey,
+      revision: state.docId,
+      createVm: () => new module.TorcularPsVm(),
+      sides: ['original'],
+    }),
+  };
+  return state.psPath;
+}
+
+async function renderPsPage(page, generation) {
+  const ps = await ensurePsPath();
+  if (generation !== state.renderGeneration) return null;
+  let vm = await ps.scheduler.loadPage(page, 'original');
+  let geometry = state.geometries[page - 1] || null;
+  if (!vm) {
+    const fetched = await requestPageContent(page);
+    if (generation !== state.renderGeneration) return null;
+    geometry = fetched.geometry || geometry;
+    await putCachedPageContent(
+      state.cacheProvider,
+      ps.scheduler.cacheKey('original', page),
+      fetched.bytes,
+    );
+    vm = await ps.scheduler.loadPage(page, 'original');
+    if (!vm) throw new Error(`page ${page} content could not be restored`);
+  }
+  if (generation !== state.renderGeneration) return null;
+  const entry = state.pageEls[page - 1];
+  if (!entry) return null;
+  const [width, height] = state.sizes[page - 1] || [1, 1];
+  entry.canvas.width = Math.max(1, Math.round(width));
+  entry.canvas.height = Math.max(1, Math.round(height));
+  const renderer = await import('./ps-renderer.js');
+  const result = await renderer.renderPageContent(vm, entry.canvas, {
+    dpi: state.dpi,
+    geometry,
+    width: entry.canvas.width,
+    height: entry.canvas.height,
+  });
+  if (generation !== state.renderGeneration) return null;
+  return { page, width: entry.canvas.width, height: entry.canvas.height, result };
+}
+
+function ensureRenderedPs(page, generation, { force = false } = {}) {
+  if (generation !== state.renderGeneration) return;
+  const entry = state.pageEls[page - 1];
+  if (!entry || entry.rendered) return;
+  if (state.pending.has(page)) return;
+  showPagePreview(page);
+  state.pending.add(page);
+  entry.pageEl.classList.add('loading');
+  state.counters.renderRequested += 1;
+  post({ type: 'text', id: state.docId, page });
+  post({ type: 'links', id: state.docId, page });
+  armWatchdog();
+  renderPsPage(page, generation)
+    .then((done) => {
+      if (!done) return;
+      onPageDone(done);
+    })
+    .catch((error) => {
+      console.error('PS page render failed', page, error);
+      if (state.pending.has(page)) {
+        state.pending.delete(page);
+        entry.pageEl.classList.remove('loading');
+      }
+      setStatus(`PS page ${page} failed: ${error?.message ?? error}`);
+    });
+}
+
 function ensureRendered(page, generation, { priority = 5, force = false } = {}) {
+  if (state.pageRenderMode === 'ps') {
+    ensureRenderedPs(page, generation, { force });
+    return;
+  }
   if (generation !== state.renderGeneration) return;
   const entry = state.pageEls[page - 1];
   if (!entry || entry.rendered) return;
@@ -1448,6 +1561,12 @@ function closeCurrentDocument() {
   if (state.docId) {
     post({ type: 'close', id: state.docId });
   }
+  for (const request of state.pageContentRequests.values()) {
+    request.reject(new Error('document closed'));
+  }
+  state.pageContentRequests.clear();
+  state.psPath?.scheduler?.invalidate(state.docId + 1);
+  state.psPath = null;
   state.visiblePages.clear();
   state.drawnThumbs = [];
   state.printing = false;
@@ -1868,6 +1987,7 @@ window.torcularViewer = {
   },
   stats: () => window.torcularStats(),
   resources: () => window.torcularStats(),
+  pageRenderMode: () => state.pageRenderMode,
   goToPage: (page) => scrollToPage(page),
   setZoomPercent: (percent) => setZoom(Number(percent) / 100),
   thumbnailCache: {

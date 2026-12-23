@@ -63,6 +63,236 @@ fn host_command_js(command: &HostCommand) -> JsValue {
     object.into()
 }
 
+fn number_array(values: &[f64]) -> js_sys::Array {
+    let array = js_sys::Array::new_with_length(values.len() as u32);
+    for (index, value) in values.iter().enumerate() {
+        array.set(index as u32, JsValue::from_f64(*value));
+    }
+    array
+}
+
+/// Snapshot of the page/device state that a host renderer needs at the exact
+/// instruction that emitted a command.  The VM keeps colour and line state in
+/// its context/host register banks instead of duplicating it on each command,
+/// so the render bridge reads both banks when it drains.
+fn render_state_js(vm: &Vm<()>) -> JsValue {
+    let context = |register: ContextRegister| f64::from(vm.read_context(register));
+    let host = |register: HostRegister| f64::from(vm.read_host(register));
+    let object = js_sys::Object::new();
+    set_property(
+        &object,
+        "ctm",
+        number_array(&[
+            context(ContextRegister::MatrixA),
+            context(ContextRegister::MatrixB),
+            context(ContextRegister::MatrixC),
+            context(ContextRegister::MatrixD),
+            context(ContextRegister::MatrixE),
+            context(ContextRegister::MatrixF),
+        ])
+        .into(),
+    );
+    set_property(
+        &object,
+        "lineWidth",
+        JsValue::from_f64(context(ContextRegister::LineWidth)),
+    );
+    set_property(
+        &object,
+        "miterLimit",
+        JsValue::from_f64(context(ContextRegister::MiterLimit)),
+    );
+    set_property(
+        &object,
+        "lineCap",
+        JsValue::from_f64(host(HostRegister::LineCap)),
+    );
+    set_property(
+        &object,
+        "lineJoin",
+        JsValue::from_f64(host(HostRegister::LineJoin)),
+    );
+    set_property(
+        &object,
+        "fillAlpha",
+        JsValue::from_f64(context(ContextRegister::FillAlpha)),
+    );
+    set_property(
+        &object,
+        "strokeAlpha",
+        JsValue::from_f64(context(ContextRegister::StrokeAlpha)),
+    );
+    set_property(
+        &object,
+        "fill",
+        number_array(&[
+            context(ContextRegister::FillRed),
+            context(ContextRegister::FillGreen),
+            context(ContextRegister::FillBlue),
+            host(HostRegister::FillColorSpace),
+            host(HostRegister::FillCyan),
+            host(HostRegister::FillMagenta),
+            host(HostRegister::FillYellow),
+            host(HostRegister::FillBlack),
+        ])
+        .into(),
+    );
+    set_property(
+        &object,
+        "stroke",
+        number_array(&[
+            context(ContextRegister::StrokeRed),
+            context(ContextRegister::StrokeGreen),
+            context(ContextRegister::StrokeBlue),
+            host(HostRegister::StrokeColorSpace),
+            host(HostRegister::StrokeCyan),
+            host(HostRegister::StrokeMagenta),
+            host(HostRegister::StrokeYellow),
+            host(HostRegister::StrokeBlack),
+        ])
+        .into(),
+    );
+    let dash_count = host(HostRegister::DashCount).max(0.0).min(8.0) as usize;
+    let mut dash = Vec::with_capacity(dash_count);
+    for register in [
+        HostRegister::Dash0,
+        HostRegister::Dash1,
+        HostRegister::Dash2,
+        HostRegister::Dash3,
+        HostRegister::Dash4,
+        HostRegister::Dash5,
+        HostRegister::Dash6,
+        HostRegister::Dash7,
+    ]
+    .into_iter()
+    .take(dash_count)
+    {
+        dash.push(host(register));
+    }
+    set_property(&object, "dash", number_array(&dash).into());
+    set_property(
+        &object,
+        "dashPhase",
+        JsValue::from_f64(context(ContextRegister::DashPhase)),
+    );
+    set_property(
+        &object,
+        "text",
+        number_array(&[
+            host(HostRegister::TextFont),
+            host(HostRegister::TextSize),
+            host(HostRegister::TextRenderMode),
+            host(HostRegister::TextCharSpacing),
+            host(HostRegister::TextWordSpacing),
+            host(HostRegister::TextHorizontalScale),
+            host(HostRegister::TextRise),
+        ])
+        .into(),
+    );
+    set_property(
+        &object,
+        "page",
+        number_array(&[
+            host(HostRegister::PageRotation),
+            host(HostRegister::PageBoxX),
+            host(HostRegister::PageBoxY),
+            host(HostRegister::PageBoxWidth),
+            host(HostRegister::PageBoxHeight),
+            host(HostRegister::DeviceDpi),
+            context(ContextRegister::PageWidth),
+            context(ContextRegister::PageHeight),
+            context(ContextRegister::OriginX),
+            context(ContextRegister::OriginY),
+        ])
+        .into(),
+    );
+    set_property(
+        &object,
+        "blendMode",
+        JsValue::from_f64(host(HostRegister::BlendMode)),
+    );
+    set_property(
+        &object,
+        "softMask",
+        JsValue::from_f64(host(HostRegister::SoftMask)),
+    );
+    set_property(
+        &object,
+        "overprint",
+        JsValue::from_f64(host(HostRegister::Overprint)),
+    );
+    object.into()
+}
+
+fn render_command_js(command: &HostCommand, state: &JsValue) -> JsValue {
+    let object = js_sys::Object::new();
+    set_property(
+        &object,
+        "opcode",
+        JsValue::from_f64(f64::from(command.opcode)),
+    );
+    set_property(
+        &object,
+        "name",
+        command
+            .opcode_name()
+            .map_or(JsValue::NULL, JsValue::from_str),
+    );
+    let args = js_sys::Array::new_with_length(HOST_COMMAND_ARGS as u32);
+    for (index, value) in command.args.iter().enumerate() {
+        args.set(index as u32, JsValue::from_f64(f64::from(*value)));
+    }
+    set_property(&object, "args", args.into());
+    set_property(&object, "state", state.clone());
+    object.into()
+}
+
+/// Reads a `PSIR` header far enough to recover the procedure `(start, len)`
+/// table.  The encoding is the public `PsProgram::encode` format; the bridge
+/// only needs the table so the debugger can enumerate every procedure,
+/// including empty ones.
+fn encoded_proc_ranges(bytes: &[u8]) -> Option<Vec<(u32, u32)>> {
+    fn take_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+        let end = (*pos).checked_add(4)?;
+        let slice = bytes.get(*pos..end)?;
+        *pos = end;
+        Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+    fn skip_bytes(bytes: &[u8], pos: &mut usize) -> Option<()> {
+        let len = take_u32(bytes, pos)? as usize;
+        let end = (*pos).checked_add(len)?;
+        bytes.get(*pos..end)?;
+        *pos = end;
+        Some(())
+    }
+    if bytes.get(0..4)? != b"PSIR" {
+        return None;
+    }
+    let mut pos = 4usize;
+    let version = take_u32(bytes, &mut pos)?;
+    if version != 3 {
+        return None;
+    }
+    let _entry = take_u32(bytes, &mut pos)?;
+    for _ in 0..take_u32(bytes, &mut pos)? {
+        skip_bytes(bytes, &mut pos)?;
+    }
+    for _ in 0..take_u32(bytes, &mut pos)? {
+        skip_bytes(bytes, &mut pos)?;
+    }
+    let numbers = take_u32(bytes, &mut pos)? as usize;
+    pos = pos.checked_add(numbers.checked_mul(4)?)?;
+    bytes.get(..pos)?;
+    let procs = take_u32(bytes, &mut pos)? as usize;
+    let mut ranges = Vec::with_capacity(procs);
+    for _ in 0..procs {
+        let start = take_u32(bytes, &mut pos)?;
+        let len = take_u32(bytes, &mut pos)?;
+        ranges.push((start, len));
+    }
+    Some(ranges)
+}
+
 fn span_js(span: Option<torcular_content::ps_ir::SourceSpan>) -> JsValue {
     let Some(span) = span else {
         return JsValue::NULL;
@@ -493,6 +723,136 @@ impl TorcularPsVm {
             .iter()
             .map(host_command_js)
             .collect::<js_sys::Array>()
+    }
+
+    /// Drains pending commands together with the register snapshot captured at
+    /// the instruction that emitted them.  This is the render bridge: a plain
+    /// `takeHostCommands` stream cannot describe fill/stroke colour or line
+    /// state because the VM keeps those in its register banks.
+    ///
+    /// Each command is `{opcode, name, args, state}` where `state` is the
+    /// per-instruction snapshot (CTM, colour, line, dash, text, page).  Runs at
+    /// most `limit` instructions (`0` = until completion/boundary/breakpoint)
+    /// and returns `{outcome, steps, commands}`; `outcome` is 0 completed,
+    /// 1 page boundary, 2 breakpoint, 3 step limit.
+    #[wasm_bindgen(js_name = runRenderCommands)]
+    pub fn run_render_commands(&mut self, limit: f64) -> Result<JsValue, JsValue> {
+        if !limit.is_finite() || limit < 0.0 {
+            return Err(error_js("limit must be a non-negative finite number"));
+        }
+        let max_steps = limit as u64;
+        let commands = js_sys::Array::new();
+        let mut steps = 0u64;
+        let outcome: u32;
+        loop {
+            let result = self.vm.step().map_err(error_js)?;
+            steps += 1;
+            let emitted = self.vm.take_host_commands();
+            if !emitted.is_empty() {
+                let state = render_state_js(&self.vm);
+                for command in &emitted {
+                    commands.push(&render_command_js(command, &state));
+                }
+            }
+            match result {
+                StepOutcome::Executed => {}
+                StepOutcome::PageBoundary => {
+                    outcome = 1;
+                    break;
+                }
+                StepOutcome::Breakpoint => {
+                    outcome = 2;
+                    break;
+                }
+                StepOutcome::Completed => {
+                    outcome = 0;
+                    break;
+                }
+            }
+            if max_steps != 0 && steps >= max_steps {
+                outcome = 3;
+                break;
+            }
+        }
+        let object = js_sys::Object::new();
+        set_property(&object, "outcome", JsValue::from_f64(f64::from(outcome)));
+        set_property(&object, "steps", JsValue::from_f64(steps as f64));
+        set_property(&object, "commands", commands.into());
+        Ok(object.into())
+    }
+
+    /// Every instruction's source span as `{proc, pc, start, end, line,
+    /// column}`.  The debugger uses it to map a clicked source line to IR
+    /// locations; a line can cover several instructions.  Empty procedures are
+    /// included in the scan (their range is read from the encoded IR table).
+    #[wasm_bindgen(js_name = sourceMap)]
+    pub fn source_map(&self) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        let Some(program) = &self.program else {
+            return array;
+        };
+        let Ok(encoded) = program.encode() else {
+            return array;
+        };
+        let Some(ranges) = encoded_proc_ranges(&encoded) else {
+            return array;
+        };
+        for (proc, (_, len)) in ranges.into_iter().enumerate() {
+            let proc = proc as u32;
+            for pc in 0..len {
+                let Some(span) = program.span(proc, pc) else {
+                    break;
+                };
+                let object = js_sys::Object::new();
+                set_property(&object, "proc", JsValue::from_f64(f64::from(proc)));
+                set_property(&object, "pc", JsValue::from_f64(f64::from(pc)));
+                set_property(&object, "start", JsValue::from_f64(f64::from(span.start)));
+                set_property(&object, "end", JsValue::from_f64(f64::from(span.end)));
+                set_property(&object, "line", JsValue::from_f64(f64::from(span.line)));
+                set_property(&object, "column", JsValue::from_f64(f64::from(span.column)));
+                array.push(&object);
+            }
+        }
+        array
+    }
+
+    /// Image geometry and payload for `id`: `{width, height, components,
+    /// filter, filterName, data}`.  Raw samples are 8-bit packed by component;
+    /// DCT/JPX/CCITT/JBIG2 data is the encoded payload.
+    #[wasm_bindgen(js_name = imageInfo)]
+    pub fn image_info(&self, id: u32) -> JsValue {
+        let Some(image) = self.vm.image_spec(id) else {
+            return JsValue::NULL;
+        };
+        let object = js_sys::Object::new();
+        set_property(&object, "id", JsValue::from_f64(f64::from(id)));
+        set_property(&object, "width", JsValue::from_f64(f64::from(image.width)));
+        set_property(
+            &object,
+            "height",
+            JsValue::from_f64(f64::from(image.height)),
+        );
+        set_property(
+            &object,
+            "components",
+            JsValue::from_f64(f64::from(image.components)),
+        );
+        set_property(
+            &object,
+            "filter",
+            JsValue::from_f64(f64::from(image.filter as u8)),
+        );
+        set_property(
+            &object,
+            "filterName",
+            JsValue::from_str(image.filter.name()),
+        );
+        set_property(
+            &object,
+            "data",
+            js_sys::Uint8Array::from(image.data.as_slice()).into(),
+        );
+        object.into()
     }
 
     /// Encodes a compact `PSPS` v3 page snapshot.  The program IR is kept by

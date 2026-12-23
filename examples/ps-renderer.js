@@ -1,0 +1,471 @@
+// Canvas2D renderer for a `PSPC` page driven by `TorcularPsVm`.
+//
+// A PSPC page is not a display list: it is the page PostScript program plus a
+// compact VM snapshot.  `renderPageContent` steps the VM and consumes the host
+// command stream produced by `runRenderCommands`.  Each command carries the
+// VM register snapshot from the instruction that emitted it (CTM, fill/stroke
+// colour, line state, text state, page box), which the plain
+// `takeHostCommands` stream does not.
+//
+// Stepping happens inside one wasm call (`runRenderCommands` loops in Rust
+// over a bounded instruction chunk) so the main-thread boundary is crossed
+// per batch, not per VM instruction; only emitted host commands cross as JS
+// objects.  Chunk size bounds wasm memory and lets a page yield between
+// batches.
+//
+// Coordinate model: PDF/PostScript user space is y-up.  `baseMatrix` maps it
+// to canvas pixels for the page crop box and `/Rotate`, then each command's
+// CTM is composed on top.  Path segments are kept in user space and replayed
+// with the paint-time CTM, matching the PDF rule that a path uses the CTM in
+// force at the painting operator, not the one at construction.
+//
+// Host state commands `save_state`/`restore_state` (opcodes 20/21) rebuild the
+// Canvas save stack, so clips opened inside q/Q restore correctly.  Colour and
+// line-state commands (opcodes 22..33) need no Canvas action because every
+// host command carries the register snapshot in force when it was emitted.
+//
+// Known gaps:
+//   - Text is drawn per byte with a fallback CSS family; embedded font
+//     programs, encodings and shaping are not resolved.  The VM has already
+//     advanced the text matrix, so positions follow the PDF metrics, but the
+//     glyph face is the host's choice.
+//   - Non-separable blend modes and soft masks are ignored (the VM exposes
+//     only numeric registers, not their operands).
+//   - Raw and DCT/JPX images decode here; CCITT/JBIG2 payloads need a host
+//     imageDecoder callback.
+
+const IDENTITY = [1, 0, 0, 1, 0, 0];
+
+export function identityMatrix() {
+  return IDENTITY.slice();
+}
+
+// Matrix form is [a, b, c, d, e, f]: x' = a*x + c*y + e, y' = b*x + d*y + f.
+export function multiplyMatrix(m, n) {
+  return [
+    m[0] * n[0] + m[2] * n[1],
+    m[1] * n[0] + m[3] * n[1],
+    m[0] * n[2] + m[2] * n[3],
+    m[1] * n[2] + m[3] * n[3],
+    m[0] * n[4] + m[2] * n[5] + m[4],
+    m[1] * n[4] + m[3] * n[5] + m[5],
+  ];
+}
+
+export function translateMatrix(x, y) {
+  return [1, 0, 0, 1, x, y];
+}
+
+export function scaleMatrix(x, y) {
+  return [x, 0, 0, y, 0, 0];
+}
+
+/// Maps page user space to canvas pixels for a crop box at `geometry` and the
+/// page `/rotate` (0/90/180/270), with `dpi`-scaled pixels.
+export function baseMatrix({ width, height, dpi = 72, geometry = null } = {}) {
+  const box = geometry || {};
+  // Accept both the pdf.js-style pageGeometry `{view:[x0,y0,x1,y1],
+  // rotate, userUnit}` and a plain crop box `{x,y,width,height,rotate}`.
+  let left = 0;
+  let bottom = 0;
+  let boxWidth = 0;
+  let boxHeight = 0;
+  if (Array.isArray(box.view) && box.view.length === 4) {
+    left = Number(box.view[0]) || 0;
+    bottom = Number(box.view[1]) || 0;
+    boxWidth = (Number(box.view[2]) || 0) - left;
+    boxHeight = (Number(box.view[3]) || 0) - bottom;
+  } else {
+    left = Number(box.x) || 0;
+    bottom = Number(box.y) || 0;
+    boxWidth = Number(box.width) || 0;
+    boxHeight = Number(box.height) || 0;
+  }
+  const userUnit = Number(box.userUnit) > 0 ? Number(box.userUnit) : 1;
+  const scale = (dpi / 72) * userUnit;
+  if (!boxWidth) boxWidth = width / scale;
+  if (!boxHeight) boxHeight = height / scale;
+  const right = left + boxWidth;
+  const top = bottom + boxHeight;
+  switch (((Number(box.rotate) || 0) % 360 + 360) % 360) {
+    case 90:
+      return [0, -scale, scale, 0, -scale * bottom, scale * right];
+    case 180:
+      return [-scale, 0, 0, -scale, scale * right, scale * top];
+    case 270:
+      return [0, scale, -scale, 0, scale * top, -scale * left];
+    default:
+      return [scale, 0, 0, -scale, -scale * left, scale * top];
+  }
+}
+
+// state.fill / state.stroke layout:
+// [r, g, b, colorSpace, cyan, magenta, yellow, black]
+// colorSpace is the VM's 1 = Gray, 3 = RGB, 4 = CMYK.
+export function colorFromState(entry) {
+  if (!entry) return [0, 0, 0];
+  const [red, green, blue, space, cyan, magenta, yellow, black] = entry;
+  if (space === 4) {
+    return [
+      (1 - Math.min(1, cyan + black)) * 255,
+      (1 - Math.min(1, magenta + black)) * 255,
+      (1 - Math.min(1, yellow + black)) * 255,
+    ];
+  }
+  return [red * 255, green * 255, blue * 255];
+}
+
+function cssColor(entry) {
+  const [r, g, b] = colorFromState(entry);
+  return `rgb(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)})`;
+}
+
+function alphaValue(value) {
+  if (!Number.isFinite(value) || value <= 0) return 1;
+  return Math.min(1, value);
+}
+
+function setTransform(ctx, matrix) {
+  ctx.setTransform(
+    matrix[0],
+    matrix[1],
+    matrix[2],
+    matrix[3],
+    matrix[4],
+    matrix[5],
+  );
+}
+
+function buildPath(ctx, segments) {
+  ctx.beginPath();
+  for (const segment of segments) {
+    switch (segment[0]) {
+      case 'M':
+        ctx.moveTo(segment[1], segment[2]);
+        break;
+      case 'L':
+        ctx.lineTo(segment[1], segment[2]);
+        break;
+      case 'C':
+        ctx.bezierCurveTo(
+          segment[1],
+          segment[2],
+          segment[3],
+          segment[4],
+          segment[5],
+          segment[6],
+        );
+        break;
+      case 'Z':
+        ctx.closePath();
+        break;
+      case 'R':
+        ctx.rect(segment[1], segment[2], segment[3], segment[4]);
+        break;
+    }
+  }
+}
+
+function rgbaFromSamples(spec) {
+  const { width, height, components, data } = spec;
+  const pixels = width * height;
+  const rgba = new Uint8ClampedArray(pixels * 4);
+  const count = Math.max(1, Math.min(4, components));
+  for (let index = 0; index < pixels; index += 1) {
+    const src = index * count;
+    const dst = index * 4;
+    if (count >= 3) {
+      rgba[dst] = data[src];
+      rgba[dst + 1] = data[src + 1];
+      rgba[dst + 2] = data[src + 2];
+      rgba[dst + 3] = count === 4 ? data[src + 3] : 255;
+    } else {
+      const gray = data[src] ?? 0;
+      rgba[dst] = gray;
+      rgba[dst + 1] = gray;
+      rgba[dst + 2] = gray;
+      rgba[dst + 3] = count === 2 ? data[src + 1] : 255;
+    }
+  }
+  return { rgba, width, height };
+}
+
+async function bitmapFromRgba(rgba, width, height) {
+  if (typeof ImageData !== 'function' || rgba.length !== width * height * 4) {
+    return null;
+  }
+  const image = new ImageData(rgba, width, height);
+  if (typeof createImageBitmap === 'function') {
+    try {
+      return await createImageBitmap(image);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof OffscreenCanvas === 'function') {
+    const canvas = new OffscreenCanvas(width, height);
+    canvas.getContext('2d')?.putImageData(image, 0, 0);
+    return canvas;
+  }
+  return null;
+}
+
+async function bitmapFromEncoded(bytes, type) {
+  if (typeof Blob !== 'function' || typeof createImageBitmap !== 'function') {
+    return null;
+  }
+  try {
+    return await createImageBitmap(new Blob([bytes], { type }));
+  } catch {
+    return null;
+  }
+}
+
+export function createPsPageRenderer({
+  canvas,
+  ctx = null,
+  vm = null,
+  dpi = 72,
+  geometry = null,
+  width = canvas?.width || 0,
+  height = canvas?.height || 0,
+  fontFamily = 'sans-serif',
+  fontResolver = null,
+  imageDecoder = null,
+  background = '#ffffff',
+} = {}) {
+  const target = ctx || canvas?.getContext('2d');
+  if (!target) throw new TypeError('createPsPageRenderer needs a 2D context');
+  const base = baseMatrix({ width, height, dpi, geometry });
+  const images = new Map();
+  let segments = [];
+  let commandCount = 0;
+  let skipped = 0;
+
+  const familyFor = (fontId) => {
+    if (typeof fontResolver === 'function') {
+      const resolved = fontResolver(fontId);
+      if (resolved) return resolved;
+    }
+    return fontFamily;
+  };
+
+  const decodeImage = async (id) => {
+    if (images.has(id)) return images.get(id);
+    let bitmap = null;
+    try {
+      if (typeof imageDecoder === 'function') {
+        bitmap = await imageDecoder(id, vm);
+      } else if (vm && typeof vm.imageInfo === 'function') {
+        const spec = vm.imageInfo(id);
+        if (spec) {
+          if (spec.filter === 0) {
+            const { rgba, width: w, height: h } = rgbaFromSamples(spec);
+            bitmap = await bitmapFromRgba(rgba, w, h);
+          } else if (spec.filter === 1) {
+            bitmap = await bitmapFromEncoded(spec.data, 'image/jpeg');
+          } else if (spec.filter === 2) {
+            bitmap = await bitmapFromEncoded(spec.data, 'image/jp2');
+          }
+        }
+      }
+    } catch {
+      bitmap = null;
+    }
+    images.set(id, bitmap);
+    return bitmap;
+  };
+
+  const paintPath = (command, evenodd, mode) => {
+    const state = command.state || {};
+    const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+    target.save();
+    setTransform(target, matrix);
+    buildPath(target, segments);
+    if (mode === 'fill') {
+      target.globalAlpha = alphaValue(state.fillAlpha);
+      target.fillStyle = cssColor(state.fill);
+      target.fill(evenodd ? 'evenodd' : 'nonzero');
+    } else {
+      target.globalAlpha = alphaValue(state.strokeAlpha);
+      target.strokeStyle = cssColor(state.stroke);
+      target.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+      target.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
+      target.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
+      target.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
+      target.setLineDash(Array.isArray(state.dash) ? state.dash : []);
+      target.lineDashOffset = Number(state.dashPhase) || 0;
+      target.stroke();
+    }
+    target.restore();
+    segments = [];
+  };
+
+  const clipPath = (command, evenodd) => {
+    const state = command.state || {};
+    const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+    // Do not wrap this in save/restore: restoring would undo the clip.
+    setTransform(target, matrix);
+    buildPath(target, segments);
+    target.clip(evenodd ? 'evenodd' : 'nonzero');
+  };
+
+  const drawText = (command) => {
+    const args = command.args || [];
+    const state = command.state || {};
+    const text = state.text || [];
+    const size = text[1] > 0 ? text[1] : 1;
+    const renderMode = text[2] || 0;
+    const rise = Number(text[6]) || 0;
+    const code = args[7] | 0;
+    if (code < 32 || code === 127 || renderMode === 3) return;
+    const fontId = args[0] | 0;
+    const textMatrix = [args[1], args[2], args[3], args[4], args[5], args[6]];
+    let matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+    matrix = multiplyMatrix(matrix, textMatrix);
+    if (rise) matrix = multiplyMatrix(matrix, translateMatrix(0, rise));
+    target.save();
+    setTransform(target, matrix);
+    target.font = `${size}px ${familyFor(fontId)}`;
+    target.textBaseline = 'alphabetic';
+    target.globalAlpha = alphaValue(state.fillAlpha);
+    target.fillStyle = cssColor(state.fill);
+    target.strokeStyle = cssColor(state.stroke);
+    target.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+    const glyph = String.fromCharCode(code);
+    if (renderMode === 1) {
+      target.strokeText(glyph, 0, 0);
+    } else if (renderMode === 2) {
+      target.fillText(glyph, 0, 0);
+      target.strokeText(glyph, 0, 0);
+    } else if (renderMode === 7) {
+      target.beginPath();
+      target.rect(0, -size, size, size);
+      target.clip();
+    } else {
+      target.fillText(glyph, 0, 0);
+    }
+    target.restore();
+  };
+
+  const drawImage = async (command) => {
+    const args = command.args || [];
+    const id = args[0] | 0;
+    const bitmap = await decodeImage(id);
+    if (!bitmap) {
+      skipped += 1;
+      return;
+    }
+    const ctm = [args[1], args[2], args[3], args[4], args[5], args[6]];
+    let matrix = multiplyMatrix(base, ctm);
+    // PDF images occupy the unit square with (0,0) at the lower-left and row 0
+    // at the top; flip y locally so `drawImage` lands upright.
+    matrix = multiplyMatrix(matrix, translateMatrix(0, 1));
+    matrix = multiplyMatrix(matrix, scaleMatrix(1, -1));
+    target.save();
+    setTransform(target, matrix);
+    target.globalAlpha = 1;
+    target.drawImage(bitmap, 0, 0, 1, 1);
+    target.restore();
+  };
+
+  const apply = async (commands) => {
+    for (const command of commands || []) {
+      commandCount += 1;
+      switch (command.opcode) {
+        case 0:
+          segments.push(['M', command.args[0], command.args[1]]);
+          break;
+        case 1:
+          segments.push(['L', command.args[0], command.args[1]]);
+          break;
+        case 2:
+          segments.push(['C', ...command.args.slice(0, 6)]);
+          break;
+        case 3:
+          segments.push(['Z']);
+          break;
+        case 4:
+          segments.push([
+            'R',
+            command.args[0],
+            command.args[1],
+            command.args[2],
+            command.args[3],
+          ]);
+          break;
+        case 5:
+          segments = [];
+          break;
+        case 6:
+          paintPath(command, false, 'fill');
+          break;
+        case 7:
+          paintPath(command, true, 'fill');
+          break;
+        case 8:
+          paintPath(command, false, 'stroke');
+          break;
+        case 9:
+          clipPath(command, false);
+          break;
+        case 12:
+          drawText(command);
+          break;
+        case 13:
+          await drawImage(command);
+          break;
+        case 19:
+          clipPath(command, true);
+          break;
+        case 20:
+          target.save();
+          break;
+        case 21:
+          target.restore();
+          break;
+        default:
+          // BeginText/EndText/SetFont/SetTextMatrix/SetPageDevice/ShowPage/
+          // Concat carry state already captured per command.
+          break;
+      }
+    }
+  };
+
+  const begin = () => {
+    target.setTransform(1, 0, 0, 1, 0, 0);
+    target.globalAlpha = 1;
+    target.fillStyle = background;
+    target.fillRect(0, 0, width, height);
+    segments = [];
+    commandCount = 0;
+    skipped = 0;
+  };
+
+  return {
+    begin,
+    apply,
+    stats: () => ({ commands: commandCount, skippedImages: skipped }),
+    baseMatrix: () => base.slice(),
+  };
+}
+
+/// Restores nothing by itself; the caller loads a PSPC page into `vm` first
+/// (`restorePageContent`), then this runs it and paints the commands.
+export async function renderPageContent(vm, canvas, options = {}) {
+  if (!vm || typeof vm.runRenderCommands !== 'function') {
+    throw new TypeError('renderPageContent needs a TorcularPsVm');
+  }
+  const renderer = createPsPageRenderer({ ...options, canvas, vm });
+  renderer.begin();
+  const chunk = options.chunkSize > 0 ? options.chunkSize : 1000000;
+  let outcome = 3;
+  let batches = 0;
+  while (outcome === 3 && batches < 10000) {
+    const batch = vm.runRenderCommands(chunk);
+    outcome = batch.outcome;
+    await renderer.apply(batch.commands);
+    batches += 1;
+  }
+  return { outcome, batches, ...renderer.stats() };
+}

@@ -12,7 +12,14 @@
       button, select, input { font: inherit; }
       button { padding: .15rem .55rem; }
       main { display: flex; flex: 1; min-height: 0; }
-      #source { flex: 1; min-width: 0; border: 0; border-right: 1px solid #ccd0d6; padding: .6rem; resize: none; font: inherit; }
+      #editor { flex: 1; min-width: 0; display: flex; border-right: 1px solid #ccd0d6; background: #fff; }
+      #gutter { margin: 0; padding: .6rem .25rem .6rem .4rem; min-width: 3.4em; overflow: hidden; text-align: right; color: #8a94a3; background: #f6f7f9; border-right: 1px solid #dde1e6; user-select: none; }
+      .gutter-line { display: block; padding: 0 .2rem; white-space: pre; cursor: pointer; border-radius: 2px; }
+      .gutter-line:hover { background: #e4e8ee; }
+      .gutter-line.breakpoint { color: #a40000; font-weight: 600; }
+      .gutter-line.breakpoint::after { content: ' \25CF'; }
+      .gutter-line.current { background: #fff3bf; color: #5c4b00; }
+      #source { flex: 1; min-width: 0; border: 0; padding: .6rem; resize: none; font: inherit; line-height: 1.4; white-space: pre; overflow: auto; }
       aside { width: 42%; min-width: 320px; overflow: auto; padding: .6rem; }
       section { margin-bottom: .8rem; }
       h2 { font: 600 .8rem system-ui, sans-serif; margin: 0 0 .3rem; text-transform: uppercase; letter-spacing: .04em; color: #53606e; }
@@ -33,21 +40,25 @@
       <span id="status">loading wasm...</span>
     </header>
     <main>
-      <textarea id="source" spellcheck="false">% PostScript source
+      <div id="editor">
+        <pre id="gutter" aria-label="source lines and breakpoints"></pre>
+        <textarea id="source" spellcheck="false">% PostScript source
 /x 10 def
 x 2 mul
 1 2 3 add add
 gsave 2 setlinewidth grestore
 (AB) show
 showpage</textarea>
+      </div>
       <aside>
         <section>
-          <h2>Control</h2>
+          <h2>Breakpoints</h2>
+          <p class="row" style="margin:.1rem 0 .4rem">Click a source line number to toggle a breakpoint.</p>
           <div class="row">
             <label>breakpoint proc <input id="bp-proc" type="number" value="0" style="width:5em"></label>
             <label>pc <input id="bp-pc" type="number" value="0" style="width:5em"></label>
             <button id="bp-set">Set</button>
-            <button id="bp-clear">Clear</button>
+            <button id="bp-clear">Clear all</button>
           </div>
           <div class="row">
             <label>watch context <input id="watch-context" value="line_width" style="width:11em"></label>
@@ -68,9 +79,93 @@ showpage</textarea>
 
       const $ = (id) => document.getElementById(id);
       let vm = null;
+      let sourceMapByLine = new Map();
+      let breakpointLines = new Set();
+      let currentLine = 0;
 
       const outcomeName = (value) => ({ 0: 'completed', 1: 'page-boundary', 2: 'breakpoint' }[value] ?? String(value));
       const stepName = (value) => ({ 0: 'executed', 1: 'page-boundary', 2: 'completed', 3: 'watchpoint' }[value] ?? String(value));
+
+      function rebuildGutter() {
+        const lines = $('source').value.split('\n');
+        const fragment = document.createDocumentFragment();
+        lines.forEach((_text, index) => {
+          const line = index + 1;
+          const row = document.createElement('span');
+          row.className = 'gutter-line';
+          if (breakpointLines.has(line)) row.classList.add('breakpoint');
+          if (line === currentLine) row.classList.add('current');
+          row.dataset.line = String(line);
+          row.title = `line ${line}: click to toggle a breakpoint`;
+          row.textContent = String(line);
+          fragment.appendChild(row);
+        });
+        $('gutter').replaceChildren(fragment);
+      }
+
+      function applyBreakpoints() {
+        if (!vm) return;
+        vm.clearBreakpoints();
+        for (const line of breakpointLines) {
+          for (const location of sourceMapByLine.get(line) || []) {
+            vm.setBreakpoint(location.proc, location.pc);
+          }
+        }
+      }
+
+      function rebuildSourceMap() {
+        sourceMapByLine = new Map();
+        if (!vm) return;
+        let entries = [];
+        try {
+          entries = typeof vm.sourceMap === 'function' ? vm.sourceMap() : [];
+        } catch (error) {
+          $('status').textContent = String(error);
+          return;
+        }
+        for (const entry of entries) {
+          if (!entry || entry.line <= 0) continue;
+          let locations = sourceMapByLine.get(entry.line);
+          if (!locations) {
+            locations = [];
+            sourceMapByLine.set(entry.line, locations);
+          }
+          // One breakpoint per instruction; duplicate spans on a line would
+          // stop more than once.
+          if (!locations.some((item) => item.proc === entry.proc && item.pc === entry.pc)) {
+            locations.push({ proc: entry.proc, pc: entry.pc });
+          }
+        }
+        // Drop breakpoint lines that no longer map to an instruction.
+        for (const line of [...breakpointLines]) {
+          if (!sourceMapByLine.has(line)) breakpointLines.delete(line);
+        }
+        applyBreakpoints();
+        rebuildGutter();
+      }
+
+      function toggleBreakpointLine(line) {
+        if (!vm || !sourceMapByLine.has(line)) {
+          $('status').textContent = sourceMapByLine.has(line) ? 'load the source first' : `line ${line} has no instruction`;
+          return;
+        }
+        if (breakpointLines.has(line)) breakpointLines.delete(line);
+        else breakpointLines.add(line);
+        applyBreakpoints();
+        rebuildGutter();
+        $('status').textContent = breakpointLines.has(line)
+          ? `breakpoint at line ${line} (${sourceMapByLine.get(line).length} location(s))`
+          : `breakpoint cleared at line ${line}`;
+      }
+
+      function updateCurrentLine() {
+        const span = vm?.currentSpan?.();
+        const line = span?.line || 0;
+        if (line === currentLine) return;
+        currentLine = line;
+        rebuildGutter();
+        $('gutter').querySelector('.current')?.scrollIntoView({ block: 'nearest' });
+      }
 
       function refresh() {
         if (!vm) return;
@@ -87,18 +182,33 @@ showpage</textarea>
         $('trace').textContent = JSON.stringify({ trace: vm.trace(), samples: vm.samples() }, null, 2);
         const error = vm.lastError();
         $('error').textContent = error ? JSON.stringify(error, null, 2) : '';
+        updateCurrentLine();
       }
 
       function load() {
         try {
           vm = new TorcularPsVm();
           vm.loadSource($('source').value, Number($('mode').value));
+          currentLine = 0;
+          rebuildSourceMap();
           $('status').textContent = 'loaded';
           refresh();
         } catch (error) {
           $('status').textContent = String(error);
         }
       }
+
+      $('gutter').addEventListener('click', (event) => {
+        const row = event.target.closest('.gutter-line');
+        if (!row) return;
+        toggleBreakpointLine(Number(row.dataset.line));
+      });
+      $('source').addEventListener('scroll', () => {
+        $('gutter').scrollTop = $('source').scrollTop;
+      });
+      $('source').addEventListener('input', () => {
+        rebuildGutter();
+      });
 
       $('load').onclick = load;
       $('run').onclick = () => {
@@ -111,9 +221,16 @@ showpage</textarea>
         try { $('status').textContent = `step: ${stepName(vm.step())}`; } catch (error) { $('status').textContent = String(error); }
         refresh();
       };
-      $('reset').onclick = () => { if (vm) { vm.clearWatchpoints(); vm.clearBreakpoints(); refresh(); } };
+      $('reset').onclick = () => {
+        if (!vm) return;
+        breakpointLines.clear();
+        vm.clearWatchpoints();
+        vm.clearBreakpoints();
+        rebuildGutter();
+        refresh();
+      };
       $('bp-set').onclick = () => { if (vm) { vm.setBreakpoint(Number($('bp-proc').value) >>> 0, Number($('bp-pc').value) >>> 0); refresh(); } };
-      $('bp-clear').onclick = () => { if (vm) { vm.clearBreakpoints(); refresh(); } };
+      $('bp-clear').onclick = () => { breakpointLines.clear(); if (vm) vm.clearBreakpoints(); rebuildGutter(); refresh(); };
       $('watch-set').onclick = () => {
         if (!vm) return;
         try { vm.setContextWatchpoint($('watch-context').value); $('status').textContent = 'watch set'; } catch (error) { $('status').textContent = String(error); }

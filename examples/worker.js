@@ -15,6 +15,7 @@
 //   {type: 'open-file', id, file[, password, editing, ranged]} File/Blob
 //   {type: 'open-url',  id, url[, password, editing, ranged]}  fetched here
 //   {type: 'render', id, page, dpi[, canvas]}        canvas only on first render
+//   {type: 'page-content', id, page}                  PSPC bytes + crop geometry
 //   {type: 'text',   id, page}                        selectable line geometry
 //   {type: 'release', id, pages}                      free page bitmaps/caches
 //   {type: 'cancel',  id, pages}                      stop queued renders
@@ -33,6 +34,7 @@
 //   {type: 'progress',   id, done, total}
 //   {type: 'done',       id, page, version, width, height}
 //   {type: 'text',       id, page, width, height, lines}
+//   {type: 'page-content', id, page, bytes, geometry[, error]}
 //   {type: 'xfdf',       id, xml}
 //   {type: 'saved',      id, bytes}                    transferable PDF bytes
 //   {type: 'error',      id, message}
@@ -1055,6 +1057,40 @@ self.onmessage = async (event) => {
         }
         break;
       }
+      case 'page-content': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        await queueCpu(() => {
+          try {
+            const bytes = document.pageContent(message.page);
+            let geometry = null;
+            try {
+              geometry =
+                typeof document.pageGeometry === 'function'
+                  ? document.pageGeometry(message.page)
+                  : null;
+            } catch (error) {
+              console.warn('page geometry failed:', error);
+            }
+            const out =
+              bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+                ? bytes
+                : bytes.slice();
+            self.postMessage(
+              { type: 'page-content', id: message.id, page: message.page, bytes: out, geometry },
+              [out.buffer],
+            );
+          } catch (error) {
+            self.postMessage({
+              type: 'page-content',
+              id: message.id,
+              page: message.page,
+              error: String(error?.message ?? error),
+            });
+          }
+        }, Number.isFinite(message.priority) ? message.priority : 1);
+        break;
+      }
       case 'render': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
@@ -1094,10 +1130,27 @@ self.onmessage = async (event) => {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         const sizes = [];
+        const geometries = [];
         for (let page = 1; page <= document.page_count(); page++) {
           sizes.push(document.page_size(page, message.dpi));
+          try {
+            geometries.push(
+              typeof document.pageGeometry === 'function'
+                ? document.pageGeometry(page)
+                : null,
+            );
+          } catch {
+            geometries.push(null);
+          }
         }
-        self.postMessage({ type: 'sizes', id: message.id, dpi: message.dpi, sizes, fit: message.fit });
+        self.postMessage({
+          type: 'sizes',
+          id: message.id,
+          dpi: message.dpi,
+          sizes,
+          geometries,
+          fit: message.fit,
+        });
         break;
       }
       case 'thumbnail': {

@@ -21,6 +21,21 @@ impl TorcularDocument {
             torcular_content::ps_vm::ContextRegister::PageIndex,
             f32::from(page.saturating_sub(1) as u16),
         );
+        let crop = &info.page_box.crop;
+        let box_x = crop.left as f32 / 1_000_000.0;
+        let box_y = crop.bottom as f32 / 1_000_000.0;
+        let box_width = (crop.right - crop.left) as f32 / 1_000_000.0;
+        let box_height = (crop.top - crop.bottom) as f32 / 1_000_000.0;
+        context.write(
+            torcular_content::ps_vm::ContextRegister::PageWidth,
+            box_width,
+        );
+        context.write(
+            torcular_content::ps_vm::ContextRegister::PageHeight,
+            box_height,
+        );
+        context.write(torcular_content::ps_vm::ContextRegister::OriginX, box_x);
+        context.write(torcular_content::ps_vm::ContextRegister::OriginY, box_y);
         let content = torcular_content::ps_vm::pdf_page_content(
             &self.document,
             info.object_id,

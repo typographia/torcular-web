@@ -17,7 +17,7 @@ mod imp {
     use wasm_bindgen::prelude::*;
 
     use torcular_content::ps_jit::{
-        call_slot, compile_with, slot_table_index, MemoryMode, SLOT_COUNT, STACK_BYTES,
+        call_slot, compile_with, slot_table_index, MemoryMode, SCRATCH_BYTES, SLOT_COUNT,
     };
 
     // Control-plane JS imports (never called in the eval hot path).  The
@@ -107,8 +107,9 @@ export function ps_jit_host_free(slot) {
         static NEXT_SLOT: Cell<usize> = const { Cell::new(0) };
         static FREE_SLOTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         static REGISTERED: Cell<bool> = const { Cell::new(false) };
-        /// Reused operand-stack/scratch region; avoids a 32 KiB allocation
-        /// on every sampled-shading batch.
+        /// Reused operand-stack, host-state and tagged-heap scratch region.
+        /// The heap is addressed relative to this buffer's pointer, so it
+        /// never overlaps the main wasm module's own allocations.
         static SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     }
 
@@ -212,7 +213,7 @@ export function ps_jit_host_free(slot) {
             return Some(Vec::new());
         }
         let mut output = vec![0.0f32; count * outputs];
-        let slots = STACK_BYTES as usize / 4;
+        let slots = SCRATCH_BYTES as usize / 4;
         let status = SCRATCH.with(|scratch| {
             let Ok(mut scratch) = scratch.try_borrow_mut() else {
                 return None;

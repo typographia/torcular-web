@@ -3,6 +3,11 @@ import test from 'node:test';
 
 import { MemoryCacheProvider } from '../examples/cache-provider.js';
 import {
+  baseMatrix,
+  colorFromState,
+  multiplyMatrix,
+} from '../examples/ps-renderer.js';
+import {
   PAGE_CONTENT_PREFIX,
   PAGE_SNAPSHOT_PREFIX,
   getCachedPageContent,
@@ -164,4 +169,168 @@ test('dual-VM page scheduler keys per side and invalidates by revision/epoch', a
   assert.equal(await scheduler.loadPage(3, 'original'), null);
   await scheduler.compilePage(3, '1 2 add', 'original', 0);
   assert.equal(created.length, 3, 'invalidate drops the old VMs');
+});
+
+test('PS Canvas2D base matrix maps crop boxes and page rotation', () => {
+  const crop = { view: [10, 20, 110, 220], rotate: 0, userUnit: 1 };
+  const upright = baseMatrix({ width: 100, height: 200, dpi: 72, geometry: crop });
+  // Crop origin (10,20) maps to the canvas bottom-left; y is flipped.
+  assert.deepEqual(
+    [upright[0] * 10 + upright[4], upright[3] * 20 + upright[5]],
+    [0, 200],
+  );
+  assert.deepEqual(
+    [upright[0] * 110 + upright[4], upright[3] * 220 + upright[5]],
+    [100, 0],
+  );
+  // /Rotate 90 swaps axes on the rotated canvas.
+  const rotated = baseMatrix({
+    width: 200,
+    height: 100,
+    dpi: 72,
+    geometry: { ...crop, rotate: 90 },
+  });
+  // /Rotate 90: crop bottom-left lands at the rotated bottom-left and the
+  // crop top-right lands at the top-right of the 200x100 canvas.
+  const map = (point) => [
+    rotated[0] * point[0] + rotated[2] * point[1] + rotated[4],
+    rotated[1] * point[0] + rotated[3] * point[1] + rotated[5],
+  ];
+  assert.deepEqual(map([10, 20]), [0, 100]);
+  assert.deepEqual(map([110, 220]), [200, 0]);
+  assert.deepEqual(map([10, 220]), [200, 100]);
+});
+
+test('PS renderer composes matrices and converts colour state', () => {
+  const identity = multiplyMatrix([1, 0, 0, 1, 13, 7], [1, 0, 0, 1, -13, -7]);
+  assert.deepEqual(identity, [1, 0, 0, 1, 0, 0]);
+  // Gray/RGB state is direct 0..1; CMYK converts with the additive black.
+  assert.deepEqual(colorFromState([0.5, 0.25, 0.75, 3, 0, 0, 0, 0]), [
+    127.5, 63.75, 191.25,
+  ]);
+  assert.deepEqual(colorFromState([0, 0, 0, 4, 0, 1, 0, 0]), [255, 0, 255]);
+});
+
+test('the page scheduler reloads a cached PSPC page through a fresh VM', async () => {
+  const cache = new MemoryCacheProvider();
+  const make = () => ({
+    restorePageContent(bytes) {
+      this.restored = [...bytes];
+    },
+    loadSource() {},
+    pageProgramContent() {
+      return new Uint8Array([4, 2]);
+    },
+    pageContent() {
+      return new Uint8Array([9, 9]);
+    },
+  });
+  const writer = createPageJumpScheduler({
+    provider: cache,
+    sourceKey: 'file:doc:2',
+    revision: 3,
+    createVm: make,
+  });
+  await writer.compilePage(2, '1 2 add', 'original', 0);
+  const readerVm = make();
+  const reader = createPageJumpScheduler({
+    provider: cache,
+    sourceKey: 'file:doc:2',
+    revision: 3,
+    createVm: () => readerVm,
+  });
+  const loaded = await reader.loadPage(2, 'original');
+  assert.equal(loaded, readerVm);
+  assert.deepEqual(readerVm.restored, [4, 2]);
+  assert.equal(await reader.loadPage(2, 'translated'), null);
+});
+
+test('PS Canvas2D renderer consumes path, paint and text host commands', async () => {
+  const { renderPageContent } = await import('../examples/ps-renderer.js');
+  const calls = [];
+  const ctx = {
+    fillStyle: '',
+    strokeStyle: '',
+    globalAlpha: 0,
+    lineWidth: 0,
+    miterLimit: 0,
+    lineCap: '',
+    lineJoin: '',
+    font: '',
+    textBaseline: '',
+    lineDashOffset: 0,
+    setTransform(...args) { calls.push(['setTransform', ...args]); },
+    fillRect(...args) { calls.push(['fillRect', ...args]); },
+    save() { calls.push(['save']); },
+    restore() { calls.push(['restore']); },
+    beginPath() { calls.push(['beginPath']); },
+    moveTo(...args) { calls.push(['moveTo', ...args]); },
+    lineTo(...args) { calls.push(['lineTo', ...args]); },
+    bezierCurveTo(...args) { calls.push(['bezierCurveTo', ...args]); },
+    closePath() { calls.push(['closePath']); },
+    rect(...args) { calls.push(['rect', ...args]); },
+    fill(rule) { calls.push(['fill', rule, this.fillStyle, this.globalAlpha]); },
+    stroke() { calls.push(['stroke', this.strokeStyle, this.lineWidth]); },
+    clip(rule) { calls.push(['clip', rule]); },
+    setLineDash(dash) { calls.push(['setLineDash', ...dash]); },
+    fillText(text, x, y) { calls.push(['fillText', text, x, y, this.font]); },
+    strokeText(text, x, y) { calls.push(['strokeText', text, x, y]); },
+    drawImage() { calls.push(['drawImage']); },
+  };
+  const canvas = { width: 100, height: 200, getContext: () => ctx };
+  const state = {
+    ctm: [1, 0, 0, 1, 0, 0],
+    lineWidth: 2,
+    miterLimit: 10,
+    lineCap: 0,
+    lineJoin: 0,
+    fillAlpha: 1,
+    strokeAlpha: 1,
+    fill: [1, 0, 0, 3, 0, 0, 0, 0],
+    stroke: [0, 0, 1, 3, 0, 0, 0, 0],
+    dash: [],
+    dashPhase: 0,
+    text: [1, 12, 0, 0, 0, 100, 0],
+    page: [0, 0, 0, 100, 200, 72, 100, 200, 0, 0],
+  };
+  const vm = {
+    runRenderCommands() {
+      return {
+        outcome: 0,
+        steps: 5,
+        commands: [
+          { opcode: 0, args: [0, 0, 0, 0, 0, 0, 0, 0], state },
+          { opcode: 1, args: [100, 100, 0, 0, 0, 0, 0, 0], state },
+          { opcode: 20, args: [0, 0, 0, 0, 0, 0, 0, 0], state },
+          { opcode: 21, args: [0, 0, 0, 0, 0, 0, 0, 0], state },
+          { opcode: 6, args: [0, 0, 0, 0, 0, 0, 0, 0], state },
+          { opcode: 12, args: [1, 1, 0, 0, 1, 10, 20, 65], state },
+        ],
+      };
+    },
+  };
+  const result = await renderPageContent(vm, canvas, {
+    dpi: 72,
+    geometry: { view: [0, 0, 100, 200], rotate: 0, userUnit: 1 },
+    width: 100,
+    height: 200,
+  });
+  assert.equal(result.outcome, 0);
+  assert.equal(result.commands, 6);
+  assert.ok(calls.some((call) => call[0] === 'fillRect'));
+  const fill = calls.find((call) => call[0] === 'fill');
+  assert.deepEqual(fill, ['fill', 'nonzero', 'rgb(255, 0, 0)', 1]);
+  const text = calls.find((call) => call[0] === 'fillText');
+  assert.equal(text[1], 'A');
+  assert.equal(text[4], '12px sans-serif');
+  // save_state/restore_state pair plus each paint's local save/restore.
+  assert.equal(calls.filter((call) => call[0] === 'save').length, 3);
+  assert.equal(calls.filter((call) => call[0] === 'restore').length, 3);
+  const saves = calls
+    .map((call, index) => (call[0] === 'save' ? index : -1))
+    .filter((index) => index >= 0);
+  const restores = calls
+    .map((call, index) => (call[0] === 'restore' ? index : -1))
+    .filter((index) => index >= 0);
+  assert.ok(saves[0] < restores[0], 'state save must close before paint');
 });
