@@ -37,10 +37,12 @@
 //     and shaping are not resolved; the glyph face is the host's choice.
 //     `fontResolver(fontId)` can supply a CSS family (or
 //     `{family, weight, style}`).
-//   - Soft masks and tiling patterns remain unsupported.  Axial/radial
-//     shading fills, strokes and `sh` paint with Canvas gradients; sampled and
-//     mesh shadings (`kind: "raster"`) paint their cached RGBA texture through
-//     the pattern matrix, bbox/domain clip and background.  Blend modes are
+//   - Soft masks remain unsupported.  Axial/radial shading fills, strokes and
+//     `sh` paint with Canvas gradients; sampled and mesh shadings
+//     (`kind: "raster"`) paint their cached RGBA texture through the pattern
+//     matrix, bbox/domain clip and background.  Tiling patterns paint cached
+//     cell tiles through the path clip on the `/XStep`/`/YStep` grid with
+//     colored or uncolored tint, alpha and blend state.  Blend modes are
 //     mapped from the numeric `state.blendMode` register to Canvas
 //     compositing; text clip modes (4..7) use a conservative glyph box because
 //     Canvas2D has no glyph-outline path API.
@@ -235,6 +237,178 @@ function normalizeShadingSpec(raw, id) {
     background,
     bbox,
   };
+}
+
+const MAX_PATTERN_TILE = 1024;
+const MAX_PATTERN_TILES = 10000;
+
+function normalizeTileNumberArray(value, length, fallback) {
+  if (!Array.isArray(value) || value.length < length) return fallback.slice();
+  const numbers = value.slice(0, length).map(Number);
+  return numbers.every(Number.isFinite) ? numbers : fallback.slice();
+}
+
+function normalizeTileState(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const finiteOr = (value, fallback) => {
+    const number = Number(value);
+    return Number.isFinite(number) ? number : fallback;
+  };
+  const dashRaw = Array.isArray(raw.dash) ? raw.dash.map(Number) : [];
+  const dash = dashRaw.filter(Number.isFinite).slice(0, 8);
+  return {
+    ctm: normalizeMatrix(raw.ctm) || IDENTITY.slice(),
+    fill: normalizeTileNumberArray(raw.fill, 8, [0, 0, 0, 3, 0, 0, 0, 0]),
+    stroke: normalizeTileNumberArray(raw.stroke, 8, [0, 0, 0, 3, 0, 0, 0, 0]),
+    lineWidth: finiteOr(raw.lineWidth, 1),
+    miterLimit: finiteOr(raw.miterLimit, 10),
+    lineCap: finiteOr(raw.lineCap, 0),
+    lineJoin: finiteOr(raw.lineJoin, 0),
+    fillAlpha: finiteOr(raw.fillAlpha, 1),
+    strokeAlpha: finiteOr(raw.strokeAlpha, 1),
+    dash,
+    dashPhase: finiteOr(raw.dashPhase, 0),
+    text: normalizeTileNumberArray(
+      raw.text,
+      13,
+      [0, 1, 0, 0, 0, 100, 0, 1, 0, 0, 1, 0, 0],
+    ),
+    blendMode: finiteOr(raw.blendMode, 0),
+  };
+}
+
+function normalizePatternSpec(raw, id) {
+  if (!raw || typeof raw !== 'object') return null;
+  const matrix = normalizeMatrix(raw.matrix) || IDENTITY.slice();
+  const bboxRaw = Array.isArray(raw.bbox) && raw.bbox.length === 4 ? raw.bbox.map(Number) : null;
+  if (!bboxRaw || !bboxRaw.every(Number.isFinite)) return null;
+  const left = Math.min(bboxRaw[0], bboxRaw[2]);
+  const bottom = Math.min(bboxRaw[1], bboxRaw[3]);
+  const right = Math.max(bboxRaw[0], bboxRaw[2]);
+  const top = Math.max(bboxRaw[1], bboxRaw[3]);
+  if (!(right > left) || !(top > bottom)) return null;
+  const xStep = Number(raw.xStep ?? raw.xstep ?? raw.x_step);
+  const yStep = Number(raw.yStep ?? raw.ystep ?? raw.y_step);
+  if (!Number.isFinite(xStep) || !Number.isFinite(yStep) || xStep <= 0 || yStep <= 0) {
+    return null;
+  }
+  let commands = null;
+  const rawCommands = Array.isArray(raw.commands)
+    ? raw.commands
+    : Array.isArray(raw.ops)
+      ? raw.ops
+      : null;
+  if (rawCommands) {
+    commands = [];
+    for (const entry of rawCommands) {
+      if (!entry || typeof entry !== 'object') return null;
+      const opcode = Number(entry.opcode);
+      if (!Number.isInteger(opcode) || opcode < 0 || opcode > 0xffff) return null;
+      const args = normalizeTileNumberArray(entry.args, 8, [0, 0, 0, 0, 0, 0, 0, 0]);
+      const stateRaw = entry.state ?? entry.style;
+      const state = stateRaw ? normalizeTileState(stateRaw) : null;
+      commands.push({ opcode, args, state });
+    }
+  }
+  let raster = null;
+  const pixelsRaw = raw.pixels ?? raw.data;
+  if (pixelsRaw !== undefined) {
+    const width = Number(raw.width);
+    const height = Number(raw.height);
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+      return null;
+    }
+    if (width * height > 1048576) return null;
+    const pixels = normalizeShadingPixels(pixelsRaw, width * height * 4);
+    if (!pixels) return null;
+    raster = { width, height, pixels };
+  }
+  if (commands === null && !raster) return null;
+  return {
+    id: Number(raw.id ?? id),
+    matrix,
+    bbox: [left, bottom, right, top],
+    xStep,
+    yStep,
+    colored: raw.colored !== false,
+    matrixIncluded: raw.matrixIncluded === true || raw.matrixApplied === true,
+    commands: commands || [],
+    raster,
+  };
+}
+
+function segmentsBounds(segments) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const include = (x, y) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    minX = Math.min(minX, x);
+    minY = Math.min(minY, y);
+    maxX = Math.max(maxX, x);
+    maxY = Math.max(maxY, y);
+  };
+  for (const segment of segments) {
+    switch (segment[0]) {
+      case 'M':
+      case 'L':
+        include(segment[1], segment[2]);
+        break;
+      case 'C':
+        include(segment[1], segment[2]);
+        include(segment[3], segment[4]);
+        include(segment[5], segment[6]);
+        break;
+      case 'R':
+        include(segment[1], segment[2]);
+        include(segment[1] + segment[3], segment[2]);
+        include(segment[1], segment[2] + segment[4]);
+        include(segment[1] + segment[3], segment[2] + segment[4]);
+        break;
+      default:
+        break;
+    }
+  }
+  if (!(maxX >= minX) || !(maxY >= minY)) return null;
+  return { minX, minY, maxX, maxY };
+}
+
+function transformBounds(matrix, bounds) {
+  const corners = [
+    transformPoint(matrix, [bounds.minX, bounds.minY]),
+    transformPoint(matrix, [bounds.minX, bounds.maxY]),
+    transformPoint(matrix, [bounds.maxX, bounds.minY]),
+    transformPoint(matrix, [bounds.maxX, bounds.maxY]),
+  ];
+  const xs = corners.map((point) => point[0]);
+  const ys = corners.map((point) => point[1]);
+  if (![...xs, ...ys].every(Number.isFinite)) return null;
+  return {
+    minX: Math.min(...xs),
+    minY: Math.min(...ys),
+    maxX: Math.max(...xs),
+    maxY: Math.max(...ys),
+  };
+}
+
+function patternTileDimensions(patternToCanvas, width, height) {
+  const bounds = transformBounds(patternToCanvas, {
+    minX: 0,
+    minY: 0,
+    maxX: width,
+    maxY: height,
+  });
+  if (!bounds) return null;
+  const deviceWidth = bounds.maxX - bounds.minX;
+  const deviceHeight = bounds.maxY - bounds.minY;
+  if (!(deviceWidth > 0) || !(deviceHeight > 0)) return null;
+  let cellW = Math.max(1, Math.ceil(deviceWidth));
+  let cellH = Math.max(1, Math.ceil(deviceHeight));
+  const scale = Math.min(1, MAX_PATTERN_TILE / Math.max(cellW, cellH));
+  cellW = Math.max(1, Math.round(cellW * scale));
+  cellH = Math.max(1, Math.round(cellH * scale));
+  return { cellW, cellH };
 }
 
 function addGradientStops(gradient, spec) {
@@ -771,6 +945,7 @@ export function createPsPageRenderer({
   fontFamily = 'sans-serif',
   fontResolver = null,
   imageDecoder = null,
+  createTileCanvas = null,
   background = '#ffffff',
 } = {}) {
   const target = ctx || canvas?.getContext('2d');
@@ -785,10 +960,15 @@ export function createPsPageRenderer({
   const shadingStateStack = [];
   let fillShading = null;
   let strokeShading = null;
+  const patterns = new Map();
+  const patternTiles = new Map();
+  let fillPattern = null;
+  let strokePattern = null;
   let segments = [];
   let commandCount = 0;
   let skipped = 0;
   let skippedShadings = 0;
+  let skippedPatterns = 0;
   let saveDepth = 0;
   const pendingTextClips = [];
 
@@ -1149,6 +1329,17 @@ export function createPsPageRenderer({
   const paintPath = async (command, evenodd, mode) => {
     const state = command.state || {};
     const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+    const patternSelection = mode === 'fill' ? fillPattern : strokePattern;
+    if (patternSelection) {
+      const handled =
+        mode === 'fill'
+          ? await paintPatternFill(evenodd, patternSelection, matrix, state)
+          : await paintPatternStroke(patternSelection, matrix, state);
+      if (handled) {
+        segments = [];
+        return;
+      }
+    }
     const selection = mode === 'fill' ? fillShading : strokeShading;
     if (selection) {
       if (await paintShadedPath(evenodd, mode, selection, matrix, state)) {
@@ -1285,6 +1476,493 @@ export function createPsPageRenderer({
     paintImageBitmap(bitmap, ctm, state);
   };
 
+  const patternSpecFor = (id) => {
+    if (patterns.has(id)) return patterns.get(id);
+    let spec = null;
+    try {
+      if (vm && typeof vm.patternInfo === 'function') {
+        spec = normalizePatternSpec(vm.patternInfo(id), id);
+      }
+    } catch {
+      spec = null;
+    }
+    patterns.set(id, spec);
+    return spec;
+  };
+
+  const resolvePatternSelection = (command) => {
+    const args = command.args || [];
+    const id = Number(args[0]) | 0;
+    const spec = patternSpecFor(id);
+    const commandMatrix = normalizeMatrix(args.slice(1, 7));
+    if (!spec || !commandMatrix) {
+      skippedPatterns += 1;
+      return { id, spec: null, matrix: null };
+    }
+    const matrix = spec.matrixIncluded
+      ? commandMatrix
+      : multiplyMatrix(commandMatrix, spec.matrix);
+    return { id, spec, matrix };
+  };
+
+  const makeTileSurface = (tileWidth, tileHeight) => {
+    if (typeof createTileCanvas === 'function') {
+      try {
+        const surface = createTileCanvas(tileWidth, tileHeight);
+        if (surface && typeof surface.getContext === 'function') return surface;
+      } catch {
+        // Fall through to the browser globals.
+      }
+    }
+    if (typeof OffscreenCanvas === 'function') {
+      try {
+        const surface = new OffscreenCanvas(tileWidth, tileHeight);
+        if (surface && typeof surface.getContext === 'function') return surface;
+      } catch {
+        // Fall through to a DOM canvas.
+      }
+    }
+    if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      try {
+        const surface = document.createElement('canvas');
+        surface.width = tileWidth;
+        surface.height = tileHeight;
+        if (surface && typeof surface.getContext === 'function') return surface;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+
+  const tintStateFor = (state, tint) => {
+    if (!tint) return state;
+    const fill = [
+      tint[0] / 255,
+      tint[1] / 255,
+      tint[2] / 255,
+      3,
+      0,
+      0,
+      0,
+      0,
+    ];
+    return { ...state, fill };
+  };
+
+  const paintTileCommands = async (tileCtx, spec, tileBase, tint) => {
+    const tintCss = tint
+      ? `rgb(${Math.max(0, Math.min(255, Math.round(tint[0])))}, ${Math.max(
+          0,
+          Math.min(255, Math.round(tint[1])),
+        )}, ${Math.max(0, Math.min(255, Math.round(tint[2])))})`
+      : null;
+    let localSegments = [];
+    let localSaveDepth = 0;
+    for (const command of spec.commands || []) {
+      const args = command.args || [];
+      const state = command.state || null;
+      switch (command.opcode) {
+        case 0:
+          localSegments.push(['M', args[0], args[1]]);
+          break;
+        case 1:
+          localSegments.push(['L', args[0], args[1]]);
+          break;
+        case 2:
+          localSegments.push(['C', ...args.slice(0, 6)]);
+          break;
+        case 3:
+          localSegments.push(['Z']);
+          break;
+        case 4:
+          localSegments.push(['R', args[0], args[1], args[2], args[3]]);
+          break;
+        case 5:
+          localSegments = [];
+          break;
+        case 6:
+        case 7: {
+          if (!state) break;
+          const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
+          tileCtx.save();
+          setTransform(tileCtx, matrix);
+          tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
+          tileCtx.globalAlpha = alphaValue(state.fillAlpha);
+          buildPath(tileCtx, localSegments);
+          tileCtx.fillStyle = tintCss || cssColor(state.fill);
+          tileCtx.fill(command.opcode === 7 ? 'evenodd' : 'nonzero');
+          tileCtx.restore();
+          localSegments = [];
+          break;
+        }
+        case 8: {
+          if (!state) break;
+          const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
+          tileCtx.save();
+          setTransform(tileCtx, matrix);
+          tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
+          tileCtx.globalAlpha = alphaValue(state.strokeAlpha);
+          buildPath(tileCtx, localSegments);
+          tileCtx.strokeStyle = tintCss || cssColor(state.stroke);
+          tileCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+          tileCtx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
+          tileCtx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
+          tileCtx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
+          tileCtx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
+          tileCtx.lineDashOffset = Number(state.dashPhase) || 0;
+          tileCtx.stroke();
+          tileCtx.restore();
+          localSegments = [];
+          break;
+        }
+        case 9:
+        case 19: {
+          if (!state) break;
+          const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
+          setTransform(tileCtx, matrix);
+          buildPath(tileCtx, localSegments);
+          tileCtx.clip(command.opcode === 19 ? 'evenodd' : 'nonzero');
+          break;
+        }
+        case 20:
+          tileCtx.save();
+          localSaveDepth += 1;
+          break;
+        case 21:
+          if (localSaveDepth > 0) {
+            tileCtx.restore();
+            localSaveDepth -= 1;
+          }
+          break;
+        case 12:
+        case 37: {
+          if (!state) break;
+          const text = state.text || [];
+          const size = text[1] > 0 ? text[1] : 1;
+          const renderMode = text[2] || 0;
+          const rise = Number(text[6]) || 0;
+          const wide = command.opcode === 37;
+          const code = wide
+            ? (Number(args[1]) || 0) * 0x10000 + (Number(args[2]) || 0)
+            : args[7] | 0;
+          if (renderMode === 3) break;
+          const fontId = args[0] | 0;
+          const glyph = decodeFontText(code, fontInfoFor(fontId));
+          if (!glyph) break;
+          const textMatrixValue = (index, fallback) => {
+            const value = Number(text[index]);
+            return Number.isFinite(value) ? value : fallback;
+          };
+          const textMatrix = wide
+            ? [
+                textMatrixValue(7, 1),
+                textMatrixValue(8, 0),
+                textMatrixValue(9, 0),
+                textMatrixValue(10, 1),
+                textMatrixValue(11, 0),
+                textMatrixValue(12, 0),
+              ]
+            : [args[1], args[2], args[3], args[4], args[5], args[6]];
+          let matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
+          matrix = multiplyMatrix(matrix, textMatrix);
+          if (rise) matrix = multiplyMatrix(matrix, translateMatrix(0, rise));
+          tileCtx.save();
+          tileCtx.font = `${size}px ${familyFor(fontId)}`;
+          setTransform(tileCtx, matrix);
+          tileCtx.textBaseline = 'alphabetic';
+          tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
+          const drawsFill =
+            renderMode === 0 || renderMode === 2 || renderMode === 4 || renderMode === 6;
+          const drawsStroke =
+            renderMode === 1 || renderMode === 2 || renderMode === 5 || renderMode === 6;
+          const clips =
+            renderMode === 4 || renderMode === 5 || renderMode === 6 || renderMode === 7;
+          if (drawsFill) {
+            tileCtx.globalAlpha = alphaValue(state.fillAlpha);
+            tileCtx.fillStyle = tintCss || cssColor(state.fill);
+            tileCtx.fillText(glyph, 0, 0);
+          }
+          if (drawsStroke) {
+            tileCtx.globalAlpha = alphaValue(state.strokeAlpha);
+            tileCtx.strokeStyle = tintCss || cssColor(state.stroke);
+            tileCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+            tileCtx.strokeText(glyph, 0, 0);
+          }
+          if (clips && localSaveDepth >= 0) {
+            tileCtx.beginPath();
+            tileCtx.rect(0, -size, size, size);
+            tileCtx.clip('nonzero');
+          }
+          tileCtx.restore();
+          break;
+        }
+        case 13: {
+          if (!state) break;
+          const id = args[0] | 0;
+          const ctm = [args[1], args[2], args[3], args[4], args[5], args[6]];
+          let bitmap = null;
+          if (typeof imageDecoder !== 'function') {
+            const ispec = imageInfoFor(id);
+            if (isMaskSpec(ispec)) {
+              bitmap = await maskBitmapFor(id, ispec, tintStateFor(state, tint));
+            }
+          }
+          if (!bitmap) bitmap = await decodeImage(id);
+          if (!bitmap) {
+            skipped += 1;
+            break;
+          }
+          let matrix = multiplyMatrix(tileBase, ctm);
+          matrix = multiplyMatrix(matrix, translateMatrix(0, 1));
+          matrix = multiplyMatrix(matrix, scaleMatrix(1, -1));
+          tileCtx.save();
+          setTransform(tileCtx, matrix);
+          tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
+          tileCtx.globalAlpha = alphaValue(state.fillAlpha);
+          tileCtx.drawImage(bitmap, 0, 0, 1, 1);
+          tileCtx.restore();
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  };
+
+  const patternBitmapFor = async (selection, spec, kind, cellW, cellH, tint) => {
+    const tintKey = !spec.colored && tint ? `${tint[0]},${tint[1]},${tint[2]}` : 'c';
+    if (spec.raster) {
+      const key = `r:${selection.id}:${tintKey}`;
+      if (!patternTiles.has(key)) {
+        const promise = (async () => {
+          try {
+            const { width, height, pixels } = spec.raster;
+            let data = pixels;
+            if (!spec.colored && tint) {
+              const tinted = new Uint8ClampedArray(pixels.length);
+              for (let index = 0; index < pixels.length; index += 4) {
+                tinted[index] = tint[0];
+                tinted[index + 1] = tint[1];
+                tinted[index + 2] = tint[2];
+                tinted[index + 3] = pixels[index + 3];
+              }
+              data = tinted;
+            }
+            return await bitmapFromRgba(data, width, height);
+          } catch {
+            return null;
+          }
+        })();
+        patternTiles.set(key, promise);
+      }
+      return await patternTiles.get(key);
+    }
+    const key = `${kind}:${selection.id}:${cellW}x${cellH}:${tintKey}`;
+    if (!patternTiles.has(key)) {
+      const promise = (async () => {
+        try {
+          const surface = makeTileSurface(cellW, cellH);
+          if (!surface) return null;
+          const tileCtx = surface.getContext('2d');
+          if (!tileCtx) return null;
+          const [left, bottom, right, top] = spec.bbox;
+          let tileBase;
+          if (kind === 'stroke') {
+            if (
+              right - left > spec.xStep + 1e-6 ||
+              top - bottom > spec.yStep + 1e-6
+            ) {
+              return null;
+            }
+            tileBase = [
+              cellW / spec.xStep,
+              0,
+              0,
+              -cellH / spec.yStep,
+              (-left * cellW) / spec.xStep,
+              ((bottom + spec.yStep) * cellH) / spec.yStep,
+            ];
+          } else {
+            const width = right - left;
+            const height = top - bottom;
+            tileBase = [
+              cellW / width,
+              0,
+              0,
+              -cellH / height,
+              (-left * cellW) / width,
+              (top * cellH) / height,
+            ];
+          }
+          await paintTileCommands(tileCtx, spec, tileBase, spec.colored ? null : tint);
+          return surface;
+        } catch {
+          return null;
+        }
+      })();
+      patternTiles.set(key, promise);
+    }
+    return await patternTiles.get(key);
+  };
+
+  const paintPatternFill = async (evenodd, selection, matrix, state) => {
+    const spec = selection.spec;
+    if (!spec) return true;
+    const patternToCanv = multiplyMatrix(base, selection.matrix);
+    const [left, bottom, right, top] = spec.bbox;
+    const width = right - left;
+    const height = top - bottom;
+    const tint = spec.colored ? null : colorFromState(state.fill).map(Math.round);
+    const dims = patternTileDimensions(
+      multiplyMatrix(patternToCanv, [1, 0, 0, 1, 0, 0]),
+      width,
+      height,
+    );
+    if (!dims) {
+      skippedPatterns += 1;
+      return true;
+    }
+    const bitmap = await patternBitmapFor(
+      selection,
+      spec,
+      'fill',
+      dims.cellW,
+      dims.cellH,
+      tint,
+    );
+    if (!bitmap) {
+      skippedPatterns += 1;
+      return true;
+    }
+    const stateCtm = normalizeMatrix(state.ctm) || IDENTITY.slice();
+    const inversePattern = invertMatrix(selection.matrix);
+    const pathBbox = segmentsBounds(segments);
+    if (!inversePattern || !pathBbox) return true;
+    const pageBbox = transformBounds(stateCtm, pathBbox);
+    if (!pageBbox) return true;
+    const patternBbox = transformBounds(inversePattern, pageBbox);
+    if (!patternBbox) return true;
+    const firstX = Math.ceil((patternBbox.minX - right) / spec.xStep);
+    const lastX = Math.floor((patternBbox.maxX - left) / spec.xStep);
+    const firstY = Math.ceil((patternBbox.minY - top) / spec.yStep);
+    const lastY = Math.floor((patternBbox.maxY - bottom) / spec.yStep);
+    const tileCount = Math.max(0, lastX - firstX + 1) * Math.max(0, lastY - firstY + 1);
+    if (!(tileCount > 0) || tileCount > MAX_PATTERN_TILES) {
+      skippedPatterns += 1;
+      return true;
+    }
+    target.save();
+    target.globalCompositeOperation = blendModeName(state.blendMode);
+    target.globalAlpha = alphaValue(state.fillAlpha);
+    setTransform(target, matrix);
+    buildPath(target, segments);
+    target.clip(evenodd ? 'evenodd' : 'nonzero');
+    const localMatrix = [width, 0, 0, -height, left, top];
+    for (let row = firstY; row <= lastY; row += 1) {
+      for (let col = firstX; col <= lastX; col += 1) {
+        const offsetMatrix = [1, 0, 0, 1, col * spec.xStep, row * spec.yStep];
+        const tileMatrix = multiplyMatrix(
+          patternToCanv,
+          multiplyMatrix(offsetMatrix, localMatrix),
+        );
+        setTransform(target, tileMatrix);
+        target.drawImage(bitmap, 0, 0, 1, 1);
+      }
+    }
+    target.restore();
+    return true;
+  };
+
+  const paintPatternStroke = async (selection, matrix, state) => {
+    const spec = selection.spec;
+    if (!spec) return true;
+    if (typeof target.createPattern !== 'function') {
+      skippedPatterns += 1;
+      return true;
+    }
+    const patternToCanv = multiplyMatrix(base, selection.matrix);
+    const tint = spec.colored ? null : colorFromState(state.stroke).map(Math.round);
+    const dims = patternTileDimensions(
+      multiplyMatrix(patternToCanv, [1, 0, 0, 1, 0, 0]),
+      spec.xStep,
+      spec.yStep,
+    );
+    if (!dims) {
+      skippedPatterns += 1;
+      return true;
+    }
+    const bitmap = await patternBitmapFor(
+      selection,
+      spec,
+      'stroke',
+      dims.cellW,
+      dims.cellH,
+      tint,
+    );
+    if (!bitmap) {
+      skippedPatterns += 1;
+      return true;
+    }
+    let pattern = null;
+    try {
+      pattern = target.createPattern(bitmap, 'repeat');
+      if (!pattern || typeof pattern.setTransform !== 'function') {
+        skippedPatterns += 1;
+        return true;
+      }
+      const stateCtm = normalizeMatrix(state.ctm) || IDENTITY.slice();
+      const inverseCtm = invertMatrix(stateCtm);
+      const toUser = inverseCtm
+        ? multiplyMatrix(inverseCtm, selection.matrix)
+        : selection.matrix;
+      const pixelMatrix = spec.raster
+        ? [
+            spec.xStep / spec.raster.width,
+            0,
+            0,
+            -spec.yStep / spec.raster.height,
+            spec.bbox[0],
+            spec.bbox[1] + spec.yStep,
+          ]
+        : [
+            spec.xStep / dims.cellW,
+            0,
+            0,
+            -spec.yStep / dims.cellH,
+            spec.bbox[0],
+            spec.bbox[1] + spec.yStep,
+          ];
+      const patternMatrix = multiplyMatrix(toUser, pixelMatrix);
+      pattern.setTransform({
+        a: patternMatrix[0],
+        b: patternMatrix[1],
+        c: patternMatrix[2],
+        d: patternMatrix[3],
+        e: patternMatrix[4],
+        f: patternMatrix[5],
+      });
+    } catch {
+      skippedPatterns += 1;
+      return true;
+    }
+    target.save();
+    setTransform(target, matrix);
+    target.globalCompositeOperation = blendModeName(state.blendMode);
+    target.globalAlpha = alphaValue(state.strokeAlpha);
+    target.strokeStyle = pattern;
+    target.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+    target.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
+    target.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
+    target.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
+    target.setLineDash(Array.isArray(state.dash) ? state.dash : []);
+    target.lineDashOffset = Number(state.dashPhase) || 0;
+    buildPath(target, segments);
+    target.stroke();
+    target.restore();
+    return true;
+  };
+
   const apply = async (commands) => {
     for (const command of commands || []) {
       commandCount += 1;
@@ -1348,7 +2026,12 @@ export function createPsPageRenderer({
         case 20:
           target.save();
           saveDepth += 1;
-          shadingStateStack.push({ fillShading, strokeShading });
+          shadingStateStack.push({
+            fillShading,
+            strokeShading,
+            fillPattern,
+            strokePattern,
+          });
           break;
         case 21:
           // Match a stray restore_state with the nearest save_state; an
@@ -1360,22 +2043,36 @@ export function createPsPageRenderer({
             const saved = shadingStateStack.pop();
             fillShading = saved ? saved.fillShading : null;
             strokeShading = saved ? saved.strokeShading : null;
+            fillPattern = saved ? saved.fillPattern : null;
+            strokePattern = saved ? saved.strokePattern : null;
           }
           break;
         case 24:
           fillShading = null;
+          fillPattern = null;
           break;
         case 25:
           strokeShading = null;
+          strokePattern = null;
           break;
         case 34:
           await paintShadingCommand(command);
           break;
         case 35:
           fillShading = resolveShadingSelection(command, fillShading);
+          fillPattern = null;
           break;
         case 36:
           strokeShading = resolveShadingSelection(command, strokeShading);
+          strokePattern = null;
+          break;
+        case 38:
+          fillPattern = resolvePatternSelection(command);
+          fillShading = null;
+          break;
+        case 39:
+          strokePattern = resolvePatternSelection(command);
+          strokeShading = null;
           break;
         default:
           // Opcodes 22..33 are the colour/line/text-state command bridge;
@@ -1397,11 +2094,16 @@ export function createPsPageRenderer({
     fontInfos.clear();
     shadings.clear();
     shadingBitmaps.clear();
+    patterns.clear();
+    patternTiles.clear();
     maskBitmaps.clear();
     shadingStateStack.length = 0;
     fillShading = null;
     strokeShading = null;
+    fillPattern = null;
+    strokePattern = null;
     skippedShadings = 0;
+    skippedPatterns = 0;
     target.setTransform(1, 0, 0, 1, 0, 0);
     target.globalAlpha = 1;
     target.globalCompositeOperation = 'source-over';
@@ -1419,6 +2121,7 @@ export function createPsPageRenderer({
       commands: commandCount,
       skippedImages: skipped,
       skippedShadings,
+      skippedPatterns,
     }),
     baseMatrix: () => base.slice(),
   };
