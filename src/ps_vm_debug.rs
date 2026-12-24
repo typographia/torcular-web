@@ -186,6 +186,12 @@ fn render_state_js(vm: &Vm<()>) -> JsValue {
             host(HostRegister::TextWordSpacing),
             host(HostRegister::TextHorizontalScale),
             host(HostRegister::TextRise),
+            host(HostRegister::TextMatrixA),
+            host(HostRegister::TextMatrixB),
+            host(HostRegister::TextMatrixC),
+            host(HostRegister::TextMatrixD),
+            host(HostRegister::TextMatrixE),
+            host(HostRegister::TextMatrixF),
         ])
         .into(),
     );

@@ -536,13 +536,17 @@ export function fontCodeShape(fontInfo) {
   return Math.min(4, Math.max(1, Math.trunc(raw)));
 }
 
-/// Decodes one `ShowText` source code according to the font's code shape:
-/// 1 = WinAnsi/CP1252, 2 = fixed two-byte big-endian UTF-16BE, 3 = Shift-JIS
-/// mixed one/two-byte, 4 = GBK mixed one/two-byte.
+/// Decodes one `ShowText`/`ShowTextWide` source code according to the font's
+/// code shape: 1 = WinAnsi/CP1252, 2 = fixed two-byte big-endian UTF-16BE,
+/// 3 = Shift-JIS mixed one/two-byte, 4 = GBK mixed one/two-byte.  Codes above
+/// 0xffff keep their exact 32-bit value (wide CMaps) instead of truncating.
 export function decodeFontText(code, fontInfo = null) {
-  if (!Number.isFinite(Number(code))) return '';
+  const numeric = Number(code);
+  if (!Number.isFinite(numeric)) return '';
   const shape = fontCodeShape(fontInfo);
-  const value = Number(code) & 0xffff;
+  const exact = numeric >= 0 ? Math.trunc(numeric) : (Math.trunc(numeric) >>> 0);
+  if (exact > 0xffff) return decodeWideFontCode(exact, shape);
+  const value = exact & 0xffff;
   if (shape === 1) return decodeTextCode(value);
   if (shape === 2) {
     if (value === 0) return '';
@@ -551,6 +555,45 @@ export function decodeFontText(code, fontInfo = null) {
   }
   const bytes = value > 0xff ? [(value >> 8) & 0xff, value & 0xff] : [value & 0xff];
   return decodeSourceBytes(bytes, shape === 3 ? 'shift_jis' : 'gbk');
+}
+
+function bigEndianCodeBytes(value) {
+  if (value <= 0xff) return [value & 0xff];
+  if (value <= 0xffff) return [(value >>> 8) & 0xff, value & 0xff];
+  if (value <= 0xffffff) {
+    return [(value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff];
+  }
+  return [
+    (value >>> 24) & 0xff,
+    (value >>> 16) & 0xff,
+    (value >>> 8) & 0xff,
+    value & 0xff,
+  ];
+}
+
+function codePointText(value) {
+  if (!Number.isInteger(value) || value < 0 || value > 0x10ffff) return '';
+  if (value >= 0xd800 && value <= 0xdfff) return '';
+  return String.fromCodePoint(value);
+}
+
+function decodeWideFontCode(value, shape) {
+  if (shape === 2) {
+    const codePoint = codePointText(value);
+    if (codePoint) return codePoint;
+    return decodeSourceBytes(bigEndianCodeBytes(value), 'utf-16be');
+  }
+  if (shape === 1) {
+    const codePoint = codePointText(value);
+    if (codePoint) return codePoint;
+    return decodeSourceBytes(bigEndianCodeBytes(value), 'windows-1252');
+  }
+  const codePoint = codePointText(value);
+  if (codePoint) return codePoint;
+  const encoding = shape === 3 ? 'shift_jis' : 'gbk';
+  const decoded = decodeSourceBytes(bigEndianCodeBytes(value), encoding);
+  if (decoded && decoded !== '\uFFFD') return decoded;
+  return '';
 }
 
 /// Maps page user space to canvas pixels for a crop box at `geometry` and the
@@ -1152,13 +1195,29 @@ export function createPsPageRenderer({
     const size = text[1] > 0 ? text[1] : 1;
     const renderMode = text[2] || 0;
     const rise = Number(text[6]) || 0;
-    const code = args[7] | 0;
+    const wide = command.opcode === 37;
+    const code = wide
+      ? (Number(args[1]) || 0) * 0x10000 + (Number(args[2]) || 0)
+      : args[7] | 0;
     if (renderMode === 3) return;
     const fontId = args[0] | 0;
     const info = fontInfoFor(fontId);
     const glyph = decodeFontText(code, info);
     if (!glyph) return;
-    const textMatrix = [args[1], args[2], args[3], args[4], args[5], args[6]];
+    const textMatrixValue = (index, fallback) => {
+      const value = Number(text[index]);
+      return Number.isFinite(value) ? value : fallback;
+    };
+    const textMatrix = wide
+      ? [
+          textMatrixValue(7, 1),
+          textMatrixValue(8, 0),
+          textMatrixValue(9, 0),
+          textMatrixValue(10, 1),
+          textMatrixValue(11, 0),
+          textMatrixValue(12, 0),
+        ]
+      : [args[1], args[2], args[3], args[4], args[5], args[6]];
     let matrix = multiplyMatrix(base, state.ctm || IDENTITY);
     matrix = multiplyMatrix(matrix, textMatrix);
     if (rise) matrix = multiplyMatrix(matrix, translateMatrix(0, rise));
@@ -1235,6 +1294,7 @@ export function createPsPageRenderer({
           command.opcode === 12 ||
           command.opcode === 14 ||
           command.opcode === 15 ||
+          command.opcode === 37 ||
           (command.opcode >= 22 && command.opcode <= 33);
         if (!textRelated) flushTextClips();
       }
@@ -1276,6 +1336,7 @@ export function createPsPageRenderer({
           clipPath(command, false);
           break;
         case 12:
+        case 37:
           drawText(command);
           break;
         case 13:

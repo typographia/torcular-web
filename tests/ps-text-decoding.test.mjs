@@ -248,6 +248,71 @@ test('vertical font metadata keeps the VM-provided glyph origin unshifted', asyn
   assert.equal(texts[0][5], 'alphabetic');
 });
 
+test('wide codes decode exactly above 0xffff and 0xffffff', () => {
+  assert.equal(decodeFontText(0x1f600, { codeBytes: 1 }), '\u{1F600}');
+  assert.equal(decodeFontText(0x1f600, { codeBytes: 2 }), '\u{1F600}');
+  assert.equal(decodeFontText(0x1f600, { codeBytes: 4 }), '\u{1F600}');
+  assert.equal(decodeFontText(0x10041, { codeBytes: 2 }), '\u{10041}');
+  assert.equal(decodeFontText(0x9439fc36, { codeBytes: 4 }), '\u{1F600}');
+  assert.equal(decodeFontText(0x95328236, { codeBytes: 4 }), '\u{20000}');
+  assert.equal(decodeFontText(0x01020304, { codeBytes: 4 }).length > 0, true);
+});
+
+test('renderer draws ShowTextWide with exact code and text-matrix snapshot', async () => {
+  const { canvas, calls } = createFakeCanvas(100, 200);
+  const infos = new Map([
+    [1, { id: 1, codeBytes: 2, vertical: false }],
+    [2, { id: 2, codeBytes: 4, vertical: false }],
+  ]);
+  const vm = {
+    fontInfo: (id) => infos.get(id) ?? null,
+  };
+  const renderer = createPsPageRenderer({ canvas, vm, dpi: 72 });
+  const base = baseMatrix({ width: 100, height: 200, dpi: 72 });
+  const ctm = [1, 0, 0, 1, 5, 6];
+  const firstState = baseState({
+    ctm,
+    text: [1, 12, 0, 0, 0, 100, 0, 1, 0, 0, 1, 30, 40],
+  });
+  const secondState = baseState({
+    ctm,
+    text: [2, 10, 0, 0, 0, 100, 0, 2, 0, 0, 2, -10, 20],
+  });
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 37, args: [1, 0x0001, 0xf600, 0, 0, 0, 0, 0], state: firstState },
+    { opcode: 37, args: [2, 0x9532, 0x8236, 0, 0, 0, 0, 0], state: secondState },
+  ]);
+  const texts = calls.filter((call) => call[0] === 'fillText');
+  assert.deepEqual(texts.map((call) => call[1]), ['\u{1F600}', '\u{20000}']);
+  assertMatrixClose(
+    texts[0][9],
+    multiplyMatrix(multiplyMatrix(base, ctm), [1, 0, 0, 1, 30, 40]),
+  );
+  assertMatrixClose(
+    texts[1][9],
+    multiplyMatrix(multiplyMatrix(base, ctm), [2, 0, 0, 2, -10, 20]),
+  );
+});
+
+test('normal ShowText keeps using its argument matrix', async () => {
+  const { canvas, calls } = createFakeCanvas(100, 200);
+  const vm = { fontInfo: () => ({ id: 1, codeBytes: 1, vertical: false }) };
+  const renderer = createPsPageRenderer({ canvas, vm, dpi: 72 });
+  const base = baseMatrix({ width: 100, height: 200, dpi: 72 });
+  const state = baseState({
+    text: [1, 12, 0, 0, 0, 100, 0, 9, 9, 9, 9, 999, 999],
+  });
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 12, args: [1, 1, 0, 0, 1, 10, 20, 0x41], state },
+  ]);
+  const texts = calls.filter((call) => call[0] === 'fillText');
+  assert.equal(texts.length, 1);
+  assert.equal(texts[0][1], 'A');
+  assertMatrixClose(texts[0][9], multiplyMatrix(base, [1, 0, 0, 1, 10, 20]));
+});
+
 test('vertical text clip modes keep the VM glyph matrix and render modes', async () => {
   const { canvas, calls } = createFakeCanvas(100, 200);
   const vm = {
