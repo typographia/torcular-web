@@ -31,8 +31,10 @@
 //     advanced the text matrix, so positions follow the PDF metrics, but the
 //     glyph face is the host's choice.  `fontResolver(fontId)` can supply a
 //     CSS family (or `{family, weight, style}`).
-//   - Non-separable blend modes and soft masks are ignored (the VM exposes
-//     only numeric registers, not their operands).
+//   - Soft masks and patterns remain unsupported.  Blend modes are mapped from
+//     the numeric `state.blendMode` register to Canvas compositing; text clip
+//     modes (4..7) use a conservative glyph box because Canvas2D has no
+//     glyph-outline path API.
 //   - Raw and DCT/JPX images decode here; CCITT/JBIG2 payloads need a host
 //     `imageDecoder(id, vm)` callback returning a CanvasImageSource/ImageBitmap
 //     (or null).  No CCITT/JBIG2 decoder is bundled in the browser example.
@@ -61,6 +63,34 @@ export function translateMatrix(x, y) {
 
 export function scaleMatrix(x, y) {
   return [x, 0, 0, y, 0, 0];
+}
+
+// Numeric `HostRegister::BlendMode` order matches torcular-display::BlendMode.
+const BLEND_MODES = [
+  'source-over',
+  'multiply',
+  'screen',
+  'overlay',
+  'darken',
+  'lighten',
+  'color-dodge',
+  'color-burn',
+  'hard-light',
+  'soft-light',
+  'difference',
+  'exclusion',
+  'hue',
+  'saturation',
+  'color',
+  'luminosity',
+];
+
+export function blendModeName(value) {
+  const index = Number(value);
+  if (!Number.isInteger(index) || index < 0 || index >= BLEND_MODES.length) {
+    return 'source-over';
+  }
+  return BLEND_MODES[index];
 }
 
 // WinAnsiEncoding / CP1252 high-byte map for simple 1-byte fonts.
@@ -268,6 +298,7 @@ export function createPsPageRenderer({
   let commandCount = 0;
   let skipped = 0;
   let saveDepth = 0;
+  const pendingTextClips = [];
 
   const familyFor = (fontId) => {
     if (typeof fontResolver === 'function') {
@@ -306,11 +337,27 @@ export function createPsPageRenderer({
     return bitmap;
   };
 
+  // Text clip modes accumulate conservative glyph boxes and apply one union
+  // path at EndText.  Canvas2D has no glyph outline path, so this is a box
+  // approximation, not a faithful glyph clip.
+  const flushTextClips = () => {
+    if (pendingTextClips.length === 0) return;
+    target.beginPath();
+    for (const clip of pendingTextClips) {
+      setTransform(target, clip.matrix);
+      target.rect(0, -clip.size, clip.size, clip.size);
+    }
+    target.clip('nonzero');
+    setTransform(target, IDENTITY);
+    pendingTextClips.length = 0;
+  };
+
   const paintPath = (command, evenodd, mode) => {
     const state = command.state || {};
     const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
     target.save();
     setTransform(target, matrix);
+    target.globalCompositeOperation = blendModeName(state.blendMode);
     buildPath(target, segments);
     if (mode === 'fill') {
       target.globalAlpha = alphaValue(state.fillAlpha);
@@ -360,22 +407,24 @@ export function createPsPageRenderer({
     setTransform(target, matrix);
     target.font = `${size}px ${familyFor(fontId)}`;
     target.textBaseline = 'alphabetic';
-    target.globalAlpha = alphaValue(state.fillAlpha);
-    target.fillStyle = cssColor(state.fill);
-    target.strokeStyle = cssColor(state.stroke);
-    target.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
-    if (renderMode === 1) {
-      target.strokeText(glyph, 0, 0);
-    } else if (renderMode === 2) {
-      target.fillText(glyph, 0, 0);
-      target.strokeText(glyph, 0, 0);
-    } else if (renderMode === 7) {
-      target.beginPath();
-      target.rect(0, -size, size, size);
-      target.clip();
-    } else {
+    target.globalCompositeOperation = blendModeName(state.blendMode);
+    // PDF Tr modes: 0 fill, 1 stroke, 2 fill+stroke, 3 invisible,
+    // 4 fill+clip, 5 stroke+clip, 6 fill+stroke+clip, 7 clip.
+    const drawsFill = renderMode === 0 || renderMode === 2 || renderMode === 4 || renderMode === 6;
+    const drawsStroke = renderMode === 1 || renderMode === 2 || renderMode === 5 || renderMode === 6;
+    const clips = renderMode === 4 || renderMode === 5 || renderMode === 6 || renderMode === 7;
+    if (drawsFill) {
+      target.globalAlpha = alphaValue(state.fillAlpha);
+      target.fillStyle = cssColor(state.fill);
       target.fillText(glyph, 0, 0);
     }
+    if (drawsStroke) {
+      target.globalAlpha = alphaValue(state.strokeAlpha);
+      target.strokeStyle = cssColor(state.stroke);
+      target.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+      target.strokeText(glyph, 0, 0);
+    }
+    if (clips) pendingTextClips.push({ matrix: matrix.slice(), size });
     target.restore();
   };
 
@@ -395,7 +444,8 @@ export function createPsPageRenderer({
     matrix = multiplyMatrix(matrix, scaleMatrix(1, -1));
     target.save();
     setTransform(target, matrix);
-    target.globalAlpha = 1;
+    target.globalCompositeOperation = blendModeName(command.state?.blendMode);
+    target.globalAlpha = alphaValue(command.state?.fillAlpha);
     target.drawImage(bitmap, 0, 0, 1, 1);
     target.restore();
   };
@@ -403,6 +453,15 @@ export function createPsPageRenderer({
   const apply = async (commands) => {
     for (const command of commands || []) {
       commandCount += 1;
+      if (pendingTextClips.length > 0) {
+        const textRelated =
+          command.opcode === 10 ||
+          command.opcode === 12 ||
+          command.opcode === 14 ||
+          command.opcode === 15 ||
+          (command.opcode >= 22 && command.opcode <= 33);
+        if (!textRelated) flushTextClips();
+      }
       switch (command.opcode) {
         case 0:
           segments.push(['M', command.args[0], command.args[1]]);
@@ -478,8 +537,10 @@ export function createPsPageRenderer({
       target.restore();
       saveDepth -= 1;
     }
+    pendingTextClips.length = 0;
     target.setTransform(1, 0, 0, 1, 0, 0);
     target.globalAlpha = 1;
+    target.globalCompositeOperation = 'source-over';
     target.fillStyle = background;
     target.fillRect(0, 0, width, height);
     segments = [];
