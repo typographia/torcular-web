@@ -886,6 +886,7 @@ function scheduleTrim() {
 function cancelPendingPage(page) {
   if (!state.pending.has(page)) return false;
   state.pending.delete(page);
+  state.psPath?.pipeline?.cancelPending((task) => task.page === page);
   const entry = state.pageEls[page - 1];
   if (entry) {
     entry.pageEl.classList.add('loading');

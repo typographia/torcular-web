@@ -369,3 +369,46 @@ test('a jump upgrades an in-flight prefetch for the same page without refetching
   assert.equal(metrics.counters.renders, 1);
   assert.equal(metrics.lastJump.page, 8);
 });
+
+
+test('cancelPending(page predicate) cancels only matching queued PS work', async () => {
+  const cache = new MemoryCacheProvider();
+  const scheduler = makeScheduler(cache);
+  const gates = new Map();
+  const rendered = [];
+  const fetchPageContent = (page) => {
+    const gate = deferred();
+    gates.set(page, gate);
+    return gate.promise.then(() => new Uint8Array([page]));
+  };
+  const pipeline = createPsPagePipeline({
+    scheduler,
+    provider: cache,
+    concurrency: 1,
+    fetchPageContent,
+    renderPage: async (page) => {
+      rendered.push(page);
+      return { page };
+    },
+  });
+  const p1 = pipeline.schedule(1, { priority: 2, kind: 'visible' });
+  const p2 = pipeline.schedule(2, { priority: 2, kind: 'visible' });
+  const p3 = pipeline.schedule(3, { priority: 2, kind: 'visible' });
+  await tick();
+  assert.deepEqual([...gates.keys()], [1], 'only page 1 is fetching');
+  const cancelled = pipeline.cancelPending((task) => task.page === 1 || task.page === 2);
+  assert.equal(cancelled, 2);
+  // Page 1 is mid-fetch; resolving it lets the cancelled task settle, then
+  // page 3 (not cancelled) is the only render that proceeds.
+  gates.get(1).resolve();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.cancelled, true);
+  assert.equal(r2.cancelled, true);
+  await tick();
+  assert.ok(gates.has(3));
+  gates.get(3).resolve();
+  const r3 = await p3;
+  assert.equal(r3.cancelled, false);
+  assert.equal(r3.page, 3);
+  assert.deepEqual(rendered, [3]);
+});

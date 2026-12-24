@@ -246,12 +246,13 @@ export function createPsPagePipeline({
     const index = queue.indexOf(task);
     if (index >= 0) queue.splice(index, 1);
   };
-  const recordFor = (task) => ({
+  const recordFor = (task, stats = null) => ({
     page: task.page,
     side: task.side,
     kind: task.kind,
     cached: task.cached,
     timings: { ...task.timings },
+    stats,
     at: now(),
   });
   const settleResolve = (task, value) => {
@@ -330,7 +331,7 @@ export function createPsPagePipeline({
         return;
       }
       counters.renders += 1;
-      const record = recordFor(task);
+      const record = recordFor(task, result);
       lastRender = record;
       if (task.kind === 'jump') lastJump = record;
       history.push(record);
@@ -358,6 +359,14 @@ export function createPsPagePipeline({
   };
 
   pumpRender = () => {
+    // Drop dead entries (cancelled/settled/never queued) so a stale task
+    // cannot keep the queue "pending" forever.
+    for (let index = renderQueue.length - 1; index >= 0; index -= 1) {
+      const task = renderQueue[index];
+      if (task.cancelled || task.settled || task.stage !== 'queued-render') {
+        renderQueue.splice(index, 1);
+      }
+    }
     if (renderQueue.length === 0) return;
     sortQueues();
     const sides = new Set(renderQueue.map((task) => task.side));
@@ -571,6 +580,14 @@ export function createPsPagePipeline({
     pendingPrepare: prepareQueue.length,
     pendingRender: renderQueue.length,
     renderingSides: [...renderingSides],
+    queuedRender: renderQueue.map((task) => ({
+      page: task.page,
+      side: task.side,
+      stage: task.stage,
+      cancelled: task.cancelled,
+      settled: task.settled,
+      priority: task.priority,
+    })),
     tasks: tasks.size,
     lastJump: cloneRecord(lastJump),
     lastRender: cloneRecord(lastRender),

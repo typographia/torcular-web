@@ -758,8 +758,53 @@ fn lazy_open_renders_and_extracts_like_eager() {
             .collect::<Vec<_>>()
     };
     assert_eq!(texts(&eager_lines), texts(&lazy_lines));
+    // PS page content resolves the lazy page closure instead of lowering the
+    // empty shell document.
+    let graphics = graphics_pdf();
+    let eager_graphics = TorcularDocument::open(&graphics).unwrap();
+    let lazy_graphics = TorcularDocument::open_lazy(&graphics).unwrap();
+    let eager_content = eager_graphics.page_content_impl(1).unwrap();
+    let lazy_content = lazy_graphics.page_content_impl(1).unwrap();
+    assert_eq!(lazy_content, eager_content);
+    let decoded =
+        torcular_content::ps_vm::PageContent::decode(&lazy_content).expect("decode lazy PSPC");
+    assert_eq!(decoded.mode(), torcular_content::ps_vm::VmMode::PostScript);
+    assert!(
+        decoded
+            .program()
+            .instructions(decoded.program().entry())
+            .count()
+            > 0
+    );
     // The shell holds page dictionaries but not the content stream.
     assert!(lazy.document.objects.len() < eager.document.objects.len());
+}
+
+fn graphics_pdf() -> Vec<u8> {
+    let mut document = LopdfDocument::new();
+    let pages_id = document.new_object_id();
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"0 0 100 100 re f".to_vec()));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    bytes
 }
 
 #[test]

@@ -2,20 +2,9 @@
 
 use super::*;
 
-#[wasm_bindgen]
 impl TorcularDocument {
-    /// Number of pages in the document.
-    pub fn page_count(&self) -> u32 {
-        self.pages.len() as u32
-    }
-
-    /// Serialized minimal PSPC page content for a 1-based page: PDF content
-    /// lowered to the PostScript VM, with resolved page fonts.  Unsupported
-    /// resource/image pages return an error so the caller can keep the legacy
-    /// renderer.
-    #[wasm_bindgen(js_name = pageContent)]
-    pub fn page_content(&self, page: u32) -> Result<Vec<u8>, JsValue> {
-        let info = self.page_info(page).map_err(js_error)?;
+    pub(crate) fn page_content_impl(&self, page: u32) -> Result<Vec<u8>, String> {
+        let info = self.page_info(page)?;
         let mut context = torcular_content::ps_vm::ContextRegisters::default();
         context.write(
             torcular_content::ps_vm::ContextRegister::PageIndex,
@@ -36,14 +25,37 @@ impl TorcularDocument {
         );
         context.write(torcular_content::ps_vm::ContextRegister::OriginX, box_x);
         context.write(torcular_content::ps_vm::ContextRegister::OriginY, box_y);
-        let content = torcular_content::ps_vm::pdf_page_content(
-            &self.document,
+        let lazy_document = if let Some(lazy) = &self.lazy {
+            Some(lazy.page_document(&self.document, info)?)
+        } else {
+            None
+        };
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        let content = torcular_content::ps_vm::pdf_page_content_with_rasterizer(
+            document,
             info.object_id,
             context,
             torcular_content::ps_vm::VmMode::PostScript,
-        )
-        .map_err(js_error)?;
-        content.encode().map_err(js_error)
+            &torcular_render::CpuImageRasterizer,
+        )?;
+        content.encode().map_err(|error| error.0)
+    }
+}
+
+#[wasm_bindgen]
+impl TorcularDocument {
+    /// Number of pages in the document.
+    pub fn page_count(&self) -> u32 {
+        self.pages.len() as u32
+    }
+
+    /// Serialized minimal PSPC page content for a 1-based page: PDF content
+    /// lowered to the PostScript VM, with resolved page fonts.  Unsupported
+    /// resource/image pages return an error so the caller can keep the legacy
+    /// renderer.
+    #[wasm_bindgen(js_name = pageContent)]
+    pub fn page_content(&self, page: u32) -> Result<Vec<u8>, JsValue> {
+        self.page_content_impl(page).map_err(js_error)
     }
 
     /// Raster size of a page (1-based) at `dpi` as `[width, height]`, using
