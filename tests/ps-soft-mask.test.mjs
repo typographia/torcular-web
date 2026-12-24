@@ -378,3 +378,26 @@ test('malformed or missing soft masks paint unmasked and count as skipped', asyn
   assert.equal(target.log.filter((entry) => entry.call === 'fill').length, 2);
   assert.equal(renderer.stats().skippedSoftMasks, 2);
 });
+
+test('fill_stroke paints both fill and stroke from the same path', async () => {
+  const target = createFakeTarget(100, 100);
+  const renderer = createPsPageRenderer({
+    canvas: target.canvas,
+    dpi: 72,
+    createTileCanvas: createSurfaceFactory().createTileCanvas,
+  });
+  const state = paintState();
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 4, args: [0, 0, 10, 10, 0, 0, 0, 0], state },
+    { opcode: 42, args: [0, 0, 0, 0, 0, 0, 0, 0], state },
+  ]);
+  const paints = target.log.filter((entry) => entry.call === 'fill' || entry.call === 'stroke');
+  assert.deepEqual(
+    paints.map((entry) => entry.call),
+    ['fill', 'stroke'],
+  );
+  assert.equal(paints[0].fillStyle, 'rgb(255, 0, 0)');
+  assert.equal(paints[1].strokeStyle, 'rgb(0, 0, 0)');
+  assert.deepEqual(paints[0].transform, paints[1].transform);
+});

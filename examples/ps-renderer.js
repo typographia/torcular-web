@@ -2484,6 +2484,21 @@ export function createPsPageRenderer({
         case 41:
           activeSoftMask = null;
           break;
+        case 42:
+        case 43: {
+          const evenodd = command.opcode === 43;
+          await withSoftMask(async () => {
+            const saved = segments.slice();
+            await paintPath(
+              { ...command, opcode: evenodd ? 7 : 6 },
+              evenodd,
+              'fill',
+            );
+            segments = saved;
+            await paintPath({ ...command, opcode: 8 }, false, 'stroke');
+          });
+          break;
+        }
         default:
           // Opcodes 22..33 are the colour/line/text-state command bridge;
           // every host command already carries the register snapshot in
