@@ -1638,9 +1638,19 @@ export function createPsPageRenderer({
     let localFillShading = null;
     let localStrokeShading = null;
     const localShadingStack = [];
+    const localTextClips = [];
     for (const command of spec.commands || []) {
       const args = command.args || [];
       const state = command.state || null;
+      if (localTextClips.length > 0 && command.opcode !== 12 && command.opcode !== 37) {
+        for (const clip of localTextClips) {
+          setTransform(tileCtx, clip.matrix);
+          tileCtx.beginPath();
+          tileCtx.rect(0, -clip.size, clip.size, clip.size);
+          tileCtx.clip('nonzero');
+        }
+        localTextClips.length = 0;
+      }
       switch (command.opcode) {
         case 0:
           localSegments.push(['M', args[0], args[1]]);
@@ -1868,12 +1878,8 @@ export function createPsPageRenderer({
             tileCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
             tileCtx.strokeText(glyph, 0, 0);
           }
-          if (clips && localSaveDepth >= 0) {
-            tileCtx.beginPath();
-            tileCtx.rect(0, -size, size, size);
-            tileCtx.clip('nonzero');
-          }
           tileCtx.restore();
+          if (clips) localTextClips.push({ matrix: matrix.slice(), size });
           break;
         }
         case 13: {
@@ -2175,9 +2181,19 @@ export function createPsPageRenderer({
     let localFillShading = null;
     let localStrokeShading = null;
     const localShadingStack = [];
+    const localTextClips = [];
     for (const command of spec.commands || []) {
       const args = command.args || [];
       const state = command.state || null;
+      if (localTextClips.length > 0 && command.opcode !== 12 && command.opcode !== 37) {
+        for (const clip of localTextClips) {
+          setTransform(ctx, clip.matrix);
+          ctx.beginPath();
+          ctx.rect(0, -clip.size, clip.size, clip.size);
+          ctx.clip('nonzero');
+        }
+        localTextClips.length = 0;
+      }
       switch (command.opcode) {
         case 0:
           localSegments.push(['M', args[0], args[1]]);
@@ -2405,12 +2421,8 @@ export function createPsPageRenderer({
             ctx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
             ctx.strokeText(glyph, 0, 0);
           }
-          if (clips) {
-            ctx.beginPath();
-            ctx.rect(0, -size, size, size);
-            ctx.clip('nonzero');
-          }
           ctx.restore();
+          if (clips) localTextClips.push({ matrix: matrix.slice(), size });
           break;
         }
         case 13: {

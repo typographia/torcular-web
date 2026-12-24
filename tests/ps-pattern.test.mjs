@@ -623,3 +623,42 @@ test('tiling pattern cells paint shaded fills', async () => {
   assert.equal(fills[0].fillStyle, gradient.gradient);
   assert.equal(renderer.stats().skippedShadings, 0);
 });
+
+test('tiling pattern cells apply text clipping modes to following marks', async () => {
+  const log = [];
+  const { canvas } = createFakeTarget(100, 100, log);
+  const { createTileCanvas, surfaces } = createTileFactory();
+  const clipStyle = {
+    ...tileStyle(),
+    text: [1, 12, 7, 0, 0, 100, 0, 1, 0, 0, 1, 0, 0],
+  };
+  const spec = coloredPatternSpec({
+    commands: [
+      { opcode: 12, args: [1, 1, 0, 0, 1, 0, 0, 0x41], state: clipStyle },
+      { opcode: 4, args: [0, 0, 10, 10, 0, 0, 0, 0], state: null },
+      { opcode: 6, args: [0, 0, 0, 0, 0, 0, 0, 0], state: tileStyle() },
+    ],
+  });
+  const renderer = createPsPageRenderer({
+    canvas,
+    vm: { patternInfo: (id) => (id === 7 ? spec : null) },
+    dpi: 72,
+    createTileCanvas,
+  });
+  const state = baseState();
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 38, args: [7, 1, 0, 0, 1, 0, 0, 1], state },
+    { opcode: 4, args: [0, 0, 10, 10], state },
+    { opcode: 6, args: [], state },
+  ]);
+  const entries = surfaces[0].log;
+  const clipIndex = entries.findIndex((entry) => entry.call === 'clip');
+  const fillIndex = entries.findIndex((entry) => entry.call === 'fill');
+  assert.ok(clipIndex >= 0, 'text clip mode applies a clip path');
+  assert.ok(clipIndex < fillIndex, 'clip is applied before the following fill');
+  assert.ok(
+    entries.slice(0, clipIndex).some((entry) => entry.call === 'restore'),
+    'clip persists after the glyph save/restore',
+  );
+});
