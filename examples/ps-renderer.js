@@ -44,7 +44,9 @@
 //     mapped from the numeric `state.blendMode` register to Canvas
 //     compositing; text clip modes (4..7) use a conservative glyph box because
 //     Canvas2D has no glyph-outline path API.
-//   - Raw and DCT/JPX images decode here; CCITT/JBIG2 payloads need a host
+//   - Raw, DCT/JPX images and `/ImageMask` stencils decode here; mask
+//     coverage is tinted with the current fill colour and painted through the
+//     normal CTM/clip/blend path.  CCITT/JBIG2 payloads need a host
 //     `imageDecoder(id, vm)` callback returning a CanvasImageSource/ImageBitmap
 //     (or null).  No CCITT/JBIG2 decoder is bundled in the browser example.
 
@@ -732,6 +734,8 @@ export function createPsPageRenderer({
   if (!target) throw new TypeError('createPsPageRenderer needs a 2D context');
   const base = baseMatrix({ width, height, dpi, geometry });
   const images = new Map();
+  const imageInfos = new Map();
+  const maskBitmaps = new Map();
   const shadingBitmaps = new Map();
   const fontInfos = new Map();
   const shadings = new Map();
@@ -998,15 +1002,38 @@ export function createPsPageRenderer({
     return true;
   };
 
+  const imageInfoFor = (id) => {
+    if (imageInfos.has(id)) return imageInfos.get(id);
+    let spec = null;
+    try {
+      if (vm && typeof vm.imageInfo === 'function') {
+        spec = vm.imageInfo(id);
+      }
+    } catch {
+      spec = null;
+    }
+    imageInfos.set(id, spec);
+    return spec;
+  };
+
+  const isMaskSpec = (spec) =>
+    Boolean(
+      spec &&
+        (spec.filter === 5 ||
+          spec.filterName === 'mask' ||
+          spec.imageMask === true ||
+          spec.mask === true),
+    );
+
   const decodeImage = async (id) => {
     if (images.has(id)) return images.get(id);
     let bitmap = null;
     try {
       if (typeof imageDecoder === 'function') {
         bitmap = await imageDecoder(id, vm);
-      } else if (vm && typeof vm.imageInfo === 'function') {
-        const spec = vm.imageInfo(id);
-        if (spec) {
+      } else {
+        const spec = imageInfoFor(id);
+        if (spec && !isMaskSpec(spec)) {
           if (spec.filter === 0) {
             const { rgba, width: w, height: h } = rgbaFromSamples(spec);
             bitmap = await bitmapFromRgba(rgba, w, h);
@@ -1021,6 +1048,43 @@ export function createPsPageRenderer({
       bitmap = null;
     }
     images.set(id, bitmap);
+    return bitmap;
+  };
+
+  const maskBitmapFor = async (id, spec, state) => {
+    const width = Number(spec.width) | 0;
+    const height = Number(spec.height) | 0;
+    const data = spec.data;
+    if (
+      width <= 0 ||
+      height <= 0 ||
+      !data ||
+      data.length < width * height
+    ) {
+      return null;
+    }
+    const [red, green, blue] = colorFromState(state.fill);
+    const r = Math.max(0, Math.min(255, Math.round(red)));
+    const g = Math.max(0, Math.min(255, Math.round(green)));
+    const b = Math.max(0, Math.min(255, Math.round(blue)));
+    const key = `${id}:${r}:${g}:${b}`;
+    if (maskBitmaps.has(key)) return maskBitmaps.get(key);
+    const pixels = width * height;
+    const rgba = new Uint8ClampedArray(pixels * 4);
+    for (let index = 0; index < pixels; index += 1) {
+      const dst = index * 4;
+      rgba[dst] = r;
+      rgba[dst + 1] = g;
+      rgba[dst + 2] = b;
+      rgba[dst + 3] = Math.max(0, Math.min(255, Number(data[index]) || 0));
+    }
+    let bitmap = null;
+    try {
+      bitmap = await bitmapFromRgba(rgba, width, height);
+    } catch {
+      bitmap = null;
+    }
+    maskBitmaps.set(key, bitmap);
     return bitmap;
   };
 
@@ -1123,15 +1187,7 @@ export function createPsPageRenderer({
     target.restore();
   };
 
-  const drawImage = async (command) => {
-    const args = command.args || [];
-    const id = args[0] | 0;
-    const bitmap = await decodeImage(id);
-    if (!bitmap) {
-      skipped += 1;
-      return;
-    }
-    const ctm = [args[1], args[2], args[3], args[4], args[5], args[6]];
+  const paintImageBitmap = (bitmap, ctm, state) => {
     let matrix = multiplyMatrix(base, ctm);
     // PDF images occupy the unit square with (0,0) at the lower-left and row 0
     // at the top; flip y locally so `drawImage` lands upright.
@@ -1139,10 +1195,35 @@ export function createPsPageRenderer({
     matrix = multiplyMatrix(matrix, scaleMatrix(1, -1));
     target.save();
     setTransform(target, matrix);
-    target.globalCompositeOperation = blendModeName(command.state?.blendMode);
-    target.globalAlpha = alphaValue(command.state?.fillAlpha);
+    target.globalCompositeOperation = blendModeName(state.blendMode);
+    target.globalAlpha = alphaValue(state.fillAlpha);
     target.drawImage(bitmap, 0, 0, 1, 1);
     target.restore();
+  };
+
+  const drawImage = async (command) => {
+    const args = command.args || [];
+    const id = args[0] | 0;
+    const state = command.state || {};
+    const ctm = [args[1], args[2], args[3], args[4], args[5], args[6]];
+    if (typeof imageDecoder !== 'function') {
+      const spec = imageInfoFor(id);
+      if (isMaskSpec(spec)) {
+        const bitmap = await maskBitmapFor(id, spec, state);
+        if (!bitmap) {
+          skipped += 1;
+          return;
+        }
+        paintImageBitmap(bitmap, ctm, state);
+        return;
+      }
+    }
+    const bitmap = await decodeImage(id);
+    if (!bitmap) {
+      skipped += 1;
+      return;
+    }
+    paintImageBitmap(bitmap, ctm, state);
   };
 
   const apply = async (commands) => {
@@ -1255,6 +1336,7 @@ export function createPsPageRenderer({
     fontInfos.clear();
     shadings.clear();
     shadingBitmaps.clear();
+    maskBitmaps.clear();
     shadingStateStack.length = 0;
     fillShading = null;
     strokeShading = null;

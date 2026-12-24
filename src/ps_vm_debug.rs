@@ -458,7 +458,7 @@ fn shading_js(id: u32, shading: &VmShading) -> JsValue {
             set_property(
                 &object,
                 "pixels",
-                js_sys::Uint8Array::from(pixels.as_slice()).into(),
+                js_sys::Uint8Array::from(&pixels[..]).into(),
             );
         }
     }
@@ -659,7 +659,7 @@ impl TorcularPsVm {
         span_js(self.vm.source_span(proc, pc))
     }
 
-    /// Encodes a self-contained `PSVC` v10 checkpoint for the unit host.
+    /// Encodes a self-contained `PSVC` v11 checkpoint for the unit host.
     pub fn checkpoint(&self) -> Result<Vec<u8>, JsValue> {
         self.vm.checkpoint().encode().map_err(error_js)
     }
@@ -784,7 +784,23 @@ impl TorcularPsVm {
         );
     }
 
-    /// Registers a DCT/JPX/CCITT/JBIG2 payload for a numeric image id.
+    /// Registers an 8-bit `/ImageMask` coverage stencil for a numeric image id.
+    #[wasm_bindgen(js_name = defineImageMask)]
+    pub fn define_image_mask(&mut self, id: u32, width: u32, height: u32, data: &[u8]) {
+        self.vm.define_image(
+            id,
+            ImageSpec {
+                width,
+                height,
+                components: 1,
+                filter: ImageFilter::Mask,
+                data: data.to_vec(),
+            },
+        );
+    }
+
+    /// Registers a DCT/JPX/CCITT/JBIG2 payload or mask coverage for a numeric
+    /// image id.
     #[wasm_bindgen(js_name = defineImageFiltered)]
     pub fn define_image_filtered(
         &mut self,
@@ -986,8 +1002,10 @@ impl TorcularPsVm {
     }
 
     /// Image geometry and payload for `id`: `{width, height, components,
-    /// filter, filterName, data}`.  Raw samples are 8-bit packed by component;
-    /// DCT/JPX/CCITT/JBIG2 data is the encoded payload.
+    /// filter, filterName, imageMask, data}`.  Raw samples are 8-bit packed
+    /// by component; mask data is 8-bit coverage (0 transparent, 255 paints
+    /// with the current fill colour); DCT/JPX/CCITT/JBIG2 data is the encoded
+    /// payload.
     #[wasm_bindgen(js_name = imageInfo)]
     pub fn image_info(&self, id: u32) -> JsValue {
         let Some(image) = self.vm.image_spec(id) else {
@@ -1016,6 +1034,9 @@ impl TorcularPsVm {
             "filterName",
             JsValue::from_str(image.filter.name()),
         );
+        let image_mask = image.filter == ImageFilter::Mask;
+        set_property(&object, "imageMask", JsValue::from_bool(image_mask));
+        set_property(&object, "mask", JsValue::from_bool(image_mask));
         set_property(
             &object,
             "data",
@@ -1034,7 +1055,7 @@ impl TorcularPsVm {
         shading_js(id, shading)
     }
 
-    /// Encodes a compact `PSPS` v7 page snapshot.  The program IR is kept by
+    /// Encodes a compact `PSPS` v8 page snapshot.  The program IR is kept by
     /// this VM and replaced by its 32-byte digest in the payload, so a page
     /// jump snapshot stays small regardless of program size.
     #[wasm_bindgen(js_name = pageSnapshot)]
