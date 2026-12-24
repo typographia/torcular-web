@@ -25,12 +25,17 @@
 // host command carries the register snapshot in force when it was emitted.
 //
 // Known gaps:
-//   - Text is drawn per byte with a fallback CSS family and a WinAnsi/CP1252
-//     byte map (the common simple-font encoding).  Embedded font programs,
-//     CID fonts, encodings and shaping are not resolved; the VM has already
-//     advanced the text matrix, so positions follow the PDF metrics, but the
-//     glyph face is the host's choice.  `fontResolver(fontId)` can supply a
-//     CSS family (or `{family, weight, style}`).
+//   - Text is decoded per font metadata from `vm.fontInfo(fontId)` (cached per
+//     font id): shape 1 keeps WinAnsi/CP1252 simple-font bytes, shape 2 decodes
+//     fixed two-byte big-endian codes as UTF-16BE, and shapes 3/4 decode
+//     Shift-JIS/GBK mixed one/two-byte codes through TextDecoder.  Vertical
+//     fonts keep the VM's vertical-axis advances and paint upright glyphs with
+//     the default top-centre vertical origin.  ToUnicode/CID mappings are not
+//     available from the VM, so shape 2 uses its raw UTF-16BE identity, and
+//     embedded font programs, vertical glyph variants, per-glyph /W2 origins
+//     and shaping are not resolved; the glyph face is the host's choice.
+//     `fontResolver(fontId)` can supply a CSS family (or
+//     `{family, weight, style}`).
 //   - Soft masks and patterns remain unsupported.  Blend modes are mapped from
 //     the numeric `state.blendMode` register to Canvas compositing; text clip
 //     modes (4..7) use a conservative glyph box because Canvas2D has no
@@ -111,6 +116,76 @@ export function decodeTextCode(code) {
   if (value < 0x20 || value === 0x7f) return '';
   if (value >= 0x80 && value <= 0x9f) return CP1252_HIGH[value] || '';
   return String.fromCharCode(value);
+}
+
+const TEXT_DECODERS = new Map();
+
+function textDecoderFor(encoding) {
+  if (TEXT_DECODERS.has(encoding)) return TEXT_DECODERS.get(encoding);
+  let decoder = null;
+  try {
+    decoder = typeof TextDecoder === 'function' ? new TextDecoder(encoding) : null;
+  } catch {
+    decoder = null;
+  }
+  TEXT_DECODERS.set(encoding, decoder);
+  return decoder;
+}
+
+function decodeSourceBytes(bytes, encoding) {
+  if (bytes.length === 1) {
+    const value = bytes[0];
+    if (value < 0x20 || value === 0x7f) return '';
+  }
+  const decoder = textDecoderFor(encoding);
+  if (decoder) {
+    try {
+      const decoded = decoder.decode(Uint8Array.from(bytes));
+      return decoded === '\uFFFD' ? '' : decoded;
+    } catch {
+      // Use the small dependency-free fallback below.
+    }
+  }
+  if (encoding === 'utf-16be') {
+    let out = '';
+    for (let index = 0; index + 1 < bytes.length; index += 2) {
+      out += String.fromCharCode((bytes[index] << 8) | bytes[index + 1]);
+    }
+    return out;
+  }
+  if (bytes.length === 1) {
+    const value = bytes[0];
+    if (encoding === 'shift_jis' && value >= 0xa1 && value <= 0xdf) {
+      return String.fromCharCode(0xff61 + value - 0xa1);
+    }
+    return value < 0x80 ? String.fromCharCode(value) : '';
+  }
+  return String.fromCharCode((bytes[0] << 8) | bytes[1]);
+}
+
+/// Clamps a font metadata object's code shape to 1..4 (`codeBytes` or
+/// `codeShape`); missing metadata keeps the simple one-byte behaviour.
+export function fontCodeShape(fontInfo) {
+  const raw = Number(fontInfo?.codeBytes ?? fontInfo?.codeShape ?? 1);
+  if (!Number.isFinite(raw)) return 1;
+  return Math.min(4, Math.max(1, Math.trunc(raw)));
+}
+
+/// Decodes one `ShowText` source code according to the font's code shape:
+/// 1 = WinAnsi/CP1252, 2 = fixed two-byte big-endian UTF-16BE, 3 = Shift-JIS
+/// mixed one/two-byte, 4 = GBK mixed one/two-byte.
+export function decodeFontText(code, fontInfo = null) {
+  if (!Number.isFinite(Number(code))) return '';
+  const shape = fontCodeShape(fontInfo);
+  const value = Number(code) & 0xffff;
+  if (shape === 1) return decodeTextCode(value);
+  if (shape === 2) {
+    if (value === 0) return '';
+    const decoded = decodeSourceBytes([(value >> 8) & 0xff, value & 0xff], 'utf-16be');
+    return decoded === '\u0000' ? '' : decoded;
+  }
+  const bytes = value > 0xff ? [(value >> 8) & 0xff, value & 0xff] : [value & 0xff];
+  return decodeSourceBytes(bytes, shape === 3 ? 'shift_jis' : 'gbk');
 }
 
 /// Maps page user space to canvas pixels for a crop box at `geometry` and the
@@ -294,6 +369,7 @@ export function createPsPageRenderer({
   if (!target) throw new TypeError('createPsPageRenderer needs a 2D context');
   const base = baseMatrix({ width, height, dpi, geometry });
   const images = new Map();
+  const fontInfos = new Map();
   let segments = [];
   let commandCount = 0;
   let skipped = 0;
@@ -309,6 +385,26 @@ export function createPsPageRenderer({
       }
     }
     return fontFamily;
+  };
+
+  const fontInfoFor = (fontId) => {
+    if (fontInfos.has(fontId)) return fontInfos.get(fontId);
+    let info = null;
+    try {
+      if (vm && typeof vm.fontInfo === 'function') {
+        const raw = vm.fontInfo(fontId);
+        if (raw && typeof raw === 'object') {
+          info = {
+            codeBytes: fontCodeShape(raw),
+            vertical: Boolean(raw.vertical),
+          };
+        }
+      }
+    } catch {
+      info = null;
+    }
+    fontInfos.set(fontId, info);
+    return info;
   };
 
   const decodeImage = async (id) => {
@@ -396,16 +492,32 @@ export function createPsPageRenderer({
     const rise = Number(text[6]) || 0;
     const code = args[7] | 0;
     if (renderMode === 3) return;
-    const glyph = decodeTextCode(code);
-    if (!glyph) return;
     const fontId = args[0] | 0;
+    const info = fontInfoFor(fontId);
+    const glyph = decodeFontText(code, info);
+    if (!glyph) return;
+    const vertical = Boolean(info?.vertical);
     const textMatrix = [args[1], args[2], args[3], args[4], args[5], args[6]];
     let matrix = multiplyMatrix(base, state.ctm || IDENTITY);
     matrix = multiplyMatrix(matrix, textMatrix);
     if (rise) matrix = multiplyMatrix(matrix, translateMatrix(0, rise));
     target.save();
-    setTransform(target, matrix);
     target.font = `${size}px ${familyFor(fontId)}`;
+    if (vertical) {
+      let width = size;
+      if (typeof target.measureText === 'function') {
+        try {
+          const measured = target.measureText(glyph);
+          if (measured && Number.isFinite(measured.width) && measured.width > 0) {
+            width = measured.width;
+          }
+        } catch {
+          // Keep the full-width fallback.
+        }
+      }
+      matrix = multiplyMatrix(matrix, translateMatrix(-width / 2, -0.88 * size));
+    }
+    setTransform(target, matrix);
     target.textBaseline = 'alphabetic';
     target.globalCompositeOperation = blendModeName(state.blendMode);
     // PDF Tr modes: 0 fill, 1 stroke, 2 fill+stroke, 3 invisible,
@@ -538,6 +650,7 @@ export function createPsPageRenderer({
       saveDepth -= 1;
     }
     pendingTextClips.length = 0;
+    fontInfos.clear();
     target.setTransform(1, 0, 0, 1, 0, 0);
     target.globalAlpha = 1;
     target.globalCompositeOperation = 'source-over';

@@ -702,6 +702,31 @@ impl TorcularPsVm {
         self.vm.font_metrics(id).map(|metrics| metrics.width(code))
     }
 
+    /// Source-code shape and writing mode for a registered font:
+    /// `{id, codeBytes, vertical}`.  `codeBytes` is 1 fixed one-byte, 2 fixed
+    /// two-byte big-endian, 3 Shift-JIS mixed one/two-byte or 4 GBK mixed
+    /// one/two-byte; `vertical` selects vertical writing.  Returns null when
+    /// the font id is not registered.
+    #[wasm_bindgen(js_name = fontInfo)]
+    pub fn font_info(&self, id: u32) -> JsValue {
+        let Some(metrics) = self.vm.font_metrics(id) else {
+            return JsValue::NULL;
+        };
+        let object = js_sys::Object::new();
+        set_property(&object, "id", JsValue::from_f64(f64::from(id)));
+        set_property(
+            &object,
+            "codeBytes",
+            JsValue::from_f64(f64::from(metrics.code_bytes())),
+        );
+        set_property(
+            &object,
+            "vertical",
+            JsValue::from_bool(metrics.is_vertical()),
+        );
+        object.into()
+    }
+
     /// Stops after an instruction changes one host/device register.
     #[wasm_bindgen(js_name = setHostWatchpoint)]
     pub fn set_host_watchpoint(&mut self, name: &str) -> Result<(), JsValue> {
@@ -940,5 +965,17 @@ mod tests {
         assert_eq!(metrics.code_bytes(), 2);
         vm.define_font(3, &[0.1, 0.2], 0.3, Some(9));
         assert_eq!(vm.vm.font_metrics(3).unwrap().code_bytes(), 2);
+    }
+
+    #[test]
+    fn font_info_source_exposes_encoding_shape_and_vertical_flag() {
+        let mut vm = TorcularPsVm::new();
+        vm.vm.define_font(
+            4,
+            FontMetrics::new_with_encoding(vec![0.5; 4], 0.25, 3, true),
+        );
+        let metrics = vm.vm.font_metrics(4).expect("registered font");
+        assert_eq!(metrics.code_bytes(), 3);
+        assert!(metrics.is_vertical());
     }
 }
