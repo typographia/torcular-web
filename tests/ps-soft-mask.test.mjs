@@ -98,6 +98,18 @@ function createFakeTarget(width = 100, height = 100, log = []) {
     closePath() {},
     rect() {},
     clip() {},
+    createLinearGradient(...args) {
+      const gradient = {
+        kind: 'linear',
+        args,
+        stops: [],
+        addColorStop(offset, color) {
+          this.stops.push([offset, color]);
+        },
+      };
+      log.push({ call: 'createLinearGradient', args, gradient });
+      return gradient;
+    },
     fill(rule) {
       fillPixels(ctx.fillStyle);
       log.push({
@@ -440,4 +452,59 @@ test('soft mask groups replay combined fill and stroke commands', async () => {
   assert.equal(paints[0].fillStyle, 'rgb(0, 0, 255)');
   assert.equal(paints[1].strokeStyle, 'rgb(0, 0, 0)');
   assert.deepEqual(paints[0].transform, paints[1].transform);
+});
+
+
+test('soft mask groups paint shaded fills', async () => {
+  const target = createFakeTarget(100, 100);
+  const factory = createSurfaceFactory();
+  const shading = {
+    id: 12,
+    kind: 'axial',
+    start: [0, 0],
+    end: [100, 0],
+    matrix: [1, 0, 0, 1, 0, 0],
+    stops: [
+      [0, 0, 0, 0, 1],
+      [1, 1, 1, 1, 1],
+    ],
+    extend: [true, true],
+    background: null,
+    bbox: null,
+  };
+  const spec = {
+    id: 13,
+    bbox: [0, 0, 100, 100],
+    luminosity: false,
+    backdrop: null,
+    transfer: null,
+    commands: [
+      { opcode: 35, args: [12, 1, 0, 0, 1, 0, 0, 1], state: null },
+      { opcode: 4, args: [0, 0, 100, 100, 0, 0, 0, 0], state: null },
+      { opcode: 6, args: [0, 0, 0, 0, 0, 0, 0, 0], state: maskStyle() },
+    ],
+  };
+  const renderer = createPsPageRenderer({
+    canvas: target.canvas,
+    vm: {
+      softMaskInfo: (id) => (id === 13 ? spec : null),
+      shadingInfo: (id) => (id === 12 ? shading : null),
+    },
+    dpi: 72,
+    createTileCanvas: factory.createTileCanvas,
+  });
+  const state = paintState();
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 40, args: [13, 0, 0, 0, 0, 0, 0, 0], state },
+    { opcode: 4, args: [0, 0, 100, 100, 0, 0, 0, 0], state },
+    { opcode: 6, args: [], state },
+  ]);
+  const maskSurface = factory.surfaces[0];
+  const gradient = maskSurface.log.find((entry) => entry.call === 'createLinearGradient');
+  assert.ok(gradient, 'mask group shaded fill creates a gradient');
+  assert.deepEqual(gradient.args, [0, 0, 100, 0]);
+  const fills = maskSurface.log.filter((entry) => entry.call === 'fill');
+  assert.ok(fills.length >= 1);
+  assert.equal(fills[0].fillStyle, gradient.gradient);
 });

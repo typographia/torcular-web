@@ -1124,7 +1124,7 @@ export function createPsPageRenderer({
     };
   };
 
-  const paintShadingCommand = async (command) => {
+  const paintShadingOn = async (ctx, baseMatrix, command) => {
     const args = command.args || [];
     const id = Number(args[0]) | 0;
     const spec = shadingSpecFor(id);
@@ -1135,7 +1135,7 @@ export function createPsPageRenderer({
     }
     const shadingMatrix = multiplyMatrix(commandMatrix, spec.matrix);
     const state = command.state || {};
-    const full = multiplyMatrix(base, shadingMatrix);
+    const full = multiplyMatrix(baseMatrix, shadingMatrix);
     const flags = Number(args[7]) || 0;
     if (spec.kind === 'raster') {
       const bitmap = await shadingBitmapFor(id, spec);
@@ -1143,48 +1143,51 @@ export function createPsPageRenderer({
         skippedShadings += 1;
         return;
       }
-      target.save();
-      target.globalCompositeOperation = blendModeName(state.blendMode);
-      target.globalAlpha = alphaValue(state.fillAlpha);
+      ctx.save();
+      ctx.globalCompositeOperation = blendModeName(state.blendMode);
+      ctx.globalAlpha = alphaValue(state.fillAlpha);
       if ((flags & 1) !== 0 && spec.background) {
-        target.setTransform(full[0], full[1], full[2], full[3], full[4], full[5]);
-        target.fillStyle = cssRgba(spec.background);
-        target.fillRect(-1e7, -1e7, 2e7, 2e7);
+        ctx.setTransform(full[0], full[1], full[2], full[3], full[4], full[5]);
+        ctx.fillStyle = cssRgba(spec.background);
+        ctx.fillRect(-1e7, -1e7, 2e7, 2e7);
       }
-      if (spec.bbox) applyShadingBBoxClip(target, full, spec);
-      if (!paintRasterImage(target, full, spec, bitmap)) skippedShadings += 1;
-      target.restore();
+      if (spec.bbox) applyShadingBBoxClip(ctx, full, spec);
+      if (!paintRasterImage(ctx, full, spec, bitmap)) skippedShadings += 1;
+      ctx.restore();
       return;
     }
-    target.save();
-    target.globalCompositeOperation = blendModeName(state.blendMode);
-    target.globalAlpha = alphaValue(state.fillAlpha);
+    ctx.save();
+    ctx.globalCompositeOperation = blendModeName(state.blendMode);
+    ctx.globalAlpha = alphaValue(state.fillAlpha);
     if ((flags & 1) !== 0 && spec.background) {
-      target.setTransform(full[0], full[1], full[2], full[3], full[4], full[5]);
-      target.fillStyle = cssRgba(spec.background);
-      target.fillRect(-1e7, -1e7, 2e7, 2e7);
+      ctx.setTransform(full[0], full[1], full[2], full[3], full[4], full[5]);
+      ctx.fillStyle = cssRgba(spec.background);
+      ctx.fillRect(-1e7, -1e7, 2e7, 2e7);
     }
     if (spec.bbox || !spec.extend[0] || !spec.extend[1]) {
-      applyShadingClip(target, full, spec);
+      applyShadingClip(ctx, full, spec);
     }
-    target.setTransform(full[0], full[1], full[2], full[3], full[4], full[5]);
-    const gradient = createShadingGradient(target, spec);
+    ctx.setTransform(full[0], full[1], full[2], full[3], full[4], full[5]);
+    const gradient = createShadingGradient(ctx, spec);
     if (!gradient) {
       skippedShadings += 1;
-      target.restore();
+      ctx.restore();
       return;
     }
-    target.fillStyle = gradient;
-    target.fillRect(-1e7, -1e7, 2e7, 2e7);
-    target.restore();
+    ctx.fillStyle = gradient;
+    ctx.fillRect(-1e7, -1e7, 2e7, 2e7);
+    ctx.restore();
   };
 
-  const paintShadedPath = async (evenodd, mode, selection, matrix, state) => {
+  const paintShadingCommand = async (command) =>
+    paintShadingOn(target, base, command);
+
+  const paintShadedPathOn = async (ctx, baseMatrix, pathSegments, evenodd, mode, selection, matrix, state) => {
     const { spec, matrix: shadingMatrix, background } = selection;
     if (!spec) {
       return true;
     }
-    const full = multiplyMatrix(base, shadingMatrix);
+    const full = multiplyMatrix(baseMatrix, shadingMatrix);
     const rule = evenodd ? 'evenodd' : 'nonzero';
     const raster = spec.kind === 'raster';
     let bitmap = null;
@@ -1195,105 +1198,108 @@ export function createPsPageRenderer({
         return true;
       }
     }
-    target.save();
-    target.globalCompositeOperation = blendModeName(state.blendMode);
+    ctx.save();
+    ctx.globalCompositeOperation = blendModeName(state.blendMode);
     if (mode === 'fill') {
-      target.globalAlpha = alphaValue(state.fillAlpha);
-      setTransform(target, matrix);
-      buildPath(target, segments);
+      ctx.globalAlpha = alphaValue(state.fillAlpha);
+      setTransform(ctx, matrix);
+      buildPath(ctx, pathSegments);
       if (background && spec.background) {
         if (spec.bbox) {
-          target.save();
-          applyShadingBBoxClip(target, full, spec);
-          setTransform(target, matrix);
-          buildPath(target, segments);
-          target.fillStyle = cssRgba(spec.background);
-          target.fill(rule);
-          target.restore();
+          ctx.save();
+          applyShadingBBoxClip(ctx, full, spec);
+          setTransform(ctx, matrix);
+          buildPath(ctx, pathSegments);
+          ctx.fillStyle = cssRgba(spec.background);
+          ctx.fill(rule);
+          ctx.restore();
         } else {
-          target.fillStyle = cssRgba(spec.background);
-          target.fill(rule);
+          ctx.fillStyle = cssRgba(spec.background);
+          ctx.fill(rule);
         }
       }
       if (raster) {
-        target.save();
-        if (spec.bbox) applyShadingBBoxClip(target, full, spec);
-        setTransform(target, matrix);
-        buildPath(target, segments);
-        target.clip(rule);
-        if (!paintRasterImage(target, full, spec, bitmap)) skippedShadings += 1;
-        target.restore();
-        target.restore();
+        ctx.save();
+        if (spec.bbox) applyShadingBBoxClip(ctx, full, spec);
+        setTransform(ctx, matrix);
+        buildPath(ctx, pathSegments);
+        ctx.clip(rule);
+        if (!paintRasterImage(ctx, full, spec, bitmap)) skippedShadings += 1;
+        ctx.restore();
+        ctx.restore();
         return true;
       }
       if (spec.bbox || !spec.extend[0] || !spec.extend[1]) {
-        target.save();
-        applyShadingClip(target, full, spec);
-        setTransform(target, matrix);
-        buildPath(target, segments);
-        setTransform(target, full);
-        const gradient = createShadingGradient(target, spec);
+        ctx.save();
+        applyShadingClip(ctx, full, spec);
+        setTransform(ctx, matrix);
+        buildPath(ctx, pathSegments);
+        setTransform(ctx, full);
+        const gradient = createShadingGradient(ctx, spec);
         if (!gradient) {
           skippedShadings += 1;
-          target.restore();
-          target.restore();
+          ctx.restore();
+          ctx.restore();
           return true;
         }
-        target.fillStyle = gradient;
-        target.fill(rule);
-        target.restore();
+        ctx.fillStyle = gradient;
+        ctx.fill(rule);
+        ctx.restore();
       } else {
-        setTransform(target, full);
-        const gradient = createShadingGradient(target, spec);
+        setTransform(ctx, full);
+        const gradient = createShadingGradient(ctx, spec);
         if (!gradient) {
           skippedShadings += 1;
-          target.restore();
+          ctx.restore();
           return true;
         }
-        target.fillStyle = gradient;
-        target.fill(rule);
+        ctx.fillStyle = gradient;
+        ctx.fill(rule);
       }
-      target.restore();
+      ctx.restore();
       return true;
     }
-    target.globalAlpha = alphaValue(state.strokeAlpha);
-    setTransform(target, matrix);
-    buildPath(target, segments);
-    target.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
-    target.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
-    target.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
-    target.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
-    target.setLineDash(Array.isArray(state.dash) ? state.dash : []);
-    target.lineDashOffset = Number(state.dashPhase) || 0;
+    ctx.globalAlpha = alphaValue(state.strokeAlpha);
+    setTransform(ctx, matrix);
+    buildPath(ctx, pathSegments);
+    ctx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+    ctx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
+    ctx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
+    ctx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
+    ctx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
+    ctx.lineDashOffset = Number(state.dashPhase) || 0;
     const stateCtm = normalizeMatrix(state.ctm) || IDENTITY.slice();
     const inverseCtm = invertMatrix(stateCtm);
     const toUser = inverseCtm
       ? multiplyMatrix(inverseCtm, shadingMatrix)
       : shadingMatrix;
     if (background && spec.background) {
-      target.strokeStyle = cssRgba(spec.background);
-      target.stroke();
+      ctx.strokeStyle = cssRgba(spec.background);
+      ctx.stroke();
     }
     if (raster) {
-      target.save();
-      if (spec.bbox) applyShadingBBoxClip(target, full, spec);
-      if (!paintRasterStroke(target, matrix, toUser, spec, bitmap)) skippedShadings += 1;
-      target.restore();
-      target.restore();
+      ctx.save();
+      if (spec.bbox) applyShadingBBoxClip(ctx, full, spec);
+      if (!paintRasterStroke(ctx, matrix, toUser, spec, bitmap)) skippedShadings += 1;
+      ctx.restore();
+      ctx.restore();
       return true;
     }
     const geometry = shadingGeometryInTransform(spec, toUser);
-    const gradient = createShadingGradient(target, spec, geometry);
+    const gradient = createShadingGradient(ctx, spec, geometry);
     if (!gradient) {
       skippedShadings += 1;
-      target.restore();
+      ctx.restore();
       return true;
     }
-    target.strokeStyle = gradient;
-    target.stroke();
-    target.restore();
+    ctx.strokeStyle = gradient;
+    ctx.stroke();
+    ctx.restore();
     return true;
   };
+
+  const paintShadedPath = async (evenodd, mode, selection, matrix, state) =>
+    paintShadedPathOn(target, base, segments, evenodd, mode, selection, matrix, state);
 
   const imageInfoFor = (id) => {
     if (imageInfos.has(id)) return imageInfos.get(id);
@@ -1629,6 +1635,9 @@ export function createPsPageRenderer({
       : null;
     let localSegments = [];
     let localSaveDepth = 0;
+    let localFillShading = null;
+    let localStrokeShading = null;
+    const localShadingStack = [];
     for (const command of spec.commands || []) {
       const args = command.args || [];
       const state = command.state || null;
@@ -1655,34 +1664,61 @@ export function createPsPageRenderer({
         case 7: {
           if (!state) break;
           const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
-          tileCtx.save();
-          setTransform(tileCtx, matrix);
-          tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
-          tileCtx.globalAlpha = alphaValue(state.fillAlpha);
-          buildPath(tileCtx, localSegments);
-          tileCtx.fillStyle = tintCss || cssColor(state.fill);
-          tileCtx.fill(command.opcode === 7 ? 'evenodd' : 'nonzero');
-          tileCtx.restore();
+          const evenodd = command.opcode === 7;
+          if (localFillShading) {
+            await paintShadedPathOn(
+              tileCtx,
+              tileBase,
+              localSegments,
+              evenodd,
+              'fill',
+              localFillShading,
+              matrix,
+              state,
+            );
+          } else {
+            tileCtx.save();
+            setTransform(tileCtx, matrix);
+            tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
+            tileCtx.globalAlpha = alphaValue(state.fillAlpha);
+            buildPath(tileCtx, localSegments);
+            tileCtx.fillStyle = tintCss || cssColor(state.fill);
+            tileCtx.fill(evenodd ? 'evenodd' : 'nonzero');
+            tileCtx.restore();
+          }
           localSegments = [];
           break;
         }
         case 8: {
           if (!state) break;
           const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
-          tileCtx.save();
-          setTransform(tileCtx, matrix);
-          tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
-          tileCtx.globalAlpha = alphaValue(state.strokeAlpha);
-          buildPath(tileCtx, localSegments);
-          tileCtx.strokeStyle = tintCss || cssColor(state.stroke);
-          tileCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
-          tileCtx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
-          tileCtx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
-          tileCtx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
-          tileCtx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
-          tileCtx.lineDashOffset = Number(state.dashPhase) || 0;
-          tileCtx.stroke();
-          tileCtx.restore();
+          if (localStrokeShading) {
+            await paintShadedPathOn(
+              tileCtx,
+              tileBase,
+              localSegments,
+              false,
+              'stroke',
+              localStrokeShading,
+              matrix,
+              state,
+            );
+          } else {
+            tileCtx.save();
+            setTransform(tileCtx, matrix);
+            tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
+            tileCtx.globalAlpha = alphaValue(state.strokeAlpha);
+            buildPath(tileCtx, localSegments);
+            tileCtx.strokeStyle = tintCss || cssColor(state.stroke);
+            tileCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+            tileCtx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
+            tileCtx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
+            tileCtx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
+            tileCtx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
+            tileCtx.lineDashOffset = Number(state.dashPhase) || 0;
+            tileCtx.stroke();
+            tileCtx.restore();
+          }
           localSegments = [];
           break;
         }
@@ -1692,28 +1728,54 @@ export function createPsPageRenderer({
           const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
           const savedSegments = localSegments.slice();
           const evenodd = command.opcode === 43;
-          tileCtx.save();
-          setTransform(tileCtx, matrix);
-          tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
-          tileCtx.globalAlpha = alphaValue(state.fillAlpha);
-          buildPath(tileCtx, savedSegments);
-          tileCtx.fillStyle = tintCss || cssColor(state.fill);
-          tileCtx.fill(evenodd ? 'evenodd' : 'nonzero');
-          tileCtx.restore();
-          tileCtx.save();
-          setTransform(tileCtx, matrix);
-          tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
-          tileCtx.globalAlpha = alphaValue(state.strokeAlpha);
-          buildPath(tileCtx, savedSegments);
-          tileCtx.strokeStyle = tintCss || cssColor(state.stroke);
-          tileCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
-          tileCtx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
-          tileCtx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
-          tileCtx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
-          tileCtx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
-          tileCtx.lineDashOffset = Number(state.dashPhase) || 0;
-          tileCtx.stroke();
-          tileCtx.restore();
+          if (localFillShading) {
+            await paintShadedPathOn(
+              tileCtx,
+              tileBase,
+              savedSegments,
+              evenodd,
+              'fill',
+              localFillShading,
+              matrix,
+              state,
+            );
+          } else {
+            tileCtx.save();
+            setTransform(tileCtx, matrix);
+            tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
+            tileCtx.globalAlpha = alphaValue(state.fillAlpha);
+            buildPath(tileCtx, savedSegments);
+            tileCtx.fillStyle = tintCss || cssColor(state.fill);
+            tileCtx.fill(evenodd ? 'evenodd' : 'nonzero');
+            tileCtx.restore();
+          }
+          if (localStrokeShading) {
+            await paintShadedPathOn(
+              tileCtx,
+              tileBase,
+              savedSegments,
+              false,
+              'stroke',
+              localStrokeShading,
+              matrix,
+              state,
+            );
+          } else {
+            tileCtx.save();
+            setTransform(tileCtx, matrix);
+            tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
+            tileCtx.globalAlpha = alphaValue(state.strokeAlpha);
+            buildPath(tileCtx, savedSegments);
+            tileCtx.strokeStyle = tintCss || cssColor(state.stroke);
+            tileCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+            tileCtx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
+            tileCtx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
+            tileCtx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
+            tileCtx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
+            tileCtx.lineDashOffset = Number(state.dashPhase) || 0;
+            tileCtx.stroke();
+            tileCtx.restore();
+          }
           localSegments = [];
           break;
         }
@@ -1729,12 +1791,28 @@ export function createPsPageRenderer({
         case 20:
           tileCtx.save();
           localSaveDepth += 1;
+          localShadingStack.push({
+            fillShading: localFillShading,
+            strokeShading: localStrokeShading,
+          });
           break;
         case 21:
           if (localSaveDepth > 0) {
             tileCtx.restore();
             localSaveDepth -= 1;
+            const savedShading = localShadingStack.pop();
+            localFillShading = savedShading ? savedShading.fillShading : null;
+            localStrokeShading = savedShading ? savedShading.strokeShading : null;
           }
+          break;
+        case 34:
+          await paintShadingOn(tileCtx, tileBase, command);
+          break;
+        case 35:
+          localFillShading = resolveShadingSelection(command, localFillShading);
+          break;
+        case 36:
+          localStrokeShading = resolveShadingSelection(command, localStrokeShading);
           break;
         case 12:
         case 37: {
@@ -2094,6 +2172,9 @@ export function createPsPageRenderer({
     if (!ctx) return false;
     let localSegments = [];
     let localSaveDepth = 0;
+    let localFillShading = null;
+    let localStrokeShading = null;
+    const localShadingStack = [];
     for (const command of spec.commands || []) {
       const args = command.args || [];
       const state = command.state || null;
@@ -2120,34 +2201,61 @@ export function createPsPageRenderer({
         case 7: {
           if (!state) break;
           const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
-          ctx.save();
-          setTransform(ctx, matrix);
-          ctx.globalCompositeOperation = blendModeName(state.blendMode);
-          ctx.globalAlpha = alphaValue(state.fillAlpha);
-          buildPath(ctx, localSegments);
-          ctx.fillStyle = cssColor(state.fill);
-          ctx.fill(command.opcode === 7 ? 'evenodd' : 'nonzero');
-          ctx.restore();
+          const evenodd = command.opcode === 7;
+          if (localFillShading) {
+            await paintShadedPathOn(
+              ctx,
+              base,
+              localSegments,
+              evenodd,
+              'fill',
+              localFillShading,
+              matrix,
+              state,
+            );
+          } else {
+            ctx.save();
+            setTransform(ctx, matrix);
+            ctx.globalCompositeOperation = blendModeName(state.blendMode);
+            ctx.globalAlpha = alphaValue(state.fillAlpha);
+            buildPath(ctx, localSegments);
+            ctx.fillStyle = cssColor(state.fill);
+            ctx.fill(evenodd ? 'evenodd' : 'nonzero');
+            ctx.restore();
+          }
           localSegments = [];
           break;
         }
         case 8: {
           if (!state) break;
           const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
-          ctx.save();
-          setTransform(ctx, matrix);
-          ctx.globalCompositeOperation = blendModeName(state.blendMode);
-          ctx.globalAlpha = alphaValue(state.strokeAlpha);
-          buildPath(ctx, localSegments);
-          ctx.strokeStyle = cssColor(state.stroke);
-          ctx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
-          ctx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
-          ctx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
-          ctx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
-          ctx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
-          ctx.lineDashOffset = Number(state.dashPhase) || 0;
-          ctx.stroke();
-          ctx.restore();
+          if (localStrokeShading) {
+            await paintShadedPathOn(
+              ctx,
+              base,
+              localSegments,
+              false,
+              'stroke',
+              localStrokeShading,
+              matrix,
+              state,
+            );
+          } else {
+            ctx.save();
+            setTransform(ctx, matrix);
+            ctx.globalCompositeOperation = blendModeName(state.blendMode);
+            ctx.globalAlpha = alphaValue(state.strokeAlpha);
+            buildPath(ctx, localSegments);
+            ctx.strokeStyle = cssColor(state.stroke);
+            ctx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+            ctx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
+            ctx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
+            ctx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
+            ctx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
+            ctx.lineDashOffset = Number(state.dashPhase) || 0;
+            ctx.stroke();
+            ctx.restore();
+          }
           localSegments = [];
           break;
         }
@@ -2157,28 +2265,54 @@ export function createPsPageRenderer({
           const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
           const savedSegments = localSegments.slice();
           const evenodd = command.opcode === 43;
-          ctx.save();
-          setTransform(ctx, matrix);
-          ctx.globalCompositeOperation = blendModeName(state.blendMode);
-          ctx.globalAlpha = alphaValue(state.fillAlpha);
-          buildPath(ctx, savedSegments);
-          ctx.fillStyle = cssColor(state.fill);
-          ctx.fill(evenodd ? 'evenodd' : 'nonzero');
-          ctx.restore();
-          ctx.save();
-          setTransform(ctx, matrix);
-          ctx.globalCompositeOperation = blendModeName(state.blendMode);
-          ctx.globalAlpha = alphaValue(state.strokeAlpha);
-          buildPath(ctx, savedSegments);
-          ctx.strokeStyle = cssColor(state.stroke);
-          ctx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
-          ctx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
-          ctx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
-          ctx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
-          ctx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
-          ctx.lineDashOffset = Number(state.dashPhase) || 0;
-          ctx.stroke();
-          ctx.restore();
+          if (localFillShading) {
+            await paintShadedPathOn(
+              ctx,
+              base,
+              savedSegments,
+              evenodd,
+              'fill',
+              localFillShading,
+              matrix,
+              state,
+            );
+          } else {
+            ctx.save();
+            setTransform(ctx, matrix);
+            ctx.globalCompositeOperation = blendModeName(state.blendMode);
+            ctx.globalAlpha = alphaValue(state.fillAlpha);
+            buildPath(ctx, savedSegments);
+            ctx.fillStyle = cssColor(state.fill);
+            ctx.fill(evenodd ? 'evenodd' : 'nonzero');
+            ctx.restore();
+          }
+          if (localStrokeShading) {
+            await paintShadedPathOn(
+              ctx,
+              base,
+              savedSegments,
+              false,
+              'stroke',
+              localStrokeShading,
+              matrix,
+              state,
+            );
+          } else {
+            ctx.save();
+            setTransform(ctx, matrix);
+            ctx.globalCompositeOperation = blendModeName(state.blendMode);
+            ctx.globalAlpha = alphaValue(state.strokeAlpha);
+            buildPath(ctx, savedSegments);
+            ctx.strokeStyle = cssColor(state.stroke);
+            ctx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+            ctx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
+            ctx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
+            ctx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
+            ctx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
+            ctx.lineDashOffset = Number(state.dashPhase) || 0;
+            ctx.stroke();
+            ctx.restore();
+          }
           localSegments = [];
           break;
         }
@@ -2194,12 +2328,28 @@ export function createPsPageRenderer({
         case 20:
           ctx.save();
           localSaveDepth += 1;
+          localShadingStack.push({
+            fillShading: localFillShading,
+            strokeShading: localStrokeShading,
+          });
           break;
         case 21:
           if (localSaveDepth > 0) {
             ctx.restore();
             localSaveDepth -= 1;
+            const savedShading = localShadingStack.pop();
+            localFillShading = savedShading ? savedShading.fillShading : null;
+            localStrokeShading = savedShading ? savedShading.strokeShading : null;
           }
+          break;
+        case 34:
+          await paintShadingOn(ctx, base, command);
+          break;
+        case 35:
+          localFillShading = resolveShadingSelection(command, localFillShading);
+          break;
+        case 36:
+          localStrokeShading = resolveShadingSelection(command, localStrokeShading);
           break;
         case 12:
         case 37: {

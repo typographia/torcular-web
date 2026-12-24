@@ -72,6 +72,18 @@ function createFakeTarget(width = 100, height = 100, log = []) {
       clip += 1;
       log.push({ call: 'clip', rule, clip });
     },
+    createLinearGradient(...args) {
+      const gradient = {
+        kind: 'linear',
+        args,
+        stops: [],
+        addColorStop(offset, color) {
+          this.stops.push([offset, color]);
+        },
+      };
+      log.push({ call: 'createLinearGradient', args, gradient });
+      return gradient;
+    },
     fill(rule) {
       log.push({
         call: 'fill',
@@ -559,4 +571,55 @@ test('tiling pattern cells replay combined fill and stroke commands', async () =
   assert.equal(paints[0].fillStyle, 'rgb(0, 0, 255)');
   assert.equal(paints[1].strokeStyle, 'rgb(0, 0, 0)');
   assert.deepEqual(paints[0].transform, paints[1].transform);
+});
+
+
+test('tiling pattern cells paint shaded fills', async () => {
+  const log = [];
+  const { canvas } = createFakeTarget(100, 100, log);
+  const { createTileCanvas, surfaces } = createTileFactory();
+  const shading = {
+    id: 5,
+    kind: 'axial',
+    start: [0, 0],
+    end: [100, 0],
+    matrix: [1, 0, 0, 1, 0, 0],
+    stops: [
+      [0, 0, 0, 0, 1],
+      [1, 1, 1, 1, 1],
+    ],
+    extend: [true, true],
+    background: null,
+    bbox: null,
+  };
+  const spec = coloredPatternSpec({
+    commands: [
+      { opcode: 35, args: [5, 1, 0, 0, 1, 0, 0, 1], state: null },
+      { opcode: 4, args: [0, 0, 10, 10, 0, 0, 0, 0], state: null },
+      { opcode: 6, args: [0, 0, 0, 0, 0, 0, 0, 0], state: tileStyle() },
+    ],
+  });
+  const renderer = createPsPageRenderer({
+    canvas,
+    vm: {
+      patternInfo: (id) => (id === 7 ? spec : null),
+      shadingInfo: (id) => (id === 5 ? shading : null),
+    },
+    dpi: 72,
+    createTileCanvas,
+  });
+  const state = baseState();
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 38, args: [7, 1, 0, 0, 1, 0, 0, 1], state },
+    { opcode: 4, args: [0, 0, 10, 10], state },
+    { opcode: 6, args: [], state },
+  ]);
+  const gradient = surfaces[0].log.find((entry) => entry.call === 'createLinearGradient');
+  assert.ok(gradient, 'tile cell shaded fill creates a gradient');
+  assert.deepEqual(gradient.args, [0, 0, 100, 0]);
+  const fills = surfaces[0].log.filter((entry) => entry.call === 'fill');
+  assert.ok(fills.length >= 1);
+  assert.equal(fills[0].fillStyle, gradient.gradient);
+  assert.equal(renderer.stats().skippedShadings, 0);
 });
