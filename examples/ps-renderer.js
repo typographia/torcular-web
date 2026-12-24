@@ -37,9 +37,11 @@
 //     and shaping are not resolved; the glyph face is the host's choice.
 //     `fontResolver(fontId)` can supply a CSS family (or
 //     `{family, weight, style}`).
-//   - Soft masks and tiling patterns remain unsupported; axial/radial
-//     shading fills, strokes and `sh` paint with Canvas gradients.  Blend
-//     modes are mapped from the numeric `state.blendMode` register to Canvas
+//   - Soft masks and tiling patterns remain unsupported.  Axial/radial
+//     shading fills, strokes and `sh` paint with Canvas gradients; sampled and
+//     mesh shadings (`kind: "raster"`) paint their cached RGBA texture through
+//     the pattern matrix, bbox/domain clip and background.  Blend modes are
+//     mapped from the numeric `state.blendMode` register to Canvas
 //     compositing; text clip modes (4..7) use a conservative glyph box because
 //     Canvas2D has no glyph-outline path API.
 //   - Raw and DCT/JPX images decode here; CCITT/JBIG2 payloads need a host
@@ -105,10 +107,67 @@ function cssRgba(color) {
   return `rgba(${channel(r)}, ${channel(g)}, ${channel(b)}, ${alpha})`;
 }
 
+function normalizeShadingPixels(value, expected) {
+  let pixels = null;
+  if (value instanceof Uint8ClampedArray) {
+    pixels = value;
+  } else if (ArrayBuffer.isView(value)) {
+    pixels = new Uint8ClampedArray(value.buffer, value.byteOffset, value.byteLength);
+  } else if (Array.isArray(value)) {
+    pixels = Uint8ClampedArray.from(value);
+  }
+  if (!pixels || pixels.length < expected) return null;
+  return pixels.length === expected ? pixels : pixels.slice(0, expected);
+}
+
 function normalizeShadingSpec(raw, id) {
   if (!raw || typeof raw !== 'object') return null;
-  const kind = raw.kind === 'radial' ? 'radial' : raw.kind === 'axial' ? 'axial' : null;
+  let kind = null;
+  if (raw.kind === 'radial') kind = 'radial';
+  else if (raw.kind === 'axial') kind = 'axial';
+  else if (
+    raw.kind === 'raster' ||
+    raw.kind === 'sampled' ||
+    raw.kind === 'mesh' ||
+    raw.kind === 'image'
+  ) {
+    kind = 'raster';
+  }
   if (!kind) return null;
+  const matrix = normalizeMatrix(raw.matrix) || IDENTITY.slice();
+  const extendRaw = Array.isArray(raw.extend) ? raw.extend : [false, false];
+  const extend = [Boolean(extendRaw[0]), Boolean(extendRaw[1])];
+  const background = normalizeColor(raw.background);
+  const bboxRaw = Array.isArray(raw.bbox) && raw.bbox.length === 4 ? raw.bbox.map(Number) : null;
+  const bbox = bboxRaw && bboxRaw.every(Number.isFinite) ? bboxRaw : null;
+  if (kind === 'raster') {
+    const width = Number(raw.width);
+    const height = Number(raw.height);
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+      return null;
+    }
+    if (width * height > 1048576) return null;
+    const boundsRaw =
+      Array.isArray(raw.bounds) && raw.bounds.length === 4 ? raw.bounds.map(Number) : null;
+    if (!boundsRaw || !boundsRaw.every(Number.isFinite)) return null;
+    const [x0, y0, x1, y1] = boundsRaw;
+    if (!(Math.abs(x1 - x0) > 0) || !(Math.abs(y1 - y0) > 0)) return null;
+    const pixels = normalizeShadingPixels(raw.pixels, width * height * 4);
+    if (!pixels) return null;
+    return {
+      id: Number(raw.id ?? id),
+      kind,
+      matrix,
+      extend,
+      background,
+      bbox,
+      width,
+      height,
+      bounds: [x0, y0, x1, y1],
+      bottomUp: Boolean(raw.bottomUp),
+      pixels,
+    };
+  }
   const coords = Array.isArray(raw.coords) ? raw.coords.map(Number) : [];
   let start = Array.isArray(raw.start) ? raw.start.slice(0, 2).map(Number) : null;
   let end = Array.isArray(raw.end) ? raw.end.slice(0, 2).map(Number) : null;
@@ -161,15 +220,10 @@ function normalizeShadingSpec(raw, id) {
   }
   if (stops.length === 0) return null;
   stops.sort((left, right) => left[0] - right[0]);
-  const extendRaw = Array.isArray(raw.extend) ? raw.extend : [false, false];
-  const extend = [Boolean(extendRaw[0]), Boolean(extendRaw[1])];
-  const background = normalizeColor(raw.background);
-  const bboxRaw = Array.isArray(raw.bbox) && raw.bbox.length === 4 ? raw.bbox.map(Number) : null;
-  const bbox = bboxRaw && bboxRaw.every(Number.isFinite) ? bboxRaw : null;
   return {
     id: Number(raw.id ?? id),
     kind,
-    matrix: normalizeMatrix(raw.matrix) || IDENTITY.slice(),
+    matrix,
     start,
     end,
     startRadius,
@@ -324,9 +378,59 @@ function applyShadingClip(target, full, spec) {
   applyShadingBBoxClip(target, full, spec);
   if (spec.kind === 'axial') {
     applyAxialDomainClip(target, full, spec);
-  } else {
+  } else if (spec.kind === 'radial') {
     applyRadialDomainClip(target, full, spec);
   }
+}
+
+function rasterTransform(full, spec) {
+  const [x0, y0, x1, y1] = spec.bounds;
+  const width = x1 - x0;
+  const height = y1 - y0;
+  if (!(Math.abs(width) > 0) || !(Math.abs(height) > 0)) return null;
+  const local = spec.bottomUp
+    ? [width, 0, 0, height, x0, y0]
+    : [width, 0, 0, -height, x0, y1];
+  return multiplyMatrix(full, local);
+}
+
+function paintRasterImage(target, full, spec, bitmap) {
+  const transform = rasterTransform(full, spec);
+  if (!transform) return false;
+  setTransform(target, transform);
+  target.drawImage(bitmap, 0, 0, 1, 1);
+  return true;
+}
+
+function paintRasterStroke(target, matrix, toUser, spec, bitmap) {
+  if (typeof target.createPattern !== 'function') return false;
+  const [x0, y0, x1, y1] = spec.bounds;
+  const width = x1 - x0;
+  const height = y1 - y0;
+  if (!(Math.abs(width) > 0) || !(Math.abs(height) > 0)) return false;
+  const pixelMatrix = spec.bottomUp
+    ? [width / spec.width, 0, 0, height / spec.height, x0, y0]
+    : [width / spec.width, 0, 0, -height / spec.height, x0, y1];
+  const patternMatrix = multiplyMatrix(toUser, pixelMatrix);
+  let pattern = null;
+  try {
+    pattern = target.createPattern(bitmap, 'no-repeat');
+    if (!pattern || typeof pattern.setTransform !== 'function') return false;
+    pattern.setTransform({
+      a: patternMatrix[0],
+      b: patternMatrix[1],
+      c: patternMatrix[2],
+      d: patternMatrix[3],
+      e: patternMatrix[4],
+      f: patternMatrix[5],
+    });
+  } catch {
+    return false;
+  }
+  setTransform(target, matrix);
+  target.strokeStyle = pattern;
+  target.stroke();
+  return true;
 }
 
 // Numeric `HostRegister::BlendMode` order matches torcular-display::BlendMode.
@@ -628,6 +732,7 @@ export function createPsPageRenderer({
   if (!target) throw new TypeError('createPsPageRenderer needs a 2D context');
   const base = baseMatrix({ width, height, dpi, geometry });
   const images = new Map();
+  const shadingBitmaps = new Map();
   const fontInfos = new Map();
   const shadings = new Map();
   const shadingStateStack = [];
@@ -685,6 +790,19 @@ export function createPsPageRenderer({
     return spec;
   };
 
+  const shadingBitmapFor = async (id, spec) => {
+    if (!spec || spec.kind !== 'raster') return null;
+    if (shadingBitmaps.has(id)) return shadingBitmaps.get(id);
+    let bitmap = null;
+    try {
+      bitmap = await bitmapFromRgba(spec.pixels, spec.width, spec.height);
+    } catch {
+      bitmap = null;
+    }
+    shadingBitmaps.set(id, bitmap);
+    return bitmap;
+  };
+
   const resolveShadingSelection = (command, previous) => {
     const args = command.args || [];
     const id = Number(args[0]) | 0;
@@ -709,7 +827,7 @@ export function createPsPageRenderer({
     };
   };
 
-  const paintShadingCommand = (command) => {
+  const paintShadingCommand = async (command) => {
     const args = command.args || [];
     const id = Number(args[0]) | 0;
     const spec = shadingSpecFor(id);
@@ -721,10 +839,29 @@ export function createPsPageRenderer({
     const shadingMatrix = multiplyMatrix(commandMatrix, spec.matrix);
     const state = command.state || {};
     const full = multiplyMatrix(base, shadingMatrix);
+    const flags = Number(args[7]) || 0;
+    if (spec.kind === 'raster') {
+      const bitmap = await shadingBitmapFor(id, spec);
+      if (!bitmap) {
+        skippedShadings += 1;
+        return;
+      }
+      target.save();
+      target.globalCompositeOperation = blendModeName(state.blendMode);
+      target.globalAlpha = alphaValue(state.fillAlpha);
+      if ((flags & 1) !== 0 && spec.background) {
+        target.setTransform(full[0], full[1], full[2], full[3], full[4], full[5]);
+        target.fillStyle = cssRgba(spec.background);
+        target.fillRect(-1e7, -1e7, 2e7, 2e7);
+      }
+      if (spec.bbox) applyShadingBBoxClip(target, full, spec);
+      if (!paintRasterImage(target, full, spec, bitmap)) skippedShadings += 1;
+      target.restore();
+      return;
+    }
     target.save();
     target.globalCompositeOperation = blendModeName(state.blendMode);
     target.globalAlpha = alphaValue(state.fillAlpha);
-    const flags = Number(args[7]) || 0;
     if ((flags & 1) !== 0 && spec.background) {
       target.setTransform(full[0], full[1], full[2], full[3], full[4], full[5]);
       target.fillStyle = cssRgba(spec.background);
@@ -745,13 +882,22 @@ export function createPsPageRenderer({
     target.restore();
   };
 
-  const paintShadedPath = (evenodd, mode, selection, matrix, state) => {
+  const paintShadedPath = async (evenodd, mode, selection, matrix, state) => {
     const { spec, matrix: shadingMatrix, background } = selection;
     if (!spec) {
       return true;
     }
     const full = multiplyMatrix(base, shadingMatrix);
     const rule = evenodd ? 'evenodd' : 'nonzero';
+    const raster = spec.kind === 'raster';
+    let bitmap = null;
+    if (raster) {
+      bitmap = await shadingBitmapFor(spec.id, spec);
+      if (!bitmap) {
+        skippedShadings += 1;
+        return true;
+      }
+    }
     target.save();
     target.globalCompositeOperation = blendModeName(state.blendMode);
     if (mode === 'fill') {
@@ -771,6 +917,17 @@ export function createPsPageRenderer({
           target.fillStyle = cssRgba(spec.background);
           target.fill(rule);
         }
+      }
+      if (raster) {
+        target.save();
+        if (spec.bbox) applyShadingBBoxClip(target, full, spec);
+        setTransform(target, matrix);
+        buildPath(target, segments);
+        target.clip(rule);
+        if (!paintRasterImage(target, full, spec, bitmap)) skippedShadings += 1;
+        target.restore();
+        target.restore();
+        return true;
       }
       if (spec.bbox || !spec.extend[0] || !spec.extend[1]) {
         target.save();
@@ -816,16 +973,24 @@ export function createPsPageRenderer({
     const toUser = inverseCtm
       ? multiplyMatrix(inverseCtm, shadingMatrix)
       : shadingMatrix;
+    if (background && spec.background) {
+      target.strokeStyle = cssRgba(spec.background);
+      target.stroke();
+    }
+    if (raster) {
+      target.save();
+      if (spec.bbox) applyShadingBBoxClip(target, full, spec);
+      if (!paintRasterStroke(target, matrix, toUser, spec, bitmap)) skippedShadings += 1;
+      target.restore();
+      target.restore();
+      return true;
+    }
     const geometry = shadingGeometryInTransform(spec, toUser);
     const gradient = createShadingGradient(target, spec, geometry);
     if (!gradient) {
       skippedShadings += 1;
       target.restore();
       return true;
-    }
-    if (background && spec.background) {
-      target.strokeStyle = cssRgba(spec.background);
-      target.stroke();
     }
     target.strokeStyle = gradient;
     target.stroke();
@@ -874,12 +1039,12 @@ export function createPsPageRenderer({
     pendingTextClips.length = 0;
   };
 
-  const paintPath = (command, evenodd, mode) => {
+  const paintPath = async (command, evenodd, mode) => {
     const state = command.state || {};
     const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
     const selection = mode === 'fill' ? fillShading : strokeShading;
     if (selection) {
-      if (paintShadedPath(evenodd, mode, selection, matrix, state)) {
+      if (await paintShadedPath(evenodd, mode, selection, matrix, state)) {
         segments = [];
         return;
       }
@@ -1018,13 +1183,13 @@ export function createPsPageRenderer({
           segments = [];
           break;
         case 6:
-          paintPath(command, false, 'fill');
+          await paintPath(command, false, 'fill');
           break;
         case 7:
-          paintPath(command, true, 'fill');
+          await paintPath(command, true, 'fill');
           break;
         case 8:
-          paintPath(command, false, 'stroke');
+          await paintPath(command, false, 'stroke');
           break;
         case 9:
           clipPath(command, false);
@@ -1062,7 +1227,7 @@ export function createPsPageRenderer({
           strokeShading = null;
           break;
         case 34:
-          paintShadingCommand(command);
+          await paintShadingCommand(command);
           break;
         case 35:
           fillShading = resolveShadingSelection(command, fillShading);
@@ -1089,6 +1254,7 @@ export function createPsPageRenderer({
     pendingTextClips.length = 0;
     fontInfos.clear();
     shadings.clear();
+    shadingBitmaps.clear();
     shadingStateStack.length = 0;
     fillShading = null;
     strokeShading = null;

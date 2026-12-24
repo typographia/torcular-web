@@ -439,6 +439,28 @@ fn shading_js(id: u32, shading: &VmShading) -> JsValue {
                 .into(),
             );
         }
+        VmShadingKind::Raster {
+            width,
+            height,
+            bottom_up,
+            bounds,
+            pixels,
+        } => {
+            set_property(&object, "kind", JsValue::from_str("raster"));
+            set_property(&object, "width", JsValue::from_f64(f64::from(*width)));
+            set_property(&object, "height", JsValue::from_f64(f64::from(*height)));
+            set_property(&object, "bottomUp", JsValue::from_bool(*bottom_up));
+            set_property(
+                &object,
+                "bounds",
+                number_array(&bounds.map(f64::from)).into(),
+            );
+            set_property(
+                &object,
+                "pixels",
+                js_sys::Uint8Array::from(pixels.as_slice()).into(),
+            );
+        }
     }
     let stops = js_sys::Array::new_with_length(shading.stops.len() as u32);
     for (index, (offset, color)) in shading.stops.iter().enumerate() {
@@ -637,7 +659,7 @@ impl TorcularPsVm {
         span_js(self.vm.source_span(proc, pc))
     }
 
-    /// Encodes a self-contained `PSVC` v9 checkpoint for the unit host.
+    /// Encodes a self-contained `PSVC` v10 checkpoint for the unit host.
     pub fn checkpoint(&self) -> Result<Vec<u8>, JsValue> {
         self.vm.checkpoint().encode().map_err(error_js)
     }
@@ -1012,7 +1034,7 @@ impl TorcularPsVm {
         shading_js(id, shading)
     }
 
-    /// Encodes a compact `PSPS` v6 page snapshot.  The program IR is kept by
+    /// Encodes a compact `PSPS` v7 page snapshot.  The program IR is kept by
     /// this VM and replaced by its 32-byte digest in the payload, so a page
     /// jump snapshot stays small regardless of program size.
     #[wasm_bindgen(js_name = pageSnapshot)]
@@ -1037,7 +1059,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes a self-contained `PSPC` v9 page content (program IR + context
+    /// Encodes a self-contained `PSPC` v10 page content (program IR + context
     /// + compact VM snapshot).  Unlike `pageSnapshot`, this can be restored
     /// without separately retaining the program IR.
     #[wasm_bindgen(js_name = pageContent)]
@@ -1047,7 +1069,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes minimal `PSPC` v9 page content: page program IR + context
+    /// Encodes minimal `PSPC` v10 page content: page program IR + context
     /// registers only (no VM stacks/dicts/save snapshot).  Use this when the
     /// page PS is self-contained and starts from a fresh VM.
     #[wasm_bindgen(js_name = pageProgramContent)]
@@ -1057,7 +1079,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Restores a self-contained `PSPC` v9 page content, replacing the loaded
+    /// Restores a self-contained `PSPC` v10 page content, replacing the loaded
     /// program and VM state.  Debug counters and breakpoints are reset.
     #[wasm_bindgen(js_name = restorePageContent)]
     pub fn restore_page_content(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
