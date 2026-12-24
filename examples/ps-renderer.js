@@ -1686,6 +1686,37 @@ export function createPsPageRenderer({
           localSegments = [];
           break;
         }
+        case 42:
+        case 43: {
+          if (!state) break;
+          const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
+          const savedSegments = localSegments.slice();
+          const evenodd = command.opcode === 43;
+          tileCtx.save();
+          setTransform(tileCtx, matrix);
+          tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
+          tileCtx.globalAlpha = alphaValue(state.fillAlpha);
+          buildPath(tileCtx, savedSegments);
+          tileCtx.fillStyle = tintCss || cssColor(state.fill);
+          tileCtx.fill(evenodd ? 'evenodd' : 'nonzero');
+          tileCtx.restore();
+          tileCtx.save();
+          setTransform(tileCtx, matrix);
+          tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
+          tileCtx.globalAlpha = alphaValue(state.strokeAlpha);
+          buildPath(tileCtx, savedSegments);
+          tileCtx.strokeStyle = tintCss || cssColor(state.stroke);
+          tileCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+          tileCtx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
+          tileCtx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
+          tileCtx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
+          tileCtx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
+          tileCtx.lineDashOffset = Number(state.dashPhase) || 0;
+          tileCtx.stroke();
+          tileCtx.restore();
+          localSegments = [];
+          break;
+        }
         case 9:
         case 19: {
           if (!state) break;
@@ -2108,6 +2139,37 @@ export function createPsPageRenderer({
           ctx.globalCompositeOperation = blendModeName(state.blendMode);
           ctx.globalAlpha = alphaValue(state.strokeAlpha);
           buildPath(ctx, localSegments);
+          ctx.strokeStyle = cssColor(state.stroke);
+          ctx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+          ctx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
+          ctx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
+          ctx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
+          ctx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
+          ctx.lineDashOffset = Number(state.dashPhase) || 0;
+          ctx.stroke();
+          ctx.restore();
+          localSegments = [];
+          break;
+        }
+        case 42:
+        case 43: {
+          if (!state) break;
+          const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+          const savedSegments = localSegments.slice();
+          const evenodd = command.opcode === 43;
+          ctx.save();
+          setTransform(ctx, matrix);
+          ctx.globalCompositeOperation = blendModeName(state.blendMode);
+          ctx.globalAlpha = alphaValue(state.fillAlpha);
+          buildPath(ctx, savedSegments);
+          ctx.fillStyle = cssColor(state.fill);
+          ctx.fill(evenodd ? 'evenodd' : 'nonzero');
+          ctx.restore();
+          ctx.save();
+          setTransform(ctx, matrix);
+          ctx.globalCompositeOperation = blendModeName(state.blendMode);
+          ctx.globalAlpha = alphaValue(state.strokeAlpha);
+          buildPath(ctx, savedSegments);
           ctx.strokeStyle = cssColor(state.stroke);
           ctx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
           ctx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;

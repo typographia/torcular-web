@@ -525,3 +525,38 @@ test('pattern matrix composition honours anchored command matrix and spec matrix
     );
   }
 });
+
+test('tiling pattern cells replay combined fill and stroke commands', async () => {
+  const log = [];
+  const { canvas } = createFakeTarget(100, 100, log);
+  const { createTileCanvas, surfaces } = createTileFactory();
+  const spec = coloredPatternSpec({
+    commands: [
+      { opcode: 4, args: [0, 0, 10, 10, 0, 0, 0, 0], state: null },
+      { opcode: 42, args: [0, 0, 0, 0, 0, 0, 0, 0], state: tileStyle() },
+    ],
+  });
+  const renderer = createPsPageRenderer({
+    canvas,
+    vm: { patternInfo: (id) => (id === 7 ? spec : null) },
+    dpi: 72,
+    createTileCanvas,
+  });
+  const state = baseState();
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 38, args: [7, 1, 0, 0, 1, 0, 0, 1], state },
+    { opcode: 4, args: [0, 0, 10, 10], state },
+    { opcode: 6, args: [], state },
+  ]);
+  const paints = surfaces[0].log.filter(
+    (entry) => entry.call === 'fill' || entry.call === 'stroke',
+  );
+  assert.deepEqual(
+    paints.map((entry) => entry.call),
+    ['fill', 'stroke'],
+  );
+  assert.equal(paints[0].fillStyle, 'rgb(0, 0, 255)');
+  assert.equal(paints[1].strokeStyle, 'rgb(0, 0, 0)');
+  assert.deepEqual(paints[0].transform, paints[1].transform);
+});

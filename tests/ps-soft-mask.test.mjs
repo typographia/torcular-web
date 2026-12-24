@@ -401,3 +401,43 @@ test('fill_stroke paints both fill and stroke from the same path', async () => {
   assert.equal(paints[1].strokeStyle, 'rgb(0, 0, 0)');
   assert.deepEqual(paints[0].transform, paints[1].transform);
 });
+
+test('soft mask groups replay combined fill and stroke commands', async () => {
+  const target = createFakeTarget(100, 100);
+  const factory = createSurfaceFactory();
+  const spec = {
+    id: 11,
+    bbox: [0, 0, 100, 100],
+    luminosity: false,
+    backdrop: null,
+    transfer: null,
+    commands: [
+      { opcode: 4, args: [0, 0, 100, 100, 0, 0, 0, 0], state: null },
+      { opcode: 42, args: [0, 0, 0, 0, 0, 0, 0, 0], state: maskStyle() },
+    ],
+  };
+  const renderer = createPsPageRenderer({
+    canvas: target.canvas,
+    vm: { softMaskInfo: (id) => (id === 11 ? spec : null) },
+    dpi: 72,
+    createTileCanvas: factory.createTileCanvas,
+  });
+  const state = paintState();
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 40, args: [11, 0, 0, 0, 0, 0, 0, 0], state },
+    { opcode: 4, args: [0, 0, 100, 100, 0, 0, 0, 0], state },
+    { opcode: 6, args: [], state },
+  ]);
+  const maskSurface = factory.surfaces[0];
+  const paints = maskSurface.log.filter(
+    (entry) => entry.call === 'fill' || entry.call === 'stroke',
+  );
+  assert.deepEqual(
+    paints.map((entry) => entry.call),
+    ['fill', 'stroke'],
+  );
+  assert.equal(paints[0].fillStyle, 'rgb(0, 0, 255)');
+  assert.equal(paints[1].strokeStyle, 'rgb(0, 0, 0)');
+  assert.deepEqual(paints[0].transform, paints[1].transform);
+});
