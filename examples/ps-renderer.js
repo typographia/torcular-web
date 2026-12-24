@@ -1014,6 +1014,8 @@ export function createPsPageRenderer({
 } = {}) {
   let target = ctx || canvas?.getContext('2d');
   if (!target) throw new TypeError('createPsPageRenderer needs a 2D context');
+  const pageTarget = target;
+  const groupStack = [];
   const base = baseMatrix({ width, height, dpi, geometry });
   const images = new Map();
   const imageInfos = new Map();
@@ -2997,6 +2999,91 @@ export function createPsPageRenderer({
           });
           break;
         }
+        case 44: {
+          const args = command.args || [];
+          const flags = Number(args[0]) || 0;
+          const isolated = (flags & 1) !== 0;
+          const gray = isolated && (flags & 2) !== 0;
+          const style = command.state || {};
+          const layer = acquireLayerIn(pageMaskScope);
+          const layerCtx = layer ? layer.getContext('2d') : null;
+          const selection = activeSoftMask;
+          if (!layer || !layerCtx) {
+            groupStack.push({
+              passThrough: true,
+              selection,
+              style,
+              gray: false,
+            });
+            break;
+          }
+          groupStack.push({
+            passThrough: false,
+            parentTarget: target,
+            layer,
+            layerCtx,
+            style,
+            isolated,
+            gray,
+            selection,
+          });
+          target = layerCtx;
+          activeSoftMask = null;
+          break;
+        }
+        case 45: {
+          const frame = groupStack.pop();
+          if (!frame) break;
+          if (frame.passThrough) {
+            activeSoftMask = frame.selection;
+            break;
+          }
+          target = frame.parentTarget;
+          activeSoftMask = frame.selection;
+          const layer = frame.layer;
+          const layerCtx = frame.layerCtx;
+          if (frame.gray) {
+            if (
+              typeof layerCtx.getImageData === 'function' &&
+              typeof layerCtx.putImageData === 'function'
+            ) {
+              const image = layerCtx.getImageData(0, 0, width, height);
+              const data = image.data;
+              for (let index = 0; index < data.length; index += 4) {
+                const luma = Math.round(
+                  0.2126 * data[index] +
+                    0.7152 * data[index + 1] +
+                    0.0722 * data[index + 2],
+                );
+                data[index] = luma;
+                data[index + 1] = luma;
+                data[index + 2] = luma;
+              }
+              layerCtx.putImageData(image, 0, 0);
+            }
+          }
+          if (frame.selection && frame.selection.spec) {
+            const mask = await maskSurfaceFor(frame.selection, pageMaskScope);
+            if (mask) {
+              layerCtx.save();
+              layerCtx.setTransform(1, 0, 0, 1, 0, 0);
+              layerCtx.globalAlpha = 1;
+              layerCtx.globalCompositeOperation = 'destination-in';
+              layerCtx.drawImage(mask, 0, 0);
+              layerCtx.restore();
+            } else {
+              skippedSoftMasks += 1;
+            }
+          }
+          target.save();
+          target.setTransform(1, 0, 0, 1, 0, 0);
+          target.globalCompositeOperation = blendModeName(frame.style.blendMode);
+          target.globalAlpha = alphaValue(frame.style.fillAlpha);
+          target.drawImage(layer, 0, 0);
+          target.restore();
+          if (pageMaskScope.layers.length < 4) pageMaskScope.layers.push(layer);
+          break;
+        }
         default:
           // Opcodes 22..33 are the colour/line/text-state command bridge;
           // every host command already carries the register snapshot in
@@ -3024,6 +3111,8 @@ export function createPsPageRenderer({
     layerSurfaces.length = 0;
     maskBitmaps.clear();
     shadingStateStack.length = 0;
+    groupStack.length = 0;
+    target = pageTarget;
     fillShading = null;
     strokeShading = null;
     fillPattern = null;

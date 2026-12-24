@@ -623,3 +623,65 @@ test('soft mask groups mask marks with nested soft masks', async () => {
   );
   assert.equal(renderer.stats().skippedSoftMasks, 0);
 });
+
+test('transparency groups composite once with the invocation alpha and blend', async () => {
+  const target = createFakeTarget(100, 100);
+  const factory = createSurfaceFactory();
+  const renderer = createPsPageRenderer({
+    canvas: target.canvas,
+    dpi: 72,
+    createTileCanvas: factory.createTileCanvas,
+  });
+  const outerState = { ...paintState(), fillAlpha: 0.5, blendMode: 1 };
+  const innerState = paintState();
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 20, args: [], state: outerState },
+    { opcode: 44, args: [1, 0, 0, 0, 0, 0, 0, 0], state: outerState },
+    { opcode: 4, args: [0, 0, 100, 100, 0, 0, 0, 0], state: innerState },
+    { opcode: 6, args: [0, 0, 0, 0, 0, 0, 0, 0], state: innerState },
+    { opcode: 45, args: [], state: outerState },
+    { opcode: 21, args: [], state: outerState },
+  ]);
+  assert.equal(factory.surfaces.length, 1, 'one group layer surface');
+  const layer = factory.surfaces[0];
+  const innerFills = layer.log.filter((entry) => entry.call === 'fill');
+  assert.equal(innerFills.length, 1);
+  assert.equal(innerFills[0].alpha, 1, 'group content resets to alpha 1');
+  const composite = target.log.find(
+    (entry) => entry.call === 'drawImage' && entry.image === layer,
+  );
+  assert.ok(composite, 'group layer composites onto the parent target');
+  assert.equal(composite.alpha, 0.5);
+  assert.equal(composite.composite, 'multiply');
+});
+
+test('isolated gray groups gray the buffer before compositing', async () => {
+  const target = createFakeTarget(100, 100);
+  const factory = createSurfaceFactory();
+  const renderer = createPsPageRenderer({
+    canvas: target.canvas,
+    dpi: 72,
+    createTileCanvas: factory.createTileCanvas,
+  });
+  const state = paintState();
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 44, args: [3, 0, 0, 0, 0, 0, 0, 0], state },
+    { opcode: 4, args: [0, 0, 100, 100, 0, 0, 0, 0], state },
+    { opcode: 6, args: [0, 0, 0, 0, 0, 0, 0, 0], state },
+    { opcode: 45, args: [], state },
+  ]);
+  assert.equal(factory.surfaces.length, 1);
+  const pixels = factory.surfaces[0].target.pixels();
+  const expected = Math.round(0.2126 * 255);
+  assert.equal(pixels[0], expected);
+  assert.equal(pixels[1], expected);
+  assert.equal(pixels[2], expected);
+  assert.equal(pixels[3], 255);
+  assert.ok(
+    target.log.some(
+      (entry) => entry.call === 'drawImage' && entry.image === factory.surfaces[0],
+    ),
+  );
+});
