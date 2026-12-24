@@ -529,7 +529,7 @@ impl TorcularPsVm {
         span_js(self.vm.source_span(proc, pc))
     }
 
-    /// Encodes a self-contained `PSVC` v6 checkpoint for the unit host.
+    /// Encodes a self-contained `PSVC` v7 checkpoint for the unit host.
     pub fn checkpoint(&self) -> Result<Vec<u8>, JsValue> {
         self.vm.checkpoint().encode().map_err(error_js)
     }
@@ -608,11 +608,25 @@ impl TorcularPsVm {
         self.vm.clear_host();
     }
 
-    /// Registers glyph advances for a numeric font id (simple 1-byte codes).
+    /// Registers glyph advances for a numeric font id.  `code_bytes` is an
+    /// optional fixed source-code width (1 for simple fonts, 2 for CID/two-
+    /// byte fonts); omitting it keeps the historical 1-byte behaviour.
     #[wasm_bindgen(js_name = defineFont)]
-    pub fn define_font(&mut self, id: u32, widths: &[f32], default_width: f32) {
-        self.vm
-            .define_font(id, FontMetrics::new(widths.to_vec(), default_width));
+    pub fn define_font(
+        &mut self,
+        id: u32,
+        widths: &[f32],
+        default_width: f32,
+        code_bytes: Option<u8>,
+    ) {
+        self.vm.define_font(
+            id,
+            FontMetrics::new_with_code_bytes(
+                widths.to_vec(),
+                default_width,
+                code_bytes.unwrap_or(1),
+            ),
+        );
     }
 
     #[wasm_bindgen(js_name = clearFonts)]
@@ -855,7 +869,7 @@ impl TorcularPsVm {
         object.into()
     }
 
-    /// Encodes a compact `PSPS` v3 page snapshot.  The program IR is kept by
+    /// Encodes a compact `PSPS` v4 page snapshot.  The program IR is kept by
     /// this VM and replaced by its 32-byte digest in the payload, so a page
     /// jump snapshot stays small regardless of program size.
     #[wasm_bindgen(js_name = pageSnapshot)]
@@ -880,7 +894,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes a self-contained `PSPC` v6 page content (program IR + context
+    /// Encodes a self-contained `PSPC` v7 page content (program IR + context
     /// + compact VM snapshot).  Unlike `pageSnapshot`, this can be restored
     /// without separately retaining the program IR.
     #[wasm_bindgen(js_name = pageContent)]
@@ -890,7 +904,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes minimal `PSPC` v6 page content: page program IR + context
+    /// Encodes minimal `PSPC` v7 page content: page program IR + context
     /// registers only (no VM stacks/dicts/save snapshot).  Use this when the
     /// page PS is self-contained and starts from a fresh VM.
     #[wasm_bindgen(js_name = pageProgramContent)]
@@ -900,7 +914,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Restores a self-contained `PSPC` v6 page content, replacing the loaded
+    /// Restores a self-contained `PSPC` v7 page content, replacing the loaded
     /// program and VM state.  Debug counters and breakpoints are reset.
     #[wasm_bindgen(js_name = restorePageContent)]
     pub fn restore_page_content(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
@@ -908,5 +922,23 @@ impl TorcularPsVm {
         content.restore_vm(&mut self.vm).map_err(error_js)?;
         self.program = Some(std::sync::Arc::clone(content.program()));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn define_font_code_length_is_backward_compatible() {
+        let mut vm = TorcularPsVm::new();
+        vm.define_font(1, &[0.1, 0.2], 0.3, None);
+        let metrics = vm.vm.font_metrics(1).expect("one-byte font");
+        assert_eq!(metrics.code_bytes(), 1);
+        vm.define_font(2, &[0.1, 0.2], 0.3, Some(2));
+        let metrics = vm.vm.font_metrics(2).expect("two-byte font");
+        assert_eq!(metrics.code_bytes(), 2);
+        vm.define_font(3, &[0.1, 0.2], 0.3, Some(9));
+        assert_eq!(vm.vm.font_metrics(3).unwrap().code_bytes(), 2);
     }
 }
