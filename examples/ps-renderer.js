@@ -29,10 +29,11 @@
 //     font id): shape 1 keeps WinAnsi/CP1252 simple-font bytes, shape 2 decodes
 //     fixed two-byte big-endian codes as UTF-16BE, and shapes 3/4 decode
 //     Shift-JIS/GBK mixed one/two-byte codes through TextDecoder.  Vertical
-//     fonts keep the VM's vertical-axis advances and paint upright glyphs with
-//     the default top-centre vertical origin.  ToUnicode/CID mappings are not
-//     available from the VM, so shape 2 uses its raw UTF-16BE identity, and
-//     embedded font programs, vertical glyph variants, per-glyph /W2 origins
+//     fonts arrive with the VM's vertical-axis advances and the per-glyph
+//     vertical-origin displacement already carried in the ShowText matrix, so
+//     the renderer paints the upright fallback glyph at that origin.  ToUnicode/
+//     CID mappings are not available from the VM, so shape 2 uses its raw
+//     UTF-16BE identity, and embedded font programs, vertical glyph variants
 //     and shaping are not resolved; the glyph face is the host's choice.
 //     `fontResolver(fontId)` can supply a CSS family (or
 //     `{family, weight, style}`).
@@ -496,27 +497,12 @@ export function createPsPageRenderer({
     const info = fontInfoFor(fontId);
     const glyph = decodeFontText(code, info);
     if (!glyph) return;
-    const vertical = Boolean(info?.vertical);
     const textMatrix = [args[1], args[2], args[3], args[4], args[5], args[6]];
     let matrix = multiplyMatrix(base, state.ctm || IDENTITY);
     matrix = multiplyMatrix(matrix, textMatrix);
     if (rise) matrix = multiplyMatrix(matrix, translateMatrix(0, rise));
     target.save();
     target.font = `${size}px ${familyFor(fontId)}`;
-    if (vertical) {
-      let width = size;
-      if (typeof target.measureText === 'function') {
-        try {
-          const measured = target.measureText(glyph);
-          if (measured && Number.isFinite(measured.width) && measured.width > 0) {
-            width = measured.width;
-          }
-        } catch {
-          // Keep the full-width fallback.
-        }
-      }
-      matrix = multiplyMatrix(matrix, translateMatrix(-width / 2, -0.88 * size));
-    }
     setTransform(target, matrix);
     target.textBaseline = 'alphabetic';
     target.globalCompositeOperation = blendModeName(state.blendMode);

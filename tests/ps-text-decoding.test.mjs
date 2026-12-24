@@ -219,8 +219,8 @@ test('font metadata failures fall back to simple one-byte decoding', async () =>
   assert.equal(texts[0][4], '12px sans-serif');
 });
 
-test('vertical font metadata preserves advances and shifts the glyph origin', async () => {
-  const { canvas, calls } = createFakeCanvas(100, 200, { measureWidth: () => 10 });
+test('vertical font metadata keeps the VM-provided glyph origin unshifted', async () => {
+  const { canvas, calls } = createFakeCanvas(100, 200);
   const vm = {
     fontInfo(id) {
       return id === 5
@@ -240,24 +240,16 @@ test('vertical font metadata preserves advances and shifts the glyph origin', as
   ]);
   const texts = calls.filter((call) => call[0] === 'fillText');
   assert.deepEqual(texts.map((call) => call[1]), ['A', 'B', 'C']);
-  const shift = translateMatrix(-5, -0.88 * 20);
-  const first = multiplyMatrix(
-    multiplyMatrix(base, [1, 0, 0, 1, 10, 100]),
-    shift,
-  );
-  const second = multiplyMatrix(
-    multiplyMatrix(base, [1, 0, 0, 1, 10, 80]),
-    shift,
-  );
-  const horizontal = multiplyMatrix(base, [1, 0, 0, 1, 10, 100]);
+  const first = multiplyMatrix(base, [1, 0, 0, 1, 10, 100]);
+  const second = multiplyMatrix(base, [1, 0, 0, 1, 10, 80]);
   assertMatrixClose(texts[0][9], first);
   assertMatrixClose(texts[1][9], second);
-  assertMatrixClose(texts[2][9], horizontal);
+  assertMatrixClose(texts[2][9], first);
   assert.equal(texts[0][5], 'alphabetic');
 });
 
-test('vertical text clip modes keep the shifted glyph matrix and render modes', async () => {
-  const { canvas, calls } = createFakeCanvas(100, 200, { measureWidth: () => 12 });
+test('vertical text clip modes keep the VM glyph matrix and render modes', async () => {
+  const { canvas, calls } = createFakeCanvas(100, 200);
   const vm = {
     fontInfo: () => ({ id: 5, codeBytes: 1, vertical: true }),
   };
@@ -276,14 +268,13 @@ test('vertical text clip modes keep the shifted glyph matrix and render modes', 
   assert.equal(calls.filter((call) => call[0] === 'clip').length, 1);
   const rects = calls.filter((call) => call[0] === 'rect');
   assert.equal(rects.length, 2);
-  const shift = translateMatrix(-6, -0.88 * 18);
   assertMatrixClose(
     rects[0][5],
-    multiplyMatrix(multiplyMatrix(base, [1, 0, 0, 1, 10, 100]), shift),
+    multiplyMatrix(base, [1, 0, 0, 1, 10, 100]),
   );
   assertMatrixClose(
     rects[1][5],
-    multiplyMatrix(multiplyMatrix(base, [1, 0, 0, 1, 10, 82]), shift),
+    multiplyMatrix(base, [1, 0, 0, 1, 10, 82]),
   );
 
   const fillState = baseState({ text: [5, 18, 4, 0, 0, 100, 0] });
