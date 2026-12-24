@@ -1633,10 +1633,17 @@ export function createPsPageRenderer({
           Math.min(255, Math.round(tint[1])),
         )}, ${Math.max(0, Math.min(255, Math.round(tint[2])))})`
       : null;
+    const stateWithTint = (state) => {
+      if (!tint) return state;
+      const color = [tint[0] / 255, tint[1] / 255, tint[2] / 255, 3, 0, 0, 0, 0];
+      return { ...state, fill: color, stroke: color };
+    };
     let localSegments = [];
     let localSaveDepth = 0;
     let localFillShading = null;
     let localStrokeShading = null;
+    let localFillPattern = null;
+    let localStrokePattern = null;
     const localShadingStack = [];
     const localTextClips = [];
     for (const command of spec.commands || []) {
@@ -1675,7 +1682,17 @@ export function createPsPageRenderer({
           if (!state) break;
           const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
           const evenodd = command.opcode === 7;
-          if (localFillShading) {
+          if (localFillPattern) {
+            await paintPatternFillOn(
+              tileCtx,
+              tileBase,
+              localSegments,
+              evenodd,
+              localFillPattern,
+              matrix,
+              stateWithTint(state),
+            );
+          } else if (localFillShading) {
             await paintShadedPathOn(
               tileCtx,
               tileBase,
@@ -1702,7 +1719,16 @@ export function createPsPageRenderer({
         case 8: {
           if (!state) break;
           const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
-          if (localStrokeShading) {
+          if (localStrokePattern) {
+            await paintPatternStrokeOn(
+              tileCtx,
+              tileBase,
+              localSegments,
+              localStrokePattern,
+              matrix,
+              stateWithTint(state),
+            );
+          } else if (localStrokeShading) {
             await paintShadedPathOn(
               tileCtx,
               tileBase,
@@ -1738,7 +1764,17 @@ export function createPsPageRenderer({
           const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
           const savedSegments = localSegments.slice();
           const evenodd = command.opcode === 43;
-          if (localFillShading) {
+          if (localFillPattern) {
+            await paintPatternFillOn(
+              tileCtx,
+              tileBase,
+              savedSegments,
+              evenodd,
+              localFillPattern,
+              matrix,
+              stateWithTint(state),
+            );
+          } else if (localFillShading) {
             await paintShadedPathOn(
               tileCtx,
               tileBase,
@@ -1759,7 +1795,16 @@ export function createPsPageRenderer({
             tileCtx.fill(evenodd ? 'evenodd' : 'nonzero');
             tileCtx.restore();
           }
-          if (localStrokeShading) {
+          if (localStrokePattern) {
+            await paintPatternStrokeOn(
+              tileCtx,
+              tileBase,
+              savedSegments,
+              localStrokePattern,
+              matrix,
+              stateWithTint(state),
+            );
+          } else if (localStrokeShading) {
             await paintShadedPathOn(
               tileCtx,
               tileBase,
@@ -1804,6 +1849,8 @@ export function createPsPageRenderer({
           localShadingStack.push({
             fillShading: localFillShading,
             strokeShading: localStrokeShading,
+            fillPattern: localFillPattern,
+            strokePattern: localStrokePattern,
           });
           break;
         case 21:
@@ -1813,6 +1860,8 @@ export function createPsPageRenderer({
             const savedShading = localShadingStack.pop();
             localFillShading = savedShading ? savedShading.fillShading : null;
             localStrokeShading = savedShading ? savedShading.strokeShading : null;
+            localFillPattern = savedShading ? savedShading.fillPattern : null;
+            localStrokePattern = savedShading ? savedShading.strokePattern : null;
           }
           break;
         case 34:
@@ -1823,6 +1872,14 @@ export function createPsPageRenderer({
           break;
         case 36:
           localStrokeShading = resolveShadingSelection(command, localStrokeShading);
+          break;
+        case 38:
+          localFillPattern = resolvePatternSelection(command);
+          localFillShading = null;
+          break;
+        case 39:
+          localStrokePattern = resolvePatternSelection(command);
+          localStrokeShading = null;
           break;
         case 12:
         case 37: {

@@ -662,3 +662,57 @@ test('tiling pattern cells apply text clipping modes to following marks', async 
     'clip persists after the glyph save/restore',
   );
 });
+
+test('tiling pattern cells can select a nested tiling pattern', async () => {
+  const log = [];
+  const { canvas } = createFakeTarget(100, 100, log);
+  const { createTileCanvas, surfaces } = createTileFactory();
+  const inner = {
+    id: 8,
+    matrix: [1, 0, 0, 1, 0, 0],
+    bbox: [0, 0, 5, 5],
+    xStep: 5,
+    yStep: 5,
+    colored: true,
+    commands: [
+      { opcode: 4, args: [0, 0, 5, 5, 0, 0, 0, 0], state: null },
+      { opcode: 6, args: [0, 0, 0, 0, 0, 0, 0, 0], state: tileStyle() },
+    ],
+  };
+  const outer = {
+    id: 7,
+    matrix: [1, 0, 0, 1, 0, 0],
+    bbox: [0, 0, 10, 10],
+    xStep: 10,
+    yStep: 10,
+    colored: true,
+    commands: [
+      { opcode: 38, args: [8, 1, 0, 0, 1, 0, 0, 1], state: null },
+      { opcode: 4, args: [0, 0, 10, 10, 0, 0, 0, 0], state: null },
+      { opcode: 6, args: [0, 0, 0, 0, 0, 0, 0, 0], state: tileStyle() },
+    ],
+  };
+  const renderer = createPsPageRenderer({
+    canvas,
+    vm: {
+      patternInfo: (id) => (id === 7 ? outer : id === 8 ? inner : null),
+    },
+    dpi: 72,
+    createTileCanvas,
+  });
+  const state = baseState();
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 38, args: [7, 1, 0, 0, 1, 0, 0, 1], state },
+    { opcode: 4, args: [0, 0, 10, 10], state },
+    { opcode: 6, args: [], state },
+  ]);
+  assert.ok(surfaces.length >= 2, 'nested and outer tile surfaces are allocated');
+  const nestedDraw = surfaces.some((surface) =>
+    surface.log.some(
+      (entry) => entry.call === 'drawImage' && entry.image && entry.image !== surface,
+    ),
+  );
+  assert.ok(nestedDraw, 'nested tile surface is drawn into the outer tile cell');
+  assert.equal(renderer.stats().skippedPatterns, 0);
+});
