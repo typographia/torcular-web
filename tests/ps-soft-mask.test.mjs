@@ -508,3 +508,58 @@ test('soft mask groups paint shaded fills', async () => {
   assert.ok(fills.length >= 1);
   assert.equal(fills[0].fillStyle, gradient.gradient);
 });
+
+test('soft mask groups paint tiling pattern fills', async () => {
+  const target = createFakeTarget(100, 100);
+  const factory = createSurfaceFactory();
+  const pattern = {
+    id: 7,
+    matrix: [1, 0, 0, 1, 0, 0],
+    bbox: [0, 0, 10, 10],
+    xStep: 10,
+    yStep: 10,
+    colored: true,
+    commands: [
+      { opcode: 4, args: [0, 0, 10, 10, 0, 0, 0, 0], state: null },
+      { opcode: 6, args: [0, 0, 0, 0, 0, 0, 0, 0], state: maskStyle() },
+    ],
+  };
+  const spec = {
+    id: 14,
+    bbox: [0, 0, 100, 100],
+    luminosity: false,
+    backdrop: null,
+    transfer: null,
+    commands: [
+      { opcode: 38, args: [7, 1, 0, 0, 1, 0, 0, 1], state: null },
+      { opcode: 4, args: [0, 0, 100, 100, 0, 0, 0, 0], state: null },
+      { opcode: 6, args: [0, 0, 0, 0, 0, 0, 0, 0], state: maskStyle() },
+    ],
+  };
+  const renderer = createPsPageRenderer({
+    canvas: target.canvas,
+    vm: {
+      softMaskInfo: (id) => (id === 14 ? spec : null),
+      patternInfo: (id) => (id === 7 ? pattern : null),
+    },
+    dpi: 72,
+    createTileCanvas: factory.createTileCanvas,
+  });
+  const state = paintState();
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 40, args: [14, 0, 0, 0, 0, 0, 0, 0], state },
+    { opcode: 4, args: [0, 0, 100, 100, 0, 0, 0, 0], state },
+    { opcode: 6, args: [], state },
+  ]);
+  const maskSurface = factory.surfaces.find((surface) => surface.width === 100);
+  const tileSurface = factory.surfaces.find((surface) => surface.width === 10);
+  assert.ok(maskSurface, 'mask surface is allocated');
+  assert.ok(tileSurface, 'pattern tile surface is allocated');
+  assert.ok(tileSurface.log.some((entry) => entry.call === 'fill'));
+  assert.ok(
+    maskSurface.log.some((entry) => entry.call === 'drawImage' && entry.image === tileSurface),
+    'pattern tile is painted into the mask surface',
+  );
+  assert.equal(renderer.stats().skippedPatterns, 0);
+});
