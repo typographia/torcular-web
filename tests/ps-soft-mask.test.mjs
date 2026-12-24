@@ -563,3 +563,63 @@ test('soft mask groups paint tiling pattern fills', async () => {
   );
   assert.equal(renderer.stats().skippedPatterns, 0);
 });
+
+test('soft mask groups mask marks with nested soft masks', async () => {
+  const target = createFakeTarget(100, 100);
+  const factory = createSurfaceFactory();
+  const inner = {
+    id: 16,
+    bbox: [0, 0, 100, 100],
+    luminosity: false,
+    backdrop: null,
+    transfer: null,
+    commands: groupCommands(),
+  };
+  const outer = {
+    id: 15,
+    bbox: [0, 0, 100, 100],
+    luminosity: false,
+    backdrop: null,
+    transfer: null,
+    commands: [
+      { opcode: 40, args: [16, 0, 0, 0, 0, 0, 0, 0], state: null },
+      { opcode: 4, args: [0, 0, 100, 100, 0, 0, 0, 0], state: null },
+      { opcode: 6, args: [0, 0, 0, 0, 0, 0, 0, 0], state: maskStyle() },
+      { opcode: 41, args: [], state: null },
+    ],
+  };
+  const seen = [];
+  const renderer = createPsPageRenderer({
+    canvas: target.canvas,
+    vm: {
+      softMaskInfo(id) {
+        seen.push(id);
+        if (id === 15) return outer;
+        if (id === 16) return inner;
+        return null;
+      },
+    },
+    dpi: 72,
+    createTileCanvas: factory.createTileCanvas,
+  });
+  const state = paintState();
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 40, args: [15, 0, 0, 0, 0, 0, 0, 0], state },
+    { opcode: 4, args: [0, 0, 100, 100, 0, 0, 0, 0], state },
+    { opcode: 6, args: [], state },
+  ]);
+  assert.ok(seen.includes(15) && seen.includes(16), 'both mask specs are queried');
+  assert.ok(
+    factory.surfaces.some((surface) =>
+      surface.log.some(
+        (entry) =>
+          entry.call === 'drawImage' &&
+          entry.composite === 'destination-in' &&
+          entry.image,
+      ),
+    ),
+    'nested mask is multiplied into a mark layer while painting the outer mask',
+  );
+  assert.equal(renderer.stats().skippedSoftMasks, 0);
+});

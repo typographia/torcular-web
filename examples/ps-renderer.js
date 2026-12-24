@@ -2237,25 +2237,72 @@ export function createPsPageRenderer({
   };
 
   const paintMaskCommands = async (surface, spec) => {
-    const ctx = surface.getContext('2d');
-    if (!ctx) return false;
+    const initialCtx = surface.getContext('2d');
+    if (!initialCtx) return false;
+    let activeCtx = initialCtx;
     let localSegments = [];
     let localSaveDepth = 0;
     let localFillShading = null;
     let localStrokeShading = null;
     let localFillPattern = null;
     let localStrokePattern = null;
+    let localSoftMask = null;
     const localShadingStack = [];
+    const withLocalMask = async (paint) => {
+      const selection = localSoftMask;
+      if (!selection || !selection.spec) {
+        await paint();
+        return;
+      }
+      const mask = await softMaskSurfaceFor(selection);
+      if (!mask) {
+        skippedSoftMasks += 1;
+        await paint();
+        return;
+      }
+      const layer = acquireSoftMaskLayer();
+      if (!layer) {
+        skippedSoftMasks += 1;
+        await paint();
+        return;
+      }
+      const layerCtx = layer.getContext('2d');
+      if (!layerCtx) {
+        skippedSoftMasks += 1;
+        await paint();
+        return;
+      }
+      const destCtx = activeCtx;
+      activeCtx = layerCtx;
+      try {
+        await paint();
+      } finally {
+        activeCtx = destCtx;
+      }
+      layerCtx.save();
+      layerCtx.setTransform(1, 0, 0, 1, 0, 0);
+      layerCtx.globalAlpha = 1;
+      layerCtx.globalCompositeOperation = 'destination-in';
+      layerCtx.drawImage(mask, 0, 0);
+      layerCtx.restore();
+      destCtx.save();
+      destCtx.setTransform(1, 0, 0, 1, 0, 0);
+      destCtx.globalCompositeOperation = 'source-over';
+      destCtx.globalAlpha = 1;
+      destCtx.drawImage(layer, 0, 0);
+      destCtx.restore();
+      if (layerSurfaces.length < 4) layerSurfaces.push(layer);
+    };
     const localTextClips = [];
     for (const command of spec.commands || []) {
       const args = command.args || [];
       const state = command.state || null;
       if (localTextClips.length > 0 && command.opcode !== 12 && command.opcode !== 37) {
         for (const clip of localTextClips) {
-          setTransform(ctx, clip.matrix);
-          ctx.beginPath();
-          ctx.rect(0, -clip.size, clip.size, clip.size);
-          ctx.clip('nonzero');
+          setTransform(activeCtx, clip.matrix);
+          activeCtx.beginPath();
+          activeCtx.rect(0, -clip.size, clip.size, clip.size);
+          activeCtx.clip('nonzero');
         }
         localTextClips.length = 0;
       }
@@ -2281,157 +2328,163 @@ export function createPsPageRenderer({
         case 6:
         case 7: {
           if (!state) break;
-          const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
-          const evenodd = command.opcode === 7;
-          if (localFillPattern) {
-            await paintPatternFillOn(
-              ctx,
-              base,
-              localSegments,
-              evenodd,
-              localFillPattern,
-              matrix,
-              state,
-            );
-          } else if (localFillShading) {
-            await paintShadedPathOn(
-              ctx,
-              base,
-              localSegments,
-              evenodd,
-              'fill',
-              localFillShading,
-              matrix,
-              state,
-            );
-          } else {
-            ctx.save();
-            setTransform(ctx, matrix);
-            ctx.globalCompositeOperation = blendModeName(state.blendMode);
-            ctx.globalAlpha = alphaValue(state.fillAlpha);
-            buildPath(ctx, localSegments);
-            ctx.fillStyle = cssColor(state.fill);
-            ctx.fill(evenodd ? 'evenodd' : 'nonzero');
-            ctx.restore();
-          }
+          await withLocalMask(async () => {
+            const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+            const evenodd = command.opcode === 7;
+            if (localFillPattern) {
+              await paintPatternFillOn(
+                activeCtx,
+                base,
+                localSegments,
+                evenodd,
+                localFillPattern,
+                matrix,
+                state,
+              );
+            } else if (localFillShading) {
+              await paintShadedPathOn(
+                activeCtx,
+                base,
+                localSegments,
+                evenodd,
+                'fill',
+                localFillShading,
+                matrix,
+                state,
+              );
+            } else {
+              activeCtx.save();
+              setTransform(activeCtx, matrix);
+              activeCtx.globalCompositeOperation = blendModeName(state.blendMode);
+              activeCtx.globalAlpha = alphaValue(state.fillAlpha);
+              buildPath(activeCtx, localSegments);
+              activeCtx.fillStyle = cssColor(state.fill);
+              activeCtx.fill(evenodd ? 'evenodd' : 'nonzero');
+              activeCtx.restore();
+            }
+          });
           localSegments = [];
           break;
         }
         case 8: {
           if (!state) break;
-          const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
-          if (localStrokePattern) {
-            await paintPatternStrokeOn(
-              ctx,
-              base,
-              localSegments,
-              localStrokePattern,
-              matrix,
-              state,
-            );
-          } else if (localStrokeShading) {
-            await paintShadedPathOn(
-              ctx,
-              base,
-              localSegments,
-              false,
-              'stroke',
-              localStrokeShading,
-              matrix,
-              state,
-            );
-          } else {
-            ctx.save();
-            setTransform(ctx, matrix);
-            ctx.globalCompositeOperation = blendModeName(state.blendMode);
-            ctx.globalAlpha = alphaValue(state.strokeAlpha);
-            buildPath(ctx, localSegments);
-            ctx.strokeStyle = cssColor(state.stroke);
-            ctx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
-            ctx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
-            ctx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
-            ctx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
-            ctx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
-            ctx.lineDashOffset = Number(state.dashPhase) || 0;
-            ctx.stroke();
-            ctx.restore();
-          }
+          await withLocalMask(async () => {
+            const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+            if (localStrokePattern) {
+              await paintPatternStrokeOn(
+                activeCtx,
+                base,
+                localSegments,
+                localStrokePattern,
+                matrix,
+                state,
+              );
+            } else if (localStrokeShading) {
+              await paintShadedPathOn(
+                activeCtx,
+                base,
+                localSegments,
+                false,
+                'stroke',
+                localStrokeShading,
+                matrix,
+                state,
+              );
+            } else {
+              activeCtx.save();
+              setTransform(activeCtx, matrix);
+              activeCtx.globalCompositeOperation = blendModeName(state.blendMode);
+              activeCtx.globalAlpha = alphaValue(state.strokeAlpha);
+              buildPath(activeCtx, localSegments);
+              activeCtx.strokeStyle = cssColor(state.stroke);
+              activeCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+              activeCtx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
+              activeCtx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
+              activeCtx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
+              activeCtx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
+              activeCtx.lineDashOffset = Number(state.dashPhase) || 0;
+              activeCtx.stroke();
+              activeCtx.restore();
+            }
+          });
           localSegments = [];
           break;
         }
         case 42:
         case 43: {
           if (!state) break;
-          const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
-          const savedSegments = localSegments.slice();
-          const evenodd = command.opcode === 43;
-          if (localFillPattern) {
-            await paintPatternFillOn(
-              ctx,
-              base,
-              savedSegments,
-              evenodd,
-              localFillPattern,
-              matrix,
-              state,
-            );
-          } else if (localFillShading) {
-            await paintShadedPathOn(
-              ctx,
-              base,
-              savedSegments,
-              evenodd,
-              'fill',
-              localFillShading,
-              matrix,
-              state,
-            );
-          } else {
-            ctx.save();
-            setTransform(ctx, matrix);
-            ctx.globalCompositeOperation = blendModeName(state.blendMode);
-            ctx.globalAlpha = alphaValue(state.fillAlpha);
-            buildPath(ctx, savedSegments);
-            ctx.fillStyle = cssColor(state.fill);
-            ctx.fill(evenodd ? 'evenodd' : 'nonzero');
-            ctx.restore();
-          }
-          if (localStrokePattern) {
-            await paintPatternStrokeOn(
-              ctx,
-              base,
-              savedSegments,
-              localStrokePattern,
-              matrix,
-              state,
-            );
-          } else if (localStrokeShading) {
-            await paintShadedPathOn(
-              ctx,
-              base,
-              savedSegments,
-              false,
-              'stroke',
-              localStrokeShading,
-              matrix,
-              state,
-            );
-          } else {
-            ctx.save();
-            setTransform(ctx, matrix);
-            ctx.globalCompositeOperation = blendModeName(state.blendMode);
-            ctx.globalAlpha = alphaValue(state.strokeAlpha);
-            buildPath(ctx, savedSegments);
-            ctx.strokeStyle = cssColor(state.stroke);
-            ctx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
-            ctx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
-            ctx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
-            ctx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
-            ctx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
-            ctx.lineDashOffset = Number(state.dashPhase) || 0;
-            ctx.stroke();
-            ctx.restore();
-          }
+          await withLocalMask(async () => {
+            const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+            const savedSegments = localSegments.slice();
+            const evenodd = command.opcode === 43;
+            if (localFillPattern) {
+              await paintPatternFillOn(
+                activeCtx,
+                base,
+                savedSegments,
+                evenodd,
+                localFillPattern,
+                matrix,
+                state,
+              );
+            } else if (localFillShading) {
+              await paintShadedPathOn(
+                activeCtx,
+                base,
+                savedSegments,
+                evenodd,
+                'fill',
+                localFillShading,
+                matrix,
+                state,
+              );
+            } else {
+              activeCtx.save();
+              setTransform(activeCtx, matrix);
+              activeCtx.globalCompositeOperation = blendModeName(state.blendMode);
+              activeCtx.globalAlpha = alphaValue(state.fillAlpha);
+              buildPath(activeCtx, savedSegments);
+              activeCtx.fillStyle = cssColor(state.fill);
+              activeCtx.fill(evenodd ? 'evenodd' : 'nonzero');
+              activeCtx.restore();
+            }
+            if (localStrokePattern) {
+              await paintPatternStrokeOn(
+                activeCtx,
+                base,
+                savedSegments,
+                localStrokePattern,
+                matrix,
+                state,
+              );
+            } else if (localStrokeShading) {
+              await paintShadedPathOn(
+                activeCtx,
+                base,
+                savedSegments,
+                false,
+                'stroke',
+                localStrokeShading,
+                matrix,
+                state,
+              );
+            } else {
+              activeCtx.save();
+              setTransform(activeCtx, matrix);
+              activeCtx.globalCompositeOperation = blendModeName(state.blendMode);
+              activeCtx.globalAlpha = alphaValue(state.strokeAlpha);
+              buildPath(activeCtx, savedSegments);
+              activeCtx.strokeStyle = cssColor(state.stroke);
+              activeCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+              activeCtx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
+              activeCtx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
+              activeCtx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
+              activeCtx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
+              activeCtx.lineDashOffset = Number(state.dashPhase) || 0;
+              activeCtx.stroke();
+              activeCtx.restore();
+            }
+          });
           localSegments = [];
           break;
         }
@@ -2439,34 +2492,38 @@ export function createPsPageRenderer({
         case 19: {
           if (!state) break;
           const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
-          setTransform(ctx, matrix);
-          buildPath(ctx, localSegments);
-          ctx.clip(command.opcode === 19 ? 'evenodd' : 'nonzero');
+          setTransform(activeCtx, matrix);
+          buildPath(activeCtx, localSegments);
+          activeCtx.clip(command.opcode === 19 ? 'evenodd' : 'nonzero');
           break;
         }
         case 20:
-          ctx.save();
+          activeCtx.save();
           localSaveDepth += 1;
           localShadingStack.push({
             fillShading: localFillShading,
             strokeShading: localStrokeShading,
             fillPattern: localFillPattern,
             strokePattern: localStrokePattern,
+            softMask: localSoftMask,
           });
           break;
         case 21:
           if (localSaveDepth > 0) {
-            ctx.restore();
+            activeCtx.restore();
             localSaveDepth -= 1;
             const savedShading = localShadingStack.pop();
             localFillShading = savedShading ? savedShading.fillShading : null;
             localStrokeShading = savedShading ? savedShading.strokeShading : null;
             localFillPattern = savedShading ? savedShading.fillPattern : null;
             localStrokePattern = savedShading ? savedShading.strokePattern : null;
+            localSoftMask = savedShading ? savedShading.softMask : null;
           }
           break;
         case 34:
-          await paintShadingOn(ctx, base, command);
+          await withLocalMask(async () => {
+            await paintShadingOn(activeCtx, base, command);
+          });
           break;
         case 35:
           localFillShading = resolveShadingSelection(command, localFillShading);
@@ -2481,6 +2538,12 @@ export function createPsPageRenderer({
         case 39:
           localStrokePattern = resolvePatternSelection(command);
           localStrokeShading = null;
+          break;
+        case 40:
+          localSoftMask = resolveSoftMaskSelection(command);
+          break;
+        case 41:
+          localSoftMask = null;
           break;
         case 12:
         case 37: {
@@ -2514,29 +2577,31 @@ export function createPsPageRenderer({
           let matrix = multiplyMatrix(base, state.ctm || IDENTITY);
           matrix = multiplyMatrix(matrix, textMatrix);
           if (rise) matrix = multiplyMatrix(matrix, translateMatrix(0, rise));
-          ctx.save();
-          ctx.font = `${size}px ${familyFor(fontId)}`;
-          setTransform(ctx, matrix);
-          ctx.textBaseline = 'alphabetic';
-          ctx.globalCompositeOperation = blendModeName(state.blendMode);
-          const drawsFill =
-            renderMode === 0 || renderMode === 2 || renderMode === 4 || renderMode === 6;
-          const drawsStroke =
-            renderMode === 1 || renderMode === 2 || renderMode === 5 || renderMode === 6;
-          const clips =
-            renderMode === 4 || renderMode === 5 || renderMode === 6 || renderMode === 7;
-          if (drawsFill) {
-            ctx.globalAlpha = alphaValue(state.fillAlpha);
-            ctx.fillStyle = cssColor(state.fill);
-            ctx.fillText(glyph, 0, 0);
-          }
-          if (drawsStroke) {
-            ctx.globalAlpha = alphaValue(state.strokeAlpha);
-            ctx.strokeStyle = cssColor(state.stroke);
-            ctx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
-            ctx.strokeText(glyph, 0, 0);
-          }
-          ctx.restore();
+          await withLocalMask(async () => {
+            activeCtx.save();
+            activeCtx.font = `${size}px ${familyFor(fontId)}`;
+            setTransform(activeCtx, matrix);
+            activeCtx.textBaseline = 'alphabetic';
+            activeCtx.globalCompositeOperation = blendModeName(state.blendMode);
+            const drawsFill =
+              renderMode === 0 || renderMode === 2 || renderMode === 4 || renderMode === 6;
+            const drawsStroke =
+              renderMode === 1 || renderMode === 2 || renderMode === 5 || renderMode === 6;
+            const clips =
+              renderMode === 4 || renderMode === 5 || renderMode === 6 || renderMode === 7;
+            if (drawsFill) {
+              activeCtx.globalAlpha = alphaValue(state.fillAlpha);
+              activeCtx.fillStyle = cssColor(state.fill);
+              activeCtx.fillText(glyph, 0, 0);
+            }
+            if (drawsStroke) {
+              activeCtx.globalAlpha = alphaValue(state.strokeAlpha);
+              activeCtx.strokeStyle = cssColor(state.stroke);
+              activeCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+              activeCtx.strokeText(glyph, 0, 0);
+            }
+            activeCtx.restore();
+          });
           if (clips) localTextClips.push({ matrix: matrix.slice(), size });
           break;
         }
@@ -2554,12 +2619,14 @@ export function createPsPageRenderer({
           let matrix = multiplyMatrix(base, ctm);
           matrix = multiplyMatrix(matrix, translateMatrix(0, 1));
           matrix = multiplyMatrix(matrix, scaleMatrix(1, -1));
-          ctx.save();
-          setTransform(ctx, matrix);
-          ctx.globalCompositeOperation = blendModeName(state.blendMode);
-          ctx.globalAlpha = alphaValue(state.fillAlpha);
-          ctx.drawImage(bitmap, 0, 0, 1, 1);
-          ctx.restore();
+          await withLocalMask(async () => {
+            activeCtx.save();
+            setTransform(activeCtx, matrix);
+            activeCtx.globalCompositeOperation = blendModeName(state.blendMode);
+            activeCtx.globalAlpha = alphaValue(state.fillAlpha);
+            activeCtx.drawImage(bitmap, 0, 0, 1, 1);
+            activeCtx.restore();
+          });
           break;
         }
         default:
