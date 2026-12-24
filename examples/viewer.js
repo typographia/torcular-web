@@ -18,6 +18,7 @@ import {
   putCachedPageContent,
   putCachedPageSnapshot,
 } from './ps-page-cache.js';
+import { createPsPageFallback, runPageFallback } from './ps-page-fallback.js';
 
 const ZOOM_STEP = 1.25;
 const MIN_ZOOM = 0.25;
@@ -622,11 +623,21 @@ async function ensurePsPath() {
         });
       },
     });
+    const fallback = createPsPageFallback({
+      deletePageContent: (page) => {
+        // A failed page must not leave its PSPC bytes behind for a later
+        // prefetch/jump to retry, and any queued PS task for it is cancelled.
+        pipeline.cancelPending((task) => task.page === page);
+        const key = scheduler.cacheKey('original', page);
+        if (typeof state.cacheProvider.delete !== 'function') return null;
+        return state.cacheProvider.delete(key);
+      },
+    });
     if (docId !== state.docId) {
       pipeline.invalidate(docId + 1);
       return null;
     }
-    state.psPath = { module, scheduler, pipeline };
+    state.psPath = { module, scheduler, pipeline, fallback };
     return state.psPath;
   })();
   state.psPathPromise = promise;
@@ -635,6 +646,26 @@ async function ensurePsPath() {
   } finally {
     if (state.psPathPromise === promise) state.psPathPromise = null;
   }
+}
+
+function psFallbackMetrics() {
+  return (
+    state.psPath?.fallback?.metrics?.() ?? {
+      pagesFallback: 0,
+      retriesBlocked: 0,
+      lastPage: null,
+      lastError: null,
+      lastPhase: null,
+      pages: [],
+    }
+  );
+}
+
+function psMetricsSnapshot() {
+  const metrics = state.psPath?.pipeline?.metrics?.() ?? null;
+  const fallback = psFallbackMetrics();
+  if (!metrics && fallback.pagesFallback === 0) return null;
+  return { ...(metrics || {}), fallback };
 }
 
 function recordPsRenderOutcome(outcome) {
@@ -701,7 +732,8 @@ function prefetchPsNeighbors(page) {
       (candidate) =>
         candidate !== page &&
         !state.pending.has(candidate) &&
-        !state.pageEls[candidate - 1]?.rendered,
+        !state.pageEls[candidate - 1]?.rendered &&
+        !state.psPath?.fallback?.has(candidate),
     )
     .slice(0, limit);
   if (!pages.length) return;
@@ -723,7 +755,10 @@ function prefetchPsNeighbors(page) {
           })
           .catch((error) => {
             state.counters.psPrefetchFailures += 1;
-            console.warn('PS prefetch failed', candidate, error);
+            const entry = state.psPath?.fallback?.markFailure(candidate, error, 'prefetch');
+            if (entry) {
+              console.warn('PS prefetch failed; page will use worker raster', candidate, error);
+            }
           });
       }
     })
@@ -731,6 +766,18 @@ function prefetchPsNeighbors(page) {
       state.counters.psPrefetchFailures += 1;
       console.warn('PS prefetch unavailable', error);
     });
+}
+
+function resetPageCanvas(entry) {
+  // A PS render creates a 2D context; such a canvas can no longer be
+  // transferred to the worker.  Fallback installs a fresh placeholder.
+  const canvas = document.createElement('canvas');
+  canvas.width = 1;
+  canvas.height = 1;
+  canvas.style.cssText = entry.canvas.style.cssText;
+  canvas.setAttribute('aria-hidden', 'true');
+  entry.canvas.replaceWith(canvas);
+  entry.canvas = canvas;
 }
 
 function ensureRenderedPs(page, generation, { force = false, priority = 2 } = {}) {
@@ -745,29 +792,67 @@ function ensureRenderedPs(page, generation, { force = false, priority = 2 } = {}
   post({ type: 'text', id: state.docId, page });
   post({ type: 'links', id: state.docId, page });
   armWatchdog();
-  renderPsPage(page, generation, { priority })
-    .then((done) => {
-      if (!done) return;
-      onPageDone(done);
+
+  const fallbackToWorker = async () => {
+    if (generation !== state.renderGeneration) return;
+    if (state.pending.has(page)) state.pending.delete(page);
+    entry.pageEl.classList.remove('loading');
+    resetPageCanvas(entry);
+    const failure = state.psPath?.fallback?.lastErrorFor(page);
+    entry.pageEl.dataset.psFallback = '1';
+    if (failure) entry.pageEl.title = `PS fallback: ${failure.error}`;
+    ensureRenderedWorker(page, generation, { priority, force: true, skipLayers: true });
+  };
+
+  const run = async () => {
+    const ps = await ensurePsPath();
+    if (!ps) throw new Error('PS page path is unavailable');
+    return runPageFallback({
+      page,
+      fallback: ps.fallback,
+      renderPs: () => renderPsPage(page, generation, { priority }),
+      renderWorker: fallbackToWorker,
+      phase: 'ps',
+    });
+  };
+
+  run()
+    .then((result) => {
+      if (!result) return;
+      if (result.fallback) {
+        const failure = state.psPath?.fallback?.lastErrorFor(page);
+        if (failure) {
+          setStatus(`page ${page}: PS unsupported, using worker raster`);
+        }
+        return;
+      }
+      if (result.result) onPageDone(result.result);
     })
     .catch((error) => {
-      console.error('PS page render failed', page, error);
+      // The main-thread wasm path itself failed (import/init).  Fall back this
+      // page too, but only if the worker fallback has not already started it.
+      if (generation !== state.renderGeneration) return;
       if (state.pending.has(page)) {
-        state.pending.delete(page);
-        entry.pageEl.classList.remove('loading');
+        console.warn('PS page path failed; using worker raster', page, error);
+        fallbackToWorker().catch((workerError) => {
+          console.error('worker fallback failed', page, workerError);
+          state.pending.delete(page);
+          entry.pageEl.classList.remove('loading');
+          setStatus(`page ${page} failed: ${workerError?.message ?? workerError}`);
+        });
       }
-      setStatus(`PS page ${page} failed: ${error?.message ?? error}`);
     });
 }
 
-function ensureRendered(page, generation, { priority = 5, force = false } = {}) {
-  if (state.pageRenderMode === 'ps') {
-    ensureRenderedPs(page, generation, { force, priority });
-    return;
-  }
+function ensureRenderedWorker(page, generation, { priority = 5, force = false, skipLayers = false } = {}) {
   if (generation !== state.renderGeneration) return;
   const entry = state.pageEls[page - 1];
   if (!entry || entry.rendered) return;
+  if (state.pageRenderMode === 'ps' && state.psPath?.fallback?.has(page)) {
+    entry.pageEl.dataset.psFallback = '1';
+    const failure = state.psPath.fallback.lastErrorFor(page);
+    if (failure) entry.pageEl.title = `PS fallback: ${failure.error}`;
+  }
   const alreadyPending = state.pending.has(page);
   if (alreadyPending && !force) return;
   showPagePreview(page);
@@ -804,11 +889,20 @@ function ensureRendered(page, generation, { priority = 5, force = false } = {}) 
   } else {
     state.worker.postMessage(render);
   }
-  if (!alreadyPending) {
+  if (!alreadyPending && !skipLayers) {
     post({ type: 'text', id: state.docId, page });
     post({ type: 'links', id: state.docId, page });
   }
   armWatchdog();
+}
+
+function ensureRendered(page, generation, { priority = 5, force = false } = {}) {
+  const fallback = state.psPath?.fallback;
+  if (state.pageRenderMode === 'ps' && (!fallback || fallback.shouldUsePs(page))) {
+    ensureRenderedPs(page, generation, { force, priority });
+    return;
+  }
+  ensureRenderedWorker(page, generation, { priority, force });
 }
 
 function onPageDone(message) {
@@ -1972,6 +2066,11 @@ function debugRegisters() {
     'ps.jump.restore_last_ms': state.counters.psRestoreLastMs,
     'ps.jump.render_last_ms': state.counters.psRenderLastMs,
     'ps.jump.total_last_ms': state.counters.psTotalLastMs,
+    'ps.pages_fallback': psFallbackMetrics().pagesFallback,
+    'ps.fallback.retries_blocked': psFallbackMetrics().retriesBlocked,
+    'ps.fallback.last_page': psFallbackMetrics().lastPage ?? 0,
+    'ps.fallback.last_error': psFallbackMetrics().lastError ?? '',
+    'ps.fallback.last_phase': psFallbackMetrics().lastPhase ?? '',
   };
 }
 
@@ -2037,7 +2136,7 @@ async function debugSnapshot() {
     },
     registers: debugRegisters(),
     counters: { ...state.counters },
-    psMetrics: state.psPath?.pipeline?.metrics?.() ?? null,
+    psMetrics: psMetricsSnapshot(),
     worker,
     thumbnailCache,
   };
@@ -2132,7 +2231,7 @@ window.torcularViewer = {
   stats: () => window.torcularStats(),
   resources: () => window.torcularStats(),
   pageRenderMode: () => state.pageRenderMode,
-  psMetrics: () => state.psPath?.pipeline?.metrics?.() ?? null,
+  psMetrics: () => psMetricsSnapshot(),
   goToPage: (page) => scrollToPage(page),
   setZoomPercent: (percent) => setZoom(Number(percent) / 100),
   thumbnailCache: {
