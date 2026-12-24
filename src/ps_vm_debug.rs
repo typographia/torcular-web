@@ -12,7 +12,7 @@ use torcular_content::ps_vm::{
     compile_program_spanned, parse_ps_program_spanned, ContextRegister, ControlRegister,
     DebugRegister, FontMetrics, HostCommand, HostRegister, ImageFilter, ImageSpec, PageContent,
     PageSnapshot, RunOutcome, StepOutcome, TraceFrame, Vm, VmCheckpoint, VmErrorReport, VmMode,
-    VmPattern, VmShading, VmShadingKind, VmTileStyle, HOST_COMMAND_ARGS,
+    VmPattern, VmShading, VmShadingKind, VmSoftMask, VmTileStyle, HOST_COMMAND_ARGS,
 };
 
 fn error_js(error: impl std::fmt::Display) -> JsValue {
@@ -630,6 +630,65 @@ fn pattern_js(id: u32, pattern: &VmPattern) -> JsValue {
     object.into()
 }
 
+fn tile_commands_js(commands: &[torcular_content::ps_vm::VmTileCommand]) -> js_sys::Array {
+    let array = js_sys::Array::new_with_length(commands.len() as u32);
+    for (index, command) in commands.iter().enumerate() {
+        let entry = js_sys::Object::new();
+        set_property(
+            &entry,
+            "opcode",
+            JsValue::from_f64(f64::from(command.opcode)),
+        );
+        set_property(
+            &entry,
+            "args",
+            number_array(&command.args.map(f64::from)).into(),
+        );
+        set_property(
+            &entry,
+            "state",
+            match &command.style {
+                Some(style) => tile_style_js(style),
+                None => JsValue::NULL,
+            },
+        );
+        array.set(index as u32, entry.into());
+    }
+    array
+}
+
+fn soft_mask_js(id: u32, mask: &VmSoftMask) -> JsValue {
+    let object = js_sys::Object::new();
+    set_property(&object, "id", JsValue::from_f64(f64::from(id)));
+    set_property(
+        &object,
+        "bbox",
+        number_array(&mask.bbox.map(f64::from)).into(),
+    );
+    set_property(&object, "luminosity", JsValue::from_bool(mask.luminosity));
+    set_property(
+        &object,
+        "backdrop",
+        match mask.backdrop {
+            Some(backdrop) => number_array(&backdrop.map(f64::from)).into(),
+            None => JsValue::NULL,
+        },
+    );
+    set_property(
+        &object,
+        "transfer",
+        match &mask.transfer {
+            Some(table) => {
+                let values: Vec<f64> = table.iter().map(|value| f64::from(*value)).collect();
+                number_array(&values).into()
+            }
+            None => JsValue::NULL,
+        },
+    );
+    set_property(&object, "commands", tile_commands_js(&mask.commands).into());
+    object.into()
+}
+
 /// One independent JS-facing PostScript VM instance.  Create two (one for the
 /// original side, one for the translated side) rather than sharing state.
 #[wasm_bindgen]
@@ -794,7 +853,7 @@ impl TorcularPsVm {
         span_js(self.vm.source_span(proc, pc))
     }
 
-    /// Encodes a self-contained `PSVC` v13 checkpoint for the unit host.
+    /// Encodes a self-contained `PSVC` v14 checkpoint for the unit host.
     pub fn checkpoint(&self) -> Result<Vec<u8>, JsValue> {
         self.vm.checkpoint().encode().map_err(error_js)
     }
@@ -1200,7 +1259,17 @@ impl TorcularPsVm {
         pattern_js(id, pattern)
     }
 
-    /// Encodes a compact `PSPS` v10 page snapshot.  The program IR is kept by
+    /// Serializable soft-mask group for `id` used by the Canvas2D renderer,
+    /// or null when the mask id is not registered.
+    #[wasm_bindgen(js_name = softMaskInfo)]
+    pub fn soft_mask_info(&self, id: u32) -> JsValue {
+        let Some(mask) = self.vm.soft_mask_spec(id) else {
+            return JsValue::NULL;
+        };
+        soft_mask_js(id, mask)
+    }
+
+    /// Encodes a compact `PSPS` v11 page snapshot.  The program IR is kept by
     /// this VM and replaced by its 32-byte digest in the payload, so a page
     /// jump snapshot stays small regardless of program size.
     #[wasm_bindgen(js_name = pageSnapshot)]
@@ -1225,7 +1294,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes a self-contained `PSPC` v12 page content (program IR + context
+    /// Encodes a self-contained `PSPC` v13 page content (program IR + context
     /// + compact VM snapshot).  Unlike `pageSnapshot`, this can be restored
     /// without separately retaining the program IR.
     #[wasm_bindgen(js_name = pageContent)]
@@ -1235,7 +1304,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes minimal `PSPC` v12 page content: page program IR + context
+    /// Encodes minimal `PSPC` v13 page content: page program IR + context
     /// registers only (no VM stacks/dicts/save snapshot).  Use this when the
     /// page PS is self-contained and starts from a fresh VM.
     #[wasm_bindgen(js_name = pageProgramContent)]
@@ -1245,7 +1314,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Restores a self-contained `PSPC` v12 page content, replacing the loaded
+    /// Restores a self-contained `PSPC` v13 page content, replacing the loaded
     /// program and VM state.  Debug counters and breakpoints are reset.
     #[wasm_bindgen(js_name = restorePageContent)]
     pub fn restore_page_content(&mut self, bytes: &[u8]) -> Result<(), JsValue> {

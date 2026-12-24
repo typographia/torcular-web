@@ -37,8 +37,10 @@
 //     and shaping are not resolved; the glyph face is the host's choice.
 //     `fontResolver(fontId)` can supply a CSS family (or
 //     `{family, weight, style}`).
-//   - Soft masks remain unsupported.  Axial/radial shading fills, strokes and
-//     `sh` paint with Canvas gradients; sampled and mesh shadings
+//   - ExtGState soft masks render alpha/luminosity mask groups into cached
+//     device-resolution surfaces (with optional /BC backdrop and /TR table)
+//     and composite each masked mark through its own buffer.  Axial/radial
+//     shading fills, strokes and `sh` paint with Canvas gradients; sampled and mesh shadings
 //     (`kind: "raster"`) paint their cached RGBA texture through the pattern
 //     matrix, bbox/domain clip and background.  Tiling patterns paint cached
 //     cell tiles through the path clip on the `/XStep`/`/YStep` grid with
@@ -334,6 +336,68 @@ function normalizePatternSpec(raw, id) {
     matrixIncluded: raw.matrixIncluded === true || raw.matrixApplied === true,
     commands: commands || [],
     raster,
+  };
+}
+
+function normalizeGroupCommands(rawCommands) {
+  if (!Array.isArray(rawCommands)) return null;
+  const commands = [];
+  for (const entry of rawCommands) {
+    if (!entry || typeof entry !== 'object') return null;
+    const opcode = Number(entry.opcode);
+    if (!Number.isInteger(opcode) || opcode < 0 || opcode > 0xffff) return null;
+    const args = normalizeTileNumberArray(entry.args, 8, [0, 0, 0, 0, 0, 0, 0, 0]);
+    const stateRaw = entry.state ?? entry.style;
+    const state = stateRaw ? normalizeTileState(stateRaw) : null;
+    commands.push({ opcode, args, state });
+  }
+  return commands;
+}
+
+function normalizeSoftMaskSpec(raw, id) {
+  if (!raw || typeof raw !== 'object') return null;
+  const bboxRaw =
+    Array.isArray(raw.bbox) && raw.bbox.length === 4 ? raw.bbox.map(Number) : null;
+  if (!bboxRaw || !bboxRaw.every(Number.isFinite)) return null;
+  const left = Math.min(bboxRaw[0], bboxRaw[2]);
+  const bottom = Math.min(bboxRaw[1], bboxRaw[3]);
+  const right = Math.max(bboxRaw[0], bboxRaw[2]);
+  const top = Math.max(bboxRaw[1], bboxRaw[3]);
+  if (!(right > left) || !(top > bottom)) return null;
+  const luminosity = Boolean(raw.luminosity);
+  let backdrop = null;
+  if (
+    Array.isArray(raw.backdrop) &&
+    raw.backdrop.length >= 3 &&
+    raw.backdrop.slice(0, 4).every((value) => Number.isFinite(Number(value)))
+  ) {
+    const values = raw.backdrop.slice(0, 4).map(Number);
+    backdrop = [values[0], values[1], values[2], values.length > 3 ? values[3] : 1];
+  } else if (luminosity) {
+    backdrop = [0, 0, 0, 1];
+  }
+  let transfer = null;
+  if (Array.isArray(raw.transfer) && raw.transfer.length >= 256) {
+    const values = raw.transfer.slice(0, 256).map(Number);
+    if (values.every(Number.isFinite)) {
+      transfer = values.map((value) => Math.max(0, Math.min(255, Math.round(value))));
+    }
+  }
+  const rawCommands = Array.isArray(raw.commands)
+    ? raw.commands
+    : Array.isArray(raw.ops)
+      ? raw.ops
+      : null;
+  if (rawCommands === null) return null;
+  const commands = normalizeGroupCommands(rawCommands);
+  if (!commands) return null;
+  return {
+    id: Number(raw.id ?? id),
+    bbox: [left, bottom, right, top],
+    luminosity,
+    backdrop,
+    transfer,
+    commands,
   };
 }
 
@@ -948,7 +1012,7 @@ export function createPsPageRenderer({
   createTileCanvas = null,
   background = '#ffffff',
 } = {}) {
-  const target = ctx || canvas?.getContext('2d');
+  let target = ctx || canvas?.getContext('2d');
   if (!target) throw new TypeError('createPsPageRenderer needs a 2D context');
   const base = baseMatrix({ width, height, dpi, geometry });
   const images = new Map();
@@ -962,13 +1026,19 @@ export function createPsPageRenderer({
   let strokeShading = null;
   const patterns = new Map();
   const patternTiles = new Map();
+  const softMasks = new Map();
+  const softMaskSurfaces = new Map();
+  const layerSurfaces = [];
   let fillPattern = null;
   let strokePattern = null;
+  let activeSoftMask = null;
+  let softMaskBypass = false;
   let segments = [];
   let commandCount = 0;
   let skipped = 0;
   let skippedShadings = 0;
   let skippedPatterns = 0;
+  let skippedSoftMasks = 0;
   let saveDepth = 0;
   const pendingTextClips = [];
 
@@ -1963,6 +2033,336 @@ export function createPsPageRenderer({
     return true;
   };
 
+  const softMaskSpecFor = (id) => {
+    if (softMasks.has(id)) return softMasks.get(id);
+    let spec = null;
+    try {
+      if (vm && typeof vm.softMaskInfo === 'function') {
+        spec = normalizeSoftMaskSpec(vm.softMaskInfo(id), id);
+      }
+    } catch {
+      spec = null;
+    }
+    softMasks.set(id, spec);
+    return spec;
+  };
+
+  const resolveSoftMaskSelection = (command) => {
+    const args = command.args || [];
+    const id = Number(args[0]) | 0;
+    const spec = softMaskSpecFor(id);
+    if (!spec) {
+      skippedSoftMasks += 1;
+      return { id, spec: null };
+    }
+    return { id, spec };
+  };
+
+  const paintMaskCommands = async (surface, spec) => {
+    const ctx = surface.getContext('2d');
+    if (!ctx) return false;
+    let localSegments = [];
+    let localSaveDepth = 0;
+    for (const command of spec.commands || []) {
+      const args = command.args || [];
+      const state = command.state || null;
+      switch (command.opcode) {
+        case 0:
+          localSegments.push(['M', args[0], args[1]]);
+          break;
+        case 1:
+          localSegments.push(['L', args[0], args[1]]);
+          break;
+        case 2:
+          localSegments.push(['C', ...args.slice(0, 6)]);
+          break;
+        case 3:
+          localSegments.push(['Z']);
+          break;
+        case 4:
+          localSegments.push(['R', args[0], args[1], args[2], args[3]]);
+          break;
+        case 5:
+          localSegments = [];
+          break;
+        case 6:
+        case 7: {
+          if (!state) break;
+          const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+          ctx.save();
+          setTransform(ctx, matrix);
+          ctx.globalCompositeOperation = blendModeName(state.blendMode);
+          ctx.globalAlpha = alphaValue(state.fillAlpha);
+          buildPath(ctx, localSegments);
+          ctx.fillStyle = cssColor(state.fill);
+          ctx.fill(command.opcode === 7 ? 'evenodd' : 'nonzero');
+          ctx.restore();
+          localSegments = [];
+          break;
+        }
+        case 8: {
+          if (!state) break;
+          const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+          ctx.save();
+          setTransform(ctx, matrix);
+          ctx.globalCompositeOperation = blendModeName(state.blendMode);
+          ctx.globalAlpha = alphaValue(state.strokeAlpha);
+          buildPath(ctx, localSegments);
+          ctx.strokeStyle = cssColor(state.stroke);
+          ctx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+          ctx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
+          ctx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
+          ctx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
+          ctx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
+          ctx.lineDashOffset = Number(state.dashPhase) || 0;
+          ctx.stroke();
+          ctx.restore();
+          localSegments = [];
+          break;
+        }
+        case 9:
+        case 19: {
+          if (!state) break;
+          const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+          setTransform(ctx, matrix);
+          buildPath(ctx, localSegments);
+          ctx.clip(command.opcode === 19 ? 'evenodd' : 'nonzero');
+          break;
+        }
+        case 20:
+          ctx.save();
+          localSaveDepth += 1;
+          break;
+        case 21:
+          if (localSaveDepth > 0) {
+            ctx.restore();
+            localSaveDepth -= 1;
+          }
+          break;
+        case 12:
+        case 37: {
+          if (!state) break;
+          const text = state.text || [];
+          const size = text[1] > 0 ? text[1] : 1;
+          const renderMode = text[2] || 0;
+          const rise = Number(text[6]) || 0;
+          if (renderMode === 3) break;
+          const wide = command.opcode === 37;
+          const code = wide
+            ? (Number(args[1]) || 0) * 0x10000 + (Number(args[2]) || 0)
+            : args[7] | 0;
+          const fontId = args[0] | 0;
+          const glyph = decodeFontText(code, fontInfoFor(fontId));
+          if (!glyph) break;
+          const textMatrixValue = (index, fallback) => {
+            const value = Number(text[index]);
+            return Number.isFinite(value) ? value : fallback;
+          };
+          const textMatrix = wide
+            ? [
+                textMatrixValue(7, 1),
+                textMatrixValue(8, 0),
+                textMatrixValue(9, 0),
+                textMatrixValue(10, 1),
+                textMatrixValue(11, 0),
+                textMatrixValue(12, 0),
+              ]
+            : [args[1], args[2], args[3], args[4], args[5], args[6]];
+          let matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+          matrix = multiplyMatrix(matrix, textMatrix);
+          if (rise) matrix = multiplyMatrix(matrix, translateMatrix(0, rise));
+          ctx.save();
+          ctx.font = `${size}px ${familyFor(fontId)}`;
+          setTransform(ctx, matrix);
+          ctx.textBaseline = 'alphabetic';
+          ctx.globalCompositeOperation = blendModeName(state.blendMode);
+          const drawsFill =
+            renderMode === 0 || renderMode === 2 || renderMode === 4 || renderMode === 6;
+          const drawsStroke =
+            renderMode === 1 || renderMode === 2 || renderMode === 5 || renderMode === 6;
+          const clips =
+            renderMode === 4 || renderMode === 5 || renderMode === 6 || renderMode === 7;
+          if (drawsFill) {
+            ctx.globalAlpha = alphaValue(state.fillAlpha);
+            ctx.fillStyle = cssColor(state.fill);
+            ctx.fillText(glyph, 0, 0);
+          }
+          if (drawsStroke) {
+            ctx.globalAlpha = alphaValue(state.strokeAlpha);
+            ctx.strokeStyle = cssColor(state.stroke);
+            ctx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+            ctx.strokeText(glyph, 0, 0);
+          }
+          if (clips) {
+            ctx.beginPath();
+            ctx.rect(0, -size, size, size);
+            ctx.clip('nonzero');
+          }
+          ctx.restore();
+          break;
+        }
+        case 13: {
+          if (!state) break;
+          const id = args[0] | 0;
+          const ctm = [args[1], args[2], args[3], args[4], args[5], args[6]];
+          let bitmap = null;
+          if (typeof imageDecoder !== 'function') {
+            const ispec = imageInfoFor(id);
+            if (isMaskSpec(ispec)) bitmap = await maskBitmapFor(id, ispec, state);
+          }
+          if (!bitmap) bitmap = await decodeImage(id);
+          if (!bitmap) continue;
+          let matrix = multiplyMatrix(base, ctm);
+          matrix = multiplyMatrix(matrix, translateMatrix(0, 1));
+          matrix = multiplyMatrix(matrix, scaleMatrix(1, -1));
+          ctx.save();
+          setTransform(ctx, matrix);
+          ctx.globalCompositeOperation = blendModeName(state.blendMode);
+          ctx.globalAlpha = alphaValue(state.fillAlpha);
+          ctx.drawImage(bitmap, 0, 0, 1, 1);
+          ctx.restore();
+          break;
+        }
+        default:
+          break;
+      }
+    }
+    return true;
+  };
+
+  const softMaskSurfaceFor = async (selection) => {
+    if (softMaskSurfaces.has(selection.id)) {
+      return await softMaskSurfaces.get(selection.id);
+    }
+    const promise = (async () => {
+      try {
+        const spec = selection.spec;
+        if (!spec) return null;
+        const surface = makeTileSurface(width, height);
+        if (!surface) return null;
+        const ctx = surface.getContext('2d');
+        if (!ctx) return null;
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.clearRect(0, 0, width, height);
+        if (spec.luminosity) {
+          ctx.fillStyle = cssRgba(spec.backdrop || [0, 0, 0, 1]);
+          ctx.fillRect(0, 0, width, height);
+        }
+        ctx.restore();
+        if (!(await paintMaskCommands(surface, spec))) return null;
+        if (spec.luminosity || spec.transfer) {
+          if (
+            typeof ctx.getImageData !== 'function' ||
+            typeof ctx.putImageData !== 'function'
+          ) {
+            return null;
+          }
+          const image = ctx.getImageData(0, 0, width, height);
+          const data = image.data;
+          for (let index = 0; index < data.length; index += 4) {
+            let value = spec.luminosity
+              ? Math.floor((30 * data[index] + 59 * data[index + 1] + 11 * data[index + 2]) / 100)
+              : data[index + 3];
+            if (spec.transfer) value = spec.transfer[Math.max(0, Math.min(255, value))];
+            data[index] = 255;
+            data[index + 1] = 255;
+            data[index + 2] = 255;
+            data[index + 3] = value;
+          }
+          ctx.putImageData(image, 0, 0);
+        }
+        return surface;
+      } catch {
+        return null;
+      }
+    })();
+    softMaskSurfaces.set(selection.id, promise);
+    return await promise;
+  };
+
+  const acquireSoftMaskLayer = () => {
+    while (layerSurfaces.length > 0) {
+      const surface = layerSurfaces.pop();
+      if (!surface || surface.width !== width || surface.height !== height) continue;
+      const ctx = surface.getContext('2d');
+      if (!ctx) continue;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.clearRect(0, 0, width, height);
+      ctx.restore();
+      return surface;
+    }
+    const surface = makeTileSurface(width, height);
+    if (!surface) return null;
+    const ctx = surface.getContext('2d');
+    if (!ctx) return null;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.clearRect(0, 0, width, height);
+    ctx.restore();
+    return surface;
+  };
+
+  const withSoftMask = async (paint) => {
+    if (!activeSoftMask || softMaskBypass) {
+      await paint();
+      return;
+    }
+    const selection = activeSoftMask;
+    if (!selection.spec) {
+      await paint();
+      return;
+    }
+    const mask = await softMaskSurfaceFor(selection);
+    if (!mask) {
+      skippedSoftMasks += 1;
+      await paint();
+      return;
+    }
+    const layer = acquireSoftMaskLayer();
+    if (!layer) {
+      skippedSoftMasks += 1;
+      await paint();
+      return;
+    }
+    const layerCtx = layer.getContext('2d');
+    if (!layerCtx) {
+      skippedSoftMasks += 1;
+      await paint();
+      return;
+    }
+    const savedTarget = target;
+    const savedBypass = softMaskBypass;
+    target = layerCtx;
+    softMaskBypass = true;
+    try {
+      await paint();
+    } finally {
+      target = savedTarget;
+      softMaskBypass = savedBypass;
+    }
+    layerCtx.save();
+    layerCtx.setTransform(1, 0, 0, 1, 0, 0);
+    layerCtx.globalAlpha = 1;
+    layerCtx.globalCompositeOperation = 'destination-in';
+    layerCtx.drawImage(mask, 0, 0);
+    layerCtx.restore();
+    target.save();
+    target.setTransform(1, 0, 0, 1, 0, 0);
+    target.globalCompositeOperation = 'source-over';
+    target.globalAlpha = 1;
+    target.drawImage(layer, 0, 0);
+    target.restore();
+    if (layerSurfaces.length < 4) layerSurfaces.push(layer);
+  };
+
   const apply = async (commands) => {
     for (const command of commands || []) {
       commandCount += 1;
@@ -2002,23 +2402,25 @@ export function createPsPageRenderer({
           segments = [];
           break;
         case 6:
-          await paintPath(command, false, 'fill');
+          await withSoftMask(() => paintPath(command, false, 'fill'));
           break;
         case 7:
-          await paintPath(command, true, 'fill');
+          await withSoftMask(() => paintPath(command, true, 'fill'));
           break;
         case 8:
-          await paintPath(command, false, 'stroke');
+          await withSoftMask(() => paintPath(command, false, 'stroke'));
           break;
         case 9:
           clipPath(command, false);
           break;
         case 12:
         case 37:
-          drawText(command);
+          await withSoftMask(() => {
+            drawText(command);
+          });
           break;
         case 13:
-          await drawImage(command);
+          await withSoftMask(() => drawImage(command));
           break;
         case 19:
           clipPath(command, true);
@@ -2031,6 +2433,7 @@ export function createPsPageRenderer({
             strokeShading,
             fillPattern,
             strokePattern,
+            softMask: activeSoftMask,
           });
           break;
         case 21:
@@ -2045,6 +2448,7 @@ export function createPsPageRenderer({
             strokeShading = saved ? saved.strokeShading : null;
             fillPattern = saved ? saved.fillPattern : null;
             strokePattern = saved ? saved.strokePattern : null;
+            activeSoftMask = saved ? saved.softMask : null;
           }
           break;
         case 24:
@@ -2056,7 +2460,7 @@ export function createPsPageRenderer({
           strokePattern = null;
           break;
         case 34:
-          await paintShadingCommand(command);
+          await withSoftMask(() => paintShadingCommand(command));
           break;
         case 35:
           fillShading = resolveShadingSelection(command, fillShading);
@@ -2073,6 +2477,12 @@ export function createPsPageRenderer({
         case 39:
           strokePattern = resolvePatternSelection(command);
           strokeShading = null;
+          break;
+        case 40:
+          activeSoftMask = resolveSoftMaskSelection(command);
+          break;
+        case 41:
+          activeSoftMask = null;
           break;
         default:
           // Opcodes 22..33 are the colour/line/text-state command bridge;
@@ -2096,14 +2506,20 @@ export function createPsPageRenderer({
     shadingBitmaps.clear();
     patterns.clear();
     patternTiles.clear();
+    softMasks.clear();
+    softMaskSurfaces.clear();
+    layerSurfaces.length = 0;
     maskBitmaps.clear();
     shadingStateStack.length = 0;
     fillShading = null;
     strokeShading = null;
     fillPattern = null;
     strokePattern = null;
+    activeSoftMask = null;
+    softMaskBypass = false;
     skippedShadings = 0;
     skippedPatterns = 0;
+    skippedSoftMasks = 0;
     target.setTransform(1, 0, 0, 1, 0, 0);
     target.globalAlpha = 1;
     target.globalCompositeOperation = 'source-over';
@@ -2122,6 +2538,7 @@ export function createPsPageRenderer({
       skippedImages: skipped,
       skippedShadings,
       skippedPatterns,
+      skippedSoftMasks,
     }),
     baseMatrix: () => base.slice(),
   };
