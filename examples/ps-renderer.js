@@ -3004,6 +3004,7 @@ export function createPsPageRenderer({
           const flags = Number(args[0]) || 0;
           const isolated = (flags & 1) !== 0;
           const gray = isolated && (flags & 2) !== 0;
+          const formMask = (flags & 4) !== 0;
           const style = command.state || {};
           const layer = acquireLayerIn(pageMaskScope);
           const layerCtx = layer ? layer.getContext('2d') : null;
@@ -3014,6 +3015,7 @@ export function createPsPageRenderer({
               selection,
               style,
               gray: false,
+              formMask,
             });
             break;
           }
@@ -3025,6 +3027,7 @@ export function createPsPageRenderer({
             style,
             isolated,
             gray,
+            formMask,
             selection,
           });
           target = layerCtx;
@@ -3078,7 +3081,7 @@ export function createPsPageRenderer({
           target.save();
           target.setTransform(1, 0, 0, 1, 0, 0);
           target.globalCompositeOperation = blendModeName(frame.style.blendMode);
-          target.globalAlpha = alphaValue(frame.style.fillAlpha);
+          target.globalAlpha = frame.formMask ? 1 : alphaValue(frame.style.fillAlpha);
           target.drawImage(layer, 0, 0);
           target.restore();
           if (pageMaskScope.layers.length < 4) pageMaskScope.layers.push(layer);

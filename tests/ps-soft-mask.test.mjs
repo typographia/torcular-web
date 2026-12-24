@@ -685,3 +685,51 @@ test('isolated gray groups gray the buffer before compositing', async () => {
     ),
   );
 });
+
+test('form mask groups mask the whole form once with its invocation blend', async () => {
+  const target = createFakeTarget(100, 100);
+  const factory = createSurfaceFactory();
+  const maskSpec = {
+    id: 30,
+    bbox: [0, 0, 100, 100],
+    luminosity: false,
+    backdrop: null,
+    transfer: null,
+    commands: groupCommands(),
+  };
+  const renderer = createPsPageRenderer({
+    canvas: target.canvas,
+    vm: { softMaskInfo: (id) => (id === 30 ? maskSpec : null) },
+    dpi: 72,
+    createTileCanvas: factory.createTileCanvas,
+  });
+  const outerState = { ...paintState(), fillAlpha: 0.5, blendMode: 1 };
+  const innerState = { ...paintState(), fillAlpha: 0.5, blendMode: 1 };
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 40, args: [30, 0, 0, 0, 0, 0, 0, 0], state: outerState },
+    { opcode: 44, args: [4, 0, 0, 0, 0, 0, 0, 0], state: outerState },
+    { opcode: 4, args: [0, 0, 100, 100, 0, 0, 0, 0], state: innerState },
+    { opcode: 6, args: [0, 0, 0, 0, 0, 0, 0, 0], state: innerState },
+    { opcode: 45, args: [], state: outerState },
+    { opcode: 41, args: [], state: outerState },
+  ]);
+  assert.equal(factory.surfaces.length, 2, 'group layer and mask surface');
+  const [layer, mask] = factory.surfaces;
+  const layerFill = layer.log.find((entry) => entry.call === 'fill');
+  assert.ok(layerFill);
+  assert.equal(layerFill.alpha, 0.5, 'content keeps the invocation alpha');
+  const masked = layer.log.find(
+    (entry) =>
+      entry.call === 'drawImage' &&
+      entry.image === mask &&
+      entry.composite === 'destination-in',
+  );
+  assert.ok(masked, 'soft mask multiplies the form group layer');
+  const composite = target.log.find(
+    (entry) => entry.call === 'drawImage' && entry.image === layer,
+  );
+  assert.ok(composite);
+  assert.equal(composite.alpha, 1, 'form group alpha is not applied twice');
+  assert.equal(composite.composite, 'multiply');
+});
