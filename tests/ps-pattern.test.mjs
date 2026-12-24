@@ -50,6 +50,7 @@ function createFakeTarget(width = 100, height = 100, log = []) {
       }
       log.push({ call: 'restore' });
     },
+    clearRect() {},
     beginPath() {
       log.push({ call: 'beginPath' });
     },
@@ -715,4 +716,58 @@ test('tiling pattern cells can select a nested tiling pattern', async () => {
   );
   assert.ok(nestedDraw, 'nested tile surface is drawn into the outer tile cell');
   assert.equal(renderer.stats().skippedPatterns, 0);
+});
+
+test('tiling pattern cells apply soft masks to their marks', async () => {
+  const log = [];
+  const { canvas } = createFakeTarget(100, 100, log);
+  const { createTileCanvas, surfaces } = createTileFactory();
+  const maskSpec = {
+    id: 20,
+    bbox: [0, 0, 10, 10],
+    luminosity: false,
+    backdrop: null,
+    transfer: null,
+    commands: [
+      { opcode: 4, args: [0, 0, 10, 10, 0, 0, 0, 0], state: null },
+      { opcode: 6, args: [0, 0, 0, 0, 0, 0, 0, 0], state: tileStyle() },
+    ],
+  };
+  const spec = coloredPatternSpec({
+    commands: [
+      { opcode: 40, args: [20, 0, 0, 0, 0, 0, 0, 0], state: null },
+      { opcode: 4, args: [0, 0, 10, 10, 0, 0, 0, 0], state: null },
+      { opcode: 6, args: [0, 0, 0, 0, 0, 0, 0, 0], state: tileStyle() },
+      { opcode: 41, args: [], state: null },
+    ],
+  });
+  const renderer = createPsPageRenderer({
+    canvas,
+    vm: {
+      patternInfo: (id) => (id === 7 ? spec : null),
+      softMaskInfo: (id) => (id === 20 ? maskSpec : null),
+    },
+    dpi: 72,
+    createTileCanvas,
+  });
+  const state = baseState();
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 38, args: [7, 1, 0, 0, 1, 0, 0, 1], state },
+    { opcode: 4, args: [0, 0, 10, 10], state },
+    { opcode: 6, args: [], state },
+  ]);
+  assert.ok(surfaces.length >= 3, 'tile, mask and layer surfaces are allocated');
+  assert.ok(
+    surfaces.some((surface) =>
+      surface.log.some(
+        (entry) =>
+          entry.call === 'drawImage' &&
+          entry.composite === 'destination-in' &&
+          entry.image,
+      ),
+    ),
+    'tile mark layer is masked with the cell soft mask',
+  );
+  assert.equal(renderer.stats().skippedSoftMasks, 0);
 });

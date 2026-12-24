@@ -1626,7 +1626,15 @@ export function createPsPageRenderer({
     return { ...state, fill };
   };
 
-  const paintTileCommands = async (tileCtx, spec, tileBase, tint) => {
+  const paintTileCommands = async (tileCtx, spec, tileBase, tint, tileWidth, tileHeight) => {
+    let paintCtx = tileCtx;
+    const tileMaskScope = {
+      baseMatrix: tileBase,
+      width: tileWidth,
+      height: tileHeight,
+      cache: new Map(),
+      layers: [],
+    };
     const tintCss = tint
       ? `rgb(${Math.max(0, Math.min(255, Math.round(tint[0])))}, ${Math.max(
           0,
@@ -1644,17 +1652,63 @@ export function createPsPageRenderer({
     let localStrokeShading = null;
     let localFillPattern = null;
     let localStrokePattern = null;
+    let localSoftMask = null;
     const localShadingStack = [];
     const localTextClips = [];
+    const withTileMask = async (paint) => {
+      const selection = localSoftMask;
+      if (!selection || !selection.spec) {
+        await paint();
+        return;
+      }
+      const mask = await maskSurfaceFor(selection, tileMaskScope);
+      if (!mask) {
+        skippedSoftMasks += 1;
+        await paint();
+        return;
+      }
+      const layer = acquireLayerIn(tileMaskScope);
+      if (!layer) {
+        skippedSoftMasks += 1;
+        await paint();
+        return;
+      }
+      const layerCtx = layer.getContext('2d');
+      if (!layerCtx) {
+        skippedSoftMasks += 1;
+        await paint();
+        return;
+      }
+      const destCtx = paintCtx;
+      paintCtx = layerCtx;
+      try {
+        await paint();
+      } finally {
+        paintCtx = destCtx;
+      }
+      layerCtx.save();
+      layerCtx.setTransform(1, 0, 0, 1, 0, 0);
+      layerCtx.globalAlpha = 1;
+      layerCtx.globalCompositeOperation = 'destination-in';
+      layerCtx.drawImage(mask, 0, 0);
+      layerCtx.restore();
+      destCtx.save();
+      destCtx.setTransform(1, 0, 0, 1, 0, 0);
+      destCtx.globalCompositeOperation = 'source-over';
+      destCtx.globalAlpha = 1;
+      destCtx.drawImage(layer, 0, 0);
+      destCtx.restore();
+      if (tileMaskScope.layers.length < 4) tileMaskScope.layers.push(layer);
+    };
     for (const command of spec.commands || []) {
       const args = command.args || [];
       const state = command.state || null;
       if (localTextClips.length > 0 && command.opcode !== 12 && command.opcode !== 37) {
         for (const clip of localTextClips) {
-          setTransform(tileCtx, clip.matrix);
-          tileCtx.beginPath();
-          tileCtx.rect(0, -clip.size, clip.size, clip.size);
-          tileCtx.clip('nonzero');
+          setTransform(paintCtx, clip.matrix);
+          paintCtx.beginPath();
+          paintCtx.rect(0, -clip.size, clip.size, clip.size);
+          paintCtx.clip('nonzero');
         }
         localTextClips.length = 0;
       }
@@ -1680,157 +1734,163 @@ export function createPsPageRenderer({
         case 6:
         case 7: {
           if (!state) break;
-          const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
-          const evenodd = command.opcode === 7;
-          if (localFillPattern) {
-            await paintPatternFillOn(
-              tileCtx,
-              tileBase,
-              localSegments,
-              evenodd,
-              localFillPattern,
-              matrix,
-              stateWithTint(state),
-            );
-          } else if (localFillShading) {
-            await paintShadedPathOn(
-              tileCtx,
-              tileBase,
-              localSegments,
-              evenodd,
-              'fill',
-              localFillShading,
-              matrix,
-              state,
-            );
-          } else {
-            tileCtx.save();
-            setTransform(tileCtx, matrix);
-            tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
-            tileCtx.globalAlpha = alphaValue(state.fillAlpha);
-            buildPath(tileCtx, localSegments);
-            tileCtx.fillStyle = tintCss || cssColor(state.fill);
-            tileCtx.fill(evenodd ? 'evenodd' : 'nonzero');
-            tileCtx.restore();
-          }
+          await withTileMask(async () => {
+            const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
+            const evenodd = command.opcode === 7;
+            if (localFillPattern) {
+              await paintPatternFillOn(
+                paintCtx,
+                tileBase,
+                localSegments,
+                evenodd,
+                localFillPattern,
+                matrix,
+                stateWithTint(state),
+              );
+            } else if (localFillShading) {
+              await paintShadedPathOn(
+                paintCtx,
+                tileBase,
+                localSegments,
+                evenodd,
+                'fill',
+                localFillShading,
+                matrix,
+                state,
+              );
+            } else {
+              paintCtx.save();
+              setTransform(paintCtx, matrix);
+              paintCtx.globalCompositeOperation = blendModeName(state.blendMode);
+              paintCtx.globalAlpha = alphaValue(state.fillAlpha);
+              buildPath(paintCtx, localSegments);
+              paintCtx.fillStyle = tintCss || cssColor(state.fill);
+              paintCtx.fill(evenodd ? 'evenodd' : 'nonzero');
+              paintCtx.restore();
+            }
+          });
           localSegments = [];
           break;
         }
         case 8: {
           if (!state) break;
-          const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
-          if (localStrokePattern) {
-            await paintPatternStrokeOn(
-              tileCtx,
-              tileBase,
-              localSegments,
-              localStrokePattern,
-              matrix,
-              stateWithTint(state),
-            );
-          } else if (localStrokeShading) {
-            await paintShadedPathOn(
-              tileCtx,
-              tileBase,
-              localSegments,
-              false,
-              'stroke',
-              localStrokeShading,
-              matrix,
-              state,
-            );
-          } else {
-            tileCtx.save();
-            setTransform(tileCtx, matrix);
-            tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
-            tileCtx.globalAlpha = alphaValue(state.strokeAlpha);
-            buildPath(tileCtx, localSegments);
-            tileCtx.strokeStyle = tintCss || cssColor(state.stroke);
-            tileCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
-            tileCtx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
-            tileCtx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
-            tileCtx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
-            tileCtx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
-            tileCtx.lineDashOffset = Number(state.dashPhase) || 0;
-            tileCtx.stroke();
-            tileCtx.restore();
-          }
+          await withTileMask(async () => {
+            const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
+            if (localStrokePattern) {
+              await paintPatternStrokeOn(
+                paintCtx,
+                tileBase,
+                localSegments,
+                localStrokePattern,
+                matrix,
+                stateWithTint(state),
+              );
+            } else if (localStrokeShading) {
+              await paintShadedPathOn(
+                paintCtx,
+                tileBase,
+                localSegments,
+                false,
+                'stroke',
+                localStrokeShading,
+                matrix,
+                state,
+              );
+            } else {
+              paintCtx.save();
+              setTransform(paintCtx, matrix);
+              paintCtx.globalCompositeOperation = blendModeName(state.blendMode);
+              paintCtx.globalAlpha = alphaValue(state.strokeAlpha);
+              buildPath(paintCtx, localSegments);
+              paintCtx.strokeStyle = tintCss || cssColor(state.stroke);
+              paintCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+              paintCtx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
+              paintCtx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
+              paintCtx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
+              paintCtx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
+              paintCtx.lineDashOffset = Number(state.dashPhase) || 0;
+              paintCtx.stroke();
+              paintCtx.restore();
+            }
+          });
           localSegments = [];
           break;
         }
         case 42:
         case 43: {
           if (!state) break;
-          const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
-          const savedSegments = localSegments.slice();
-          const evenodd = command.opcode === 43;
-          if (localFillPattern) {
-            await paintPatternFillOn(
-              tileCtx,
-              tileBase,
-              savedSegments,
-              evenodd,
-              localFillPattern,
-              matrix,
-              stateWithTint(state),
-            );
-          } else if (localFillShading) {
-            await paintShadedPathOn(
-              tileCtx,
-              tileBase,
-              savedSegments,
-              evenodd,
-              'fill',
-              localFillShading,
-              matrix,
-              state,
-            );
-          } else {
-            tileCtx.save();
-            setTransform(tileCtx, matrix);
-            tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
-            tileCtx.globalAlpha = alphaValue(state.fillAlpha);
-            buildPath(tileCtx, savedSegments);
-            tileCtx.fillStyle = tintCss || cssColor(state.fill);
-            tileCtx.fill(evenodd ? 'evenodd' : 'nonzero');
-            tileCtx.restore();
-          }
-          if (localStrokePattern) {
-            await paintPatternStrokeOn(
-              tileCtx,
-              tileBase,
-              savedSegments,
-              localStrokePattern,
-              matrix,
-              stateWithTint(state),
-            );
-          } else if (localStrokeShading) {
-            await paintShadedPathOn(
-              tileCtx,
-              tileBase,
-              savedSegments,
-              false,
-              'stroke',
-              localStrokeShading,
-              matrix,
-              state,
-            );
-          } else {
-            tileCtx.save();
-            setTransform(tileCtx, matrix);
-            tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
-            tileCtx.globalAlpha = alphaValue(state.strokeAlpha);
-            buildPath(tileCtx, savedSegments);
-            tileCtx.strokeStyle = tintCss || cssColor(state.stroke);
-            tileCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
-            tileCtx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
-            tileCtx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
-            tileCtx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
-            tileCtx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
-            tileCtx.lineDashOffset = Number(state.dashPhase) || 0;
-            tileCtx.stroke();
-            tileCtx.restore();
-          }
+          await withTileMask(async () => {
+            const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
+            const savedSegments = localSegments.slice();
+            const evenodd = command.opcode === 43;
+            if (localFillPattern) {
+              await paintPatternFillOn(
+                paintCtx,
+                tileBase,
+                savedSegments,
+                evenodd,
+                localFillPattern,
+                matrix,
+                stateWithTint(state),
+              );
+            } else if (localFillShading) {
+              await paintShadedPathOn(
+                paintCtx,
+                tileBase,
+                savedSegments,
+                evenodd,
+                'fill',
+                localFillShading,
+                matrix,
+                state,
+              );
+            } else {
+              paintCtx.save();
+              setTransform(paintCtx, matrix);
+              paintCtx.globalCompositeOperation = blendModeName(state.blendMode);
+              paintCtx.globalAlpha = alphaValue(state.fillAlpha);
+              buildPath(paintCtx, savedSegments);
+              paintCtx.fillStyle = tintCss || cssColor(state.fill);
+              paintCtx.fill(evenodd ? 'evenodd' : 'nonzero');
+              paintCtx.restore();
+            }
+            if (localStrokePattern) {
+              await paintPatternStrokeOn(
+                paintCtx,
+                tileBase,
+                savedSegments,
+                localStrokePattern,
+                matrix,
+                stateWithTint(state),
+              );
+            } else if (localStrokeShading) {
+              await paintShadedPathOn(
+                paintCtx,
+                tileBase,
+                savedSegments,
+                false,
+                'stroke',
+                localStrokeShading,
+                matrix,
+                state,
+              );
+            } else {
+              paintCtx.save();
+              setTransform(paintCtx, matrix);
+              paintCtx.globalCompositeOperation = blendModeName(state.blendMode);
+              paintCtx.globalAlpha = alphaValue(state.strokeAlpha);
+              buildPath(paintCtx, savedSegments);
+              paintCtx.strokeStyle = tintCss || cssColor(state.stroke);
+              paintCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+              paintCtx.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
+              paintCtx.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
+              paintCtx.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
+              paintCtx.setLineDash(Array.isArray(state.dash) ? state.dash : []);
+              paintCtx.lineDashOffset = Number(state.dashPhase) || 0;
+              paintCtx.stroke();
+              paintCtx.restore();
+            }
+          });
           localSegments = [];
           break;
         }
@@ -1838,34 +1898,38 @@ export function createPsPageRenderer({
         case 19: {
           if (!state) break;
           const matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
-          setTransform(tileCtx, matrix);
-          buildPath(tileCtx, localSegments);
-          tileCtx.clip(command.opcode === 19 ? 'evenodd' : 'nonzero');
+          setTransform(paintCtx, matrix);
+          buildPath(paintCtx, localSegments);
+          paintCtx.clip(command.opcode === 19 ? 'evenodd' : 'nonzero');
           break;
         }
         case 20:
-          tileCtx.save();
+          paintCtx.save();
           localSaveDepth += 1;
           localShadingStack.push({
             fillShading: localFillShading,
             strokeShading: localStrokeShading,
             fillPattern: localFillPattern,
             strokePattern: localStrokePattern,
+            softMask: localSoftMask,
           });
           break;
         case 21:
           if (localSaveDepth > 0) {
-            tileCtx.restore();
+            paintCtx.restore();
             localSaveDepth -= 1;
             const savedShading = localShadingStack.pop();
             localFillShading = savedShading ? savedShading.fillShading : null;
             localStrokeShading = savedShading ? savedShading.strokeShading : null;
             localFillPattern = savedShading ? savedShading.fillPattern : null;
             localStrokePattern = savedShading ? savedShading.strokePattern : null;
+            localSoftMask = savedShading ? savedShading.softMask : null;
           }
           break;
         case 34:
-          await paintShadingOn(tileCtx, tileBase, command);
+          await withTileMask(async () => {
+            await paintShadingOn(paintCtx, tileBase, command);
+          });
           break;
         case 35:
           localFillShading = resolveShadingSelection(command, localFillShading);
@@ -1880,6 +1944,12 @@ export function createPsPageRenderer({
         case 39:
           localStrokePattern = resolvePatternSelection(command);
           localStrokeShading = null;
+          break;
+        case 40:
+          localSoftMask = resolveSoftMaskSelection(command);
+          break;
+        case 41:
+          localSoftMask = null;
           break;
         case 12:
         case 37: {
@@ -1913,29 +1983,31 @@ export function createPsPageRenderer({
           let matrix = multiplyMatrix(tileBase, state.ctm || IDENTITY);
           matrix = multiplyMatrix(matrix, textMatrix);
           if (rise) matrix = multiplyMatrix(matrix, translateMatrix(0, rise));
-          tileCtx.save();
-          tileCtx.font = `${size}px ${familyFor(fontId)}`;
-          setTransform(tileCtx, matrix);
-          tileCtx.textBaseline = 'alphabetic';
-          tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
           const drawsFill =
             renderMode === 0 || renderMode === 2 || renderMode === 4 || renderMode === 6;
           const drawsStroke =
             renderMode === 1 || renderMode === 2 || renderMode === 5 || renderMode === 6;
           const clips =
             renderMode === 4 || renderMode === 5 || renderMode === 6 || renderMode === 7;
-          if (drawsFill) {
-            tileCtx.globalAlpha = alphaValue(state.fillAlpha);
-            tileCtx.fillStyle = tintCss || cssColor(state.fill);
-            tileCtx.fillText(glyph, 0, 0);
-          }
-          if (drawsStroke) {
-            tileCtx.globalAlpha = alphaValue(state.strokeAlpha);
-            tileCtx.strokeStyle = tintCss || cssColor(state.stroke);
-            tileCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
-            tileCtx.strokeText(glyph, 0, 0);
-          }
-          tileCtx.restore();
+          await withTileMask(async () => {
+            paintCtx.save();
+            paintCtx.font = `${size}px ${familyFor(fontId)}`;
+            setTransform(paintCtx, matrix);
+            paintCtx.textBaseline = 'alphabetic';
+            paintCtx.globalCompositeOperation = blendModeName(state.blendMode);
+            if (drawsFill) {
+              paintCtx.globalAlpha = alphaValue(state.fillAlpha);
+              paintCtx.fillStyle = tintCss || cssColor(state.fill);
+              paintCtx.fillText(glyph, 0, 0);
+            }
+            if (drawsStroke) {
+              paintCtx.globalAlpha = alphaValue(state.strokeAlpha);
+              paintCtx.strokeStyle = tintCss || cssColor(state.stroke);
+              paintCtx.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+              paintCtx.strokeText(glyph, 0, 0);
+            }
+            paintCtx.restore();
+          });
           if (clips) localTextClips.push({ matrix: matrix.slice(), size });
           break;
         }
@@ -1958,12 +2030,14 @@ export function createPsPageRenderer({
           let matrix = multiplyMatrix(tileBase, ctm);
           matrix = multiplyMatrix(matrix, translateMatrix(0, 1));
           matrix = multiplyMatrix(matrix, scaleMatrix(1, -1));
-          tileCtx.save();
-          setTransform(tileCtx, matrix);
-          tileCtx.globalCompositeOperation = blendModeName(state.blendMode);
-          tileCtx.globalAlpha = alphaValue(state.fillAlpha);
-          tileCtx.drawImage(bitmap, 0, 0, 1, 1);
-          tileCtx.restore();
+          await withTileMask(async () => {
+            paintCtx.save();
+            setTransform(paintCtx, matrix);
+            paintCtx.globalCompositeOperation = blendModeName(state.blendMode);
+            paintCtx.globalAlpha = alphaValue(state.fillAlpha);
+            paintCtx.drawImage(bitmap, 0, 0, 1, 1);
+            paintCtx.restore();
+          });
           break;
         }
         default:
@@ -2037,7 +2111,7 @@ export function createPsPageRenderer({
               (top * cellH) / height,
             ];
           }
-          await paintTileCommands(tileCtx, spec, tileBase, spec.colored ? null : tint);
+          await paintTileCommands(tileCtx, spec, tileBase, spec.colored ? null : tint, cellW, cellH);
           return surface;
         } catch {
           return null;
@@ -2236,9 +2310,10 @@ export function createPsPageRenderer({
     return { id, spec };
   };
 
-  const paintMaskCommands = async (surface, spec) => {
+  const paintMaskCommands = async (surface, spec, scope) => {
     const initialCtx = surface.getContext('2d');
     if (!initialCtx) return false;
+    const maskBase = scope.baseMatrix;
     let activeCtx = initialCtx;
     let localSegments = [];
     let localSaveDepth = 0;
@@ -2254,13 +2329,13 @@ export function createPsPageRenderer({
         await paint();
         return;
       }
-      const mask = await softMaskSurfaceFor(selection);
+      const mask = await maskSurfaceFor(selection, scope);
       if (!mask) {
         skippedSoftMasks += 1;
         await paint();
         return;
       }
-      const layer = acquireSoftMaskLayer();
+      const layer = acquireLayerIn(scope);
       if (!layer) {
         skippedSoftMasks += 1;
         await paint();
@@ -2291,7 +2366,7 @@ export function createPsPageRenderer({
       destCtx.globalAlpha = 1;
       destCtx.drawImage(layer, 0, 0);
       destCtx.restore();
-      if (layerSurfaces.length < 4) layerSurfaces.push(layer);
+      if (scope.layers.length < 4) scope.layers.push(layer);
     };
     const localTextClips = [];
     for (const command of spec.commands || []) {
@@ -2329,12 +2404,12 @@ export function createPsPageRenderer({
         case 7: {
           if (!state) break;
           await withLocalMask(async () => {
-            const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+            const matrix = multiplyMatrix(maskBase, state.ctm || IDENTITY);
             const evenodd = command.opcode === 7;
             if (localFillPattern) {
               await paintPatternFillOn(
                 activeCtx,
-                base,
+                maskBase,
                 localSegments,
                 evenodd,
                 localFillPattern,
@@ -2344,7 +2419,7 @@ export function createPsPageRenderer({
             } else if (localFillShading) {
               await paintShadedPathOn(
                 activeCtx,
-                base,
+                maskBase,
                 localSegments,
                 evenodd,
                 'fill',
@@ -2369,11 +2444,11 @@ export function createPsPageRenderer({
         case 8: {
           if (!state) break;
           await withLocalMask(async () => {
-            const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+            const matrix = multiplyMatrix(maskBase, state.ctm || IDENTITY);
             if (localStrokePattern) {
               await paintPatternStrokeOn(
                 activeCtx,
-                base,
+                maskBase,
                 localSegments,
                 localStrokePattern,
                 matrix,
@@ -2382,7 +2457,7 @@ export function createPsPageRenderer({
             } else if (localStrokeShading) {
               await paintShadedPathOn(
                 activeCtx,
-                base,
+                maskBase,
                 localSegments,
                 false,
                 'stroke',
@@ -2414,13 +2489,13 @@ export function createPsPageRenderer({
         case 43: {
           if (!state) break;
           await withLocalMask(async () => {
-            const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+            const matrix = multiplyMatrix(maskBase, state.ctm || IDENTITY);
             const savedSegments = localSegments.slice();
             const evenodd = command.opcode === 43;
             if (localFillPattern) {
               await paintPatternFillOn(
                 activeCtx,
-                base,
+                maskBase,
                 savedSegments,
                 evenodd,
                 localFillPattern,
@@ -2430,7 +2505,7 @@ export function createPsPageRenderer({
             } else if (localFillShading) {
               await paintShadedPathOn(
                 activeCtx,
-                base,
+                maskBase,
                 savedSegments,
                 evenodd,
                 'fill',
@@ -2451,7 +2526,7 @@ export function createPsPageRenderer({
             if (localStrokePattern) {
               await paintPatternStrokeOn(
                 activeCtx,
-                base,
+                maskBase,
                 savedSegments,
                 localStrokePattern,
                 matrix,
@@ -2460,7 +2535,7 @@ export function createPsPageRenderer({
             } else if (localStrokeShading) {
               await paintShadedPathOn(
                 activeCtx,
-                base,
+                maskBase,
                 savedSegments,
                 false,
                 'stroke',
@@ -2491,7 +2566,7 @@ export function createPsPageRenderer({
         case 9:
         case 19: {
           if (!state) break;
-          const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+          const matrix = multiplyMatrix(maskBase, state.ctm || IDENTITY);
           setTransform(activeCtx, matrix);
           buildPath(activeCtx, localSegments);
           activeCtx.clip(command.opcode === 19 ? 'evenodd' : 'nonzero');
@@ -2522,7 +2597,7 @@ export function createPsPageRenderer({
           break;
         case 34:
           await withLocalMask(async () => {
-            await paintShadingOn(activeCtx, base, command);
+            await paintShadingOn(activeCtx, maskBase, command);
           });
           break;
         case 35:
@@ -2574,21 +2649,21 @@ export function createPsPageRenderer({
                 textMatrixValue(12, 0),
               ]
             : [args[1], args[2], args[3], args[4], args[5], args[6]];
-          let matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+          let matrix = multiplyMatrix(maskBase, state.ctm || IDENTITY);
           matrix = multiplyMatrix(matrix, textMatrix);
           if (rise) matrix = multiplyMatrix(matrix, translateMatrix(0, rise));
+          const drawsFill =
+            renderMode === 0 || renderMode === 2 || renderMode === 4 || renderMode === 6;
+          const drawsStroke =
+            renderMode === 1 || renderMode === 2 || renderMode === 5 || renderMode === 6;
+          const clips =
+            renderMode === 4 || renderMode === 5 || renderMode === 6 || renderMode === 7;
           await withLocalMask(async () => {
             activeCtx.save();
             activeCtx.font = `${size}px ${familyFor(fontId)}`;
             setTransform(activeCtx, matrix);
             activeCtx.textBaseline = 'alphabetic';
             activeCtx.globalCompositeOperation = blendModeName(state.blendMode);
-            const drawsFill =
-              renderMode === 0 || renderMode === 2 || renderMode === 4 || renderMode === 6;
-            const drawsStroke =
-              renderMode === 1 || renderMode === 2 || renderMode === 5 || renderMode === 6;
-            const clips =
-              renderMode === 4 || renderMode === 5 || renderMode === 6 || renderMode === 7;
             if (drawsFill) {
               activeCtx.globalAlpha = alphaValue(state.fillAlpha);
               activeCtx.fillStyle = cssColor(state.fill);
@@ -2616,7 +2691,7 @@ export function createPsPageRenderer({
           }
           if (!bitmap) bitmap = await decodeImage(id);
           if (!bitmap) continue;
-          let matrix = multiplyMatrix(base, ctm);
+          let matrix = multiplyMatrix(maskBase, ctm);
           matrix = multiplyMatrix(matrix, translateMatrix(0, 1));
           matrix = multiplyMatrix(matrix, scaleMatrix(1, -1));
           await withLocalMask(async () => {
@@ -2636,15 +2711,17 @@ export function createPsPageRenderer({
     return true;
   };
 
-  const softMaskSurfaceFor = async (selection) => {
-    if (softMaskSurfaces.has(selection.id)) {
-      return await softMaskSurfaces.get(selection.id);
+  const maskSurfaceFor = async (selection, scope) => {
+    if (scope.cache.has(selection.id)) {
+      return await scope.cache.get(selection.id);
     }
     const promise = (async () => {
       try {
         const spec = selection.spec;
         if (!spec) return null;
-        const surface = makeTileSurface(width, height);
+        const surfaceWidth = scope.width;
+        const surfaceHeight = scope.height;
+        const surface = makeTileSurface(surfaceWidth, surfaceHeight);
         if (!surface) return null;
         const ctx = surface.getContext('2d');
         if (!ctx) return null;
@@ -2652,13 +2729,13 @@ export function createPsPageRenderer({
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.globalAlpha = 1;
         ctx.globalCompositeOperation = 'source-over';
-        ctx.clearRect(0, 0, width, height);
+        ctx.clearRect(0, 0, surfaceWidth, surfaceHeight);
         if (spec.luminosity) {
           ctx.fillStyle = cssRgba(spec.backdrop || [0, 0, 0, 1]);
-          ctx.fillRect(0, 0, width, height);
+          ctx.fillRect(0, 0, surfaceWidth, surfaceHeight);
         }
         ctx.restore();
-        if (!(await paintMaskCommands(surface, spec))) return null;
+        if (!(await paintMaskCommands(surface, spec, scope))) return null;
         if (spec.luminosity || spec.transfer) {
           if (
             typeof ctx.getImageData !== 'function' ||
@@ -2666,7 +2743,7 @@ export function createPsPageRenderer({
           ) {
             return null;
           }
-          const image = ctx.getImageData(0, 0, width, height);
+          const image = ctx.getImageData(0, 0, surfaceWidth, surfaceHeight);
           const data = image.data;
           for (let index = 0; index < data.length; index += 4) {
             let value = spec.luminosity
@@ -2685,25 +2762,27 @@ export function createPsPageRenderer({
         return null;
       }
     })();
-    softMaskSurfaces.set(selection.id, promise);
+    scope.cache.set(selection.id, promise);
     return await promise;
   };
 
-  const acquireSoftMaskLayer = () => {
-    while (layerSurfaces.length > 0) {
-      const surface = layerSurfaces.pop();
-      if (!surface || surface.width !== width || surface.height !== height) continue;
+  const acquireLayerIn = (scope) => {
+    const surfaceWidth = scope.width;
+    const surfaceHeight = scope.height;
+    while (scope.layers.length > 0) {
+      const surface = scope.layers.pop();
+      if (!surface || surface.width !== surfaceWidth || surface.height !== surfaceHeight) continue;
       const ctx = surface.getContext('2d');
       if (!ctx) continue;
       ctx.save();
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.globalAlpha = 1;
       ctx.globalCompositeOperation = 'source-over';
-      ctx.clearRect(0, 0, width, height);
+      ctx.clearRect(0, 0, surfaceWidth, surfaceHeight);
       ctx.restore();
       return surface;
     }
-    const surface = makeTileSurface(width, height);
+    const surface = makeTileSurface(surfaceWidth, surfaceHeight);
     if (!surface) return null;
     const ctx = surface.getContext('2d');
     if (!ctx) return null;
@@ -2711,10 +2790,23 @@ export function createPsPageRenderer({
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
-    ctx.clearRect(0, 0, width, height);
+    ctx.clearRect(0, 0, surfaceWidth, surfaceHeight);
     ctx.restore();
     return surface;
   };
+
+  const pageMaskScope = {
+    baseMatrix: base,
+    width,
+    height,
+    cache: softMaskSurfaces,
+    layers: layerSurfaces,
+  };
+
+  const softMaskSurfaceFor = async (selection) =>
+    maskSurfaceFor(selection, pageMaskScope);
+
+  const acquireSoftMaskLayer = () => acquireLayerIn(pageMaskScope);
 
   const withSoftMask = async (paint) => {
     if (!activeSoftMask || softMaskBypass) {
