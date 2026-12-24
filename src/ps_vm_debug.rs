@@ -12,7 +12,7 @@ use torcular_content::ps_vm::{
     compile_program_spanned, parse_ps_program_spanned, ContextRegister, ControlRegister,
     DebugRegister, FontMetrics, HostCommand, HostRegister, ImageFilter, ImageSpec, PageContent,
     PageSnapshot, RunOutcome, StepOutcome, TraceFrame, Vm, VmCheckpoint, VmErrorReport, VmMode,
-    HOST_COMMAND_ARGS,
+    VmShading, VmShadingKind, HOST_COMMAND_ARGS,
 };
 
 fn error_js(error: impl std::fmt::Display) -> JsValue {
@@ -365,6 +365,114 @@ fn debug_register(name: &str) -> Result<DebugRegister, JsValue> {
     })
 }
 
+fn shading_js(id: u32, shading: &VmShading) -> JsValue {
+    let object = js_sys::Object::new();
+    set_property(&object, "id", JsValue::from_f64(f64::from(id)));
+    set_property(
+        &object,
+        "matrix",
+        number_array(&shading.matrix.map(f64::from)).into(),
+    );
+    match &shading.kind {
+        VmShadingKind::Axial { start, end } => {
+            set_property(&object, "kind", JsValue::from_str("axial"));
+            set_property(
+                &object,
+                "start",
+                number_array(&[f64::from(start[0]), f64::from(start[1])]).into(),
+            );
+            set_property(
+                &object,
+                "end",
+                number_array(&[f64::from(end[0]), f64::from(end[1])]).into(),
+            );
+            set_property(
+                &object,
+                "coords",
+                number_array(&[
+                    f64::from(start[0]),
+                    f64::from(start[1]),
+                    f64::from(end[0]),
+                    f64::from(end[1]),
+                ])
+                .into(),
+            );
+        }
+        VmShadingKind::Radial {
+            start,
+            start_radius,
+            end,
+            end_radius,
+        } => {
+            set_property(&object, "kind", JsValue::from_str("radial"));
+            set_property(
+                &object,
+                "start",
+                number_array(&[f64::from(start[0]), f64::from(start[1])]).into(),
+            );
+            set_property(
+                &object,
+                "end",
+                number_array(&[f64::from(end[0]), f64::from(end[1])]).into(),
+            );
+            set_property(
+                &object,
+                "startRadius",
+                JsValue::from_f64(f64::from(*start_radius)),
+            );
+            set_property(
+                &object,
+                "endRadius",
+                JsValue::from_f64(f64::from(*end_radius)),
+            );
+            set_property(
+                &object,
+                "coords",
+                number_array(&[
+                    f64::from(start[0]),
+                    f64::from(start[1]),
+                    f64::from(*start_radius),
+                    f64::from(end[0]),
+                    f64::from(end[1]),
+                    f64::from(*end_radius),
+                ])
+                .into(),
+            );
+        }
+    }
+    let stops = js_sys::Array::new_with_length(shading.stops.len() as u32);
+    for (index, (offset, color)) in shading.stops.iter().enumerate() {
+        let stop = js_sys::Array::new_with_length(5);
+        stop.set(0, JsValue::from_f64(f64::from(*offset)));
+        for (channel, value) in color.iter().enumerate() {
+            stop.set(channel as u32 + 1, JsValue::from_f64(f64::from(*value)));
+        }
+        stops.set(index as u32, stop.into());
+    }
+    set_property(&object, "stops", stops.into());
+    let extend = js_sys::Array::new_with_length(2);
+    extend.set(0, JsValue::from_bool(shading.extend[0]));
+    extend.set(1, JsValue::from_bool(shading.extend[1]));
+    set_property(&object, "extend", extend.into());
+    set_property(
+        &object,
+        "background",
+        match shading.background {
+            Some(color) => number_array(&color.map(f64::from)).into(),
+            None => JsValue::NULL,
+        },
+    );
+    set_property(
+        &object,
+        "bbox",
+        match shading.bbox {
+            Some(bbox) => number_array(&bbox.map(f64::from)).into(),
+            None => JsValue::NULL,
+        },
+    );
+    object.into()
+}
+
 /// One independent JS-facing PostScript VM instance.  Create two (one for the
 /// original side, one for the translated side) rather than sharing state.
 #[wasm_bindgen]
@@ -529,7 +637,7 @@ impl TorcularPsVm {
         span_js(self.vm.source_span(proc, pc))
     }
 
-    /// Encodes a self-contained `PSVC` v8 checkpoint for the unit host.
+    /// Encodes a self-contained `PSVC` v9 checkpoint for the unit host.
     pub fn checkpoint(&self) -> Result<Vec<u8>, JsValue> {
         self.vm.checkpoint().encode().map_err(error_js)
     }
@@ -894,7 +1002,17 @@ impl TorcularPsVm {
         object.into()
     }
 
-    /// Encodes a compact `PSPS` v5 page snapshot.  The program IR is kept by
+    /// Boxed shading geometry and stops for `id` used by the Canvas2D
+    /// renderer, or null when the shading id is not registered.
+    #[wasm_bindgen(js_name = shadingInfo)]
+    pub fn shading_info(&self, id: u32) -> JsValue {
+        let Some(shading) = self.vm.shading_spec(id) else {
+            return JsValue::NULL;
+        };
+        shading_js(id, shading)
+    }
+
+    /// Encodes a compact `PSPS` v6 page snapshot.  The program IR is kept by
     /// this VM and replaced by its 32-byte digest in the payload, so a page
     /// jump snapshot stays small regardless of program size.
     #[wasm_bindgen(js_name = pageSnapshot)]
@@ -919,7 +1037,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes a self-contained `PSPC` v8 page content (program IR + context
+    /// Encodes a self-contained `PSPC` v9 page content (program IR + context
     /// + compact VM snapshot).  Unlike `pageSnapshot`, this can be restored
     /// without separately retaining the program IR.
     #[wasm_bindgen(js_name = pageContent)]
@@ -929,7 +1047,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes minimal `PSPC` v8 page content: page program IR + context
+    /// Encodes minimal `PSPC` v9 page content: page program IR + context
     /// registers only (no VM stacks/dicts/save snapshot).  Use this when the
     /// page PS is self-contained and starts from a fresh VM.
     #[wasm_bindgen(js_name = pageProgramContent)]
@@ -939,7 +1057,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Restores a self-contained `PSPC` v8 page content, replacing the loaded
+    /// Restores a self-contained `PSPC` v9 page content, replacing the loaded
     /// program and VM state.  Debug counters and breakpoints are reset.
     #[wasm_bindgen(js_name = restorePageContent)]
     pub fn restore_page_content(&mut self, bytes: &[u8]) -> Result<(), JsValue> {

@@ -37,10 +37,11 @@
 //     and shaping are not resolved; the glyph face is the host's choice.
 //     `fontResolver(fontId)` can supply a CSS family (or
 //     `{family, weight, style}`).
-//   - Soft masks and patterns remain unsupported.  Blend modes are mapped from
-//     the numeric `state.blendMode` register to Canvas compositing; text clip
-//     modes (4..7) use a conservative glyph box because Canvas2D has no
-//     glyph-outline path API.
+//   - Soft masks and tiling patterns remain unsupported; axial/radial
+//     shading fills, strokes and `sh` paint with Canvas gradients.  Blend
+//     modes are mapped from the numeric `state.blendMode` register to Canvas
+//     compositing; text clip modes (4..7) use a conservative glyph box because
+//     Canvas2D has no glyph-outline path API.
 //   - Raw and DCT/JPX images decode here; CCITT/JBIG2 payloads need a host
 //     `imageDecoder(id, vm)` callback returning a CanvasImageSource/ImageBitmap
 //     (or null).  No CCITT/JBIG2 decoder is bundled in the browser example.
@@ -69,6 +70,263 @@ export function translateMatrix(x, y) {
 
 export function scaleMatrix(x, y) {
   return [x, 0, 0, y, 0, 0];
+}
+
+export function invertMatrix(matrix) {
+  const [a, b, c, d, e, f] = matrix;
+  const det = a * d - b * c;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return null;
+  return [
+    d / det,
+    -b / det,
+    -c / det,
+    a / det,
+    (c * f - d * e) / det,
+    (b * e - a * f) / det,
+  ];
+}
+
+function normalizeMatrix(value) {
+  if (!Array.isArray(value) || value.length !== 6) return null;
+  const matrix = value.map(Number);
+  return matrix.every(Number.isFinite) ? matrix : null;
+}
+
+function normalizeColor(value) {
+  if (!Array.isArray(value) || value.length < 4) return null;
+  const color = value.slice(0, 4).map(Number);
+  return color.every(Number.isFinite) ? color : null;
+}
+
+function cssRgba(color) {
+  const [r, g, b, a] = color;
+  const channel = (value) => Math.max(0, Math.min(255, Math.round(value * 255)));
+  const alpha = Math.max(0, Math.min(1, a));
+  return `rgba(${channel(r)}, ${channel(g)}, ${channel(b)}, ${alpha})`;
+}
+
+function normalizeShadingSpec(raw, id) {
+  if (!raw || typeof raw !== 'object') return null;
+  const kind = raw.kind === 'radial' ? 'radial' : raw.kind === 'axial' ? 'axial' : null;
+  if (!kind) return null;
+  const coords = Array.isArray(raw.coords) ? raw.coords.map(Number) : [];
+  let start = Array.isArray(raw.start) ? raw.start.slice(0, 2).map(Number) : null;
+  let end = Array.isArray(raw.end) ? raw.end.slice(0, 2).map(Number) : null;
+  let startRadius = Number(raw.startRadius);
+  let endRadius = Number(raw.endRadius);
+  if (kind === 'axial') {
+    if (!start && coords.length >= 4) start = [coords[0], coords[1]];
+    if (!end && coords.length >= 4) end = [coords[2], coords[3]];
+  } else {
+    if (coords.length >= 6) {
+      if (!start) start = [coords[0], coords[1]];
+      if (!Number.isFinite(startRadius)) startRadius = coords[2];
+      if (!end) end = [coords[3], coords[4]];
+      if (!Number.isFinite(endRadius)) endRadius = coords[5];
+    }
+  }
+  if (
+    !start ||
+    !end ||
+    start.length !== 2 ||
+    end.length !== 2 ||
+    !start.every(Number.isFinite) ||
+    !end.every(Number.isFinite)
+  ) {
+    return null;
+  }
+  if (kind === 'radial') {
+    if (!Number.isFinite(startRadius)) startRadius = 0;
+    if (!Number.isFinite(endRadius)) endRadius = 0;
+    startRadius = Math.max(0, startRadius);
+    endRadius = Math.max(0, endRadius);
+  }
+  const rawStops = Array.isArray(raw.stops) ? raw.stops : [];
+  const stops = [];
+  for (const entry of rawStops) {
+    let offset;
+    let color;
+    if (Array.isArray(entry) && entry.length >= 5) {
+      offset = Number(entry[0]);
+      color = normalizeColor(entry.slice(1, 5));
+    } else if (Array.isArray(entry) && entry.length === 2) {
+      offset = Number(entry[0]);
+      color = normalizeColor(entry[1]);
+    } else if (entry && typeof entry === 'object') {
+      offset = Number(entry.offset ?? entry[0]);
+      color = normalizeColor(entry.color ?? entry.rgba);
+    }
+    if (!Number.isFinite(offset) || !color) continue;
+    stops.push([Math.max(0, Math.min(1, offset)), color]);
+  }
+  if (stops.length === 0) return null;
+  stops.sort((left, right) => left[0] - right[0]);
+  const extendRaw = Array.isArray(raw.extend) ? raw.extend : [false, false];
+  const extend = [Boolean(extendRaw[0]), Boolean(extendRaw[1])];
+  const background = normalizeColor(raw.background);
+  const bboxRaw = Array.isArray(raw.bbox) && raw.bbox.length === 4 ? raw.bbox.map(Number) : null;
+  const bbox = bboxRaw && bboxRaw.every(Number.isFinite) ? bboxRaw : null;
+  return {
+    id: Number(raw.id ?? id),
+    kind,
+    matrix: normalizeMatrix(raw.matrix) || IDENTITY.slice(),
+    start,
+    end,
+    startRadius,
+    endRadius,
+    stops,
+    extend,
+    background,
+    bbox,
+  };
+}
+
+function addGradientStops(gradient, spec) {
+  for (const [offset, color] of spec.stops) {
+    gradient.addColorStop(offset, cssRgba(color));
+  }
+}
+
+function createShadingGradient(target, spec, geometry = null) {
+  const start = geometry?.start || spec.start;
+  const end = geometry?.end || spec.end;
+  if (spec.kind === 'axial') {
+    if (typeof target.createLinearGradient !== 'function') return null;
+    const gradient = target.createLinearGradient(start[0], start[1], end[0], end[1]);
+    addGradientStops(gradient, spec);
+    return gradient;
+  }
+  if (typeof target.createRadialGradient !== 'function') return null;
+  const startRadius = geometry?.startRadius ?? spec.startRadius;
+  const endRadius = geometry?.endRadius ?? spec.endRadius;
+  const gradient = target.createRadialGradient(
+    start[0],
+    start[1],
+    startRadius,
+    end[0],
+    end[1],
+    endRadius,
+  );
+  addGradientStops(gradient, spec);
+  return gradient;
+}
+
+function transformPoint(matrix, point) {
+  return [
+    matrix[0] * point[0] + matrix[2] * point[1] + matrix[4],
+    matrix[1] * point[0] + matrix[3] * point[1] + matrix[5],
+  ];
+}
+
+function shadingGeometryInTransform(spec, matrix) {
+  const start = transformPoint(matrix, spec.start);
+  const end = transformPoint(matrix, spec.end);
+  if (spec.kind === 'axial') return { start, end };
+  const sx = Math.hypot(matrix[0], matrix[1]);
+  const sy = Math.hypot(matrix[2], matrix[3]);
+  const scale = (sx + sy) / 2;
+  return {
+    start,
+    end,
+    startRadius: spec.startRadius * scale,
+    endRadius: spec.endRadius * scale,
+  };
+}
+
+function clipCirclePath(target, center, radius) {
+  if (typeof target.arc !== 'function') return false;
+  target.beginPath();
+  target.arc(center[0], center[1], Math.max(0, radius), 0, Math.PI * 2);
+  return true;
+}
+
+function applyShadingBBoxClip(target, full, spec) {
+  if (!spec.bbox) return;
+  target.setTransform(full[0], full[1], full[2], full[3], full[4], full[5]);
+  const [x0, y0, x1, y1] = spec.bbox;
+  const left = Math.min(x0, x1);
+  const top = Math.min(y0, y1);
+  const width = Math.abs(x1 - x0);
+  const height = Math.abs(y1 - y0);
+  target.beginPath();
+  target.rect(left, top, width, height);
+  target.clip('nonzero');
+}
+
+function applyAxialDomainClip(target, full, spec) {
+  if (spec.extend[0] && spec.extend[1]) return;
+  const dx = spec.end[0] - spec.start[0];
+  const dy = spec.end[1] - spec.start[1];
+  const length = Math.hypot(dx, dy);
+  if (length < 1e-9) return;
+  const nx = -dy / length;
+  const ny = dx / length;
+  const big = 1e7;
+  const t0 = spec.extend[0] ? -big : 0;
+  const t1 = spec.extend[1] ? big : 1;
+  const span = big * Math.max(1, length);
+  const corners = [
+    [spec.start[0] + dx * t0 + nx * span, spec.start[1] + dy * t0 + ny * span],
+    [spec.start[0] + dx * t1 + nx * span, spec.start[1] + dy * t1 + ny * span],
+    [spec.start[0] + dx * t1 - nx * span, spec.start[1] + dy * t1 - ny * span],
+    [spec.start[0] + dx * t0 - nx * span, spec.start[1] + dy * t0 - ny * span],
+  ];
+  target.setTransform(full[0], full[1], full[2], full[3], full[4], full[5]);
+  target.beginPath();
+  target.moveTo(corners[0][0], corners[0][1]);
+  for (const corner of corners.slice(1)) target.lineTo(corner[0], corner[1]);
+  target.closePath();
+  target.clip('nonzero');
+}
+
+function applyRadialDomainClip(target, full, spec) {
+  if (spec.extend[0] && spec.extend[1]) return;
+  const dx = spec.end[0] - spec.start[0];
+  const dy = spec.end[1] - spec.start[1];
+  if (Math.hypot(dx, dy) > 1e-6) return;
+  if (typeof target.arc !== 'function') return;
+  const center = spec.start;
+  const r0 = spec.startRadius;
+  const r1 = spec.endRadius;
+  if (Math.abs(r0 - r1) < 1e-9) return;
+  const increasing = r1 > r0;
+  const inner = Math.min(r0, r1);
+  const outer = Math.max(r0, r1);
+  target.setTransform(full[0], full[1], full[2], full[3], full[4], full[5]);
+  if (increasing) {
+    if (!spec.extend[1] && clipCirclePath(target, center, outer)) {
+      target.clip('nonzero');
+    }
+    if (!spec.extend[0] && inner > 0 && typeof target.rect === 'function') {
+      const big = 1e7;
+      target.beginPath();
+      target.rect(-big, -big, 2 * big, 2 * big);
+      target.moveTo(center[0] + inner, center[1]);
+      target.arc(center[0], center[1], inner, 0, Math.PI * 2);
+      target.clip('evenodd');
+    }
+  } else {
+    if (!spec.extend[0] && clipCirclePath(target, center, outer)) {
+      target.clip('nonzero');
+    }
+    if (!spec.extend[1] && inner > 0 && typeof target.rect === 'function') {
+      const big = 1e7;
+      target.beginPath();
+      target.rect(-big, -big, 2 * big, 2 * big);
+      target.moveTo(center[0] + inner, center[1]);
+      target.arc(center[0], center[1], inner, 0, Math.PI * 2);
+      target.clip('evenodd');
+    }
+  }
+}
+
+function applyShadingClip(target, full, spec) {
+  applyShadingBBoxClip(target, full, spec);
+  if (spec.kind === 'axial') {
+    applyAxialDomainClip(target, full, spec);
+  } else {
+    applyRadialDomainClip(target, full, spec);
+  }
 }
 
 // Numeric `HostRegister::BlendMode` order matches torcular-display::BlendMode.
@@ -371,9 +629,14 @@ export function createPsPageRenderer({
   const base = baseMatrix({ width, height, dpi, geometry });
   const images = new Map();
   const fontInfos = new Map();
+  const shadings = new Map();
+  const shadingStateStack = [];
+  let fillShading = null;
+  let strokeShading = null;
   let segments = [];
   let commandCount = 0;
   let skipped = 0;
+  let skippedShadings = 0;
   let saveDepth = 0;
   const pendingTextClips = [];
 
@@ -406,6 +669,168 @@ export function createPsPageRenderer({
     }
     fontInfos.set(fontId, info);
     return info;
+  };
+
+  const shadingSpecFor = (id) => {
+    if (shadings.has(id)) return shadings.get(id);
+    let spec = null;
+    try {
+      if (vm && typeof vm.shadingInfo === 'function') {
+        spec = normalizeShadingSpec(vm.shadingInfo(id), id);
+      }
+    } catch {
+      spec = null;
+    }
+    shadings.set(id, spec);
+    return spec;
+  };
+
+  const resolveShadingSelection = (command, previous) => {
+    const args = command.args || [];
+    const id = Number(args[0]) | 0;
+    const spec = shadingSpecFor(id);
+    if (!spec) {
+      skippedShadings += 1;
+      return { id, spec: null, matrix: null, background: false };
+    }
+    const commandMatrix = normalizeMatrix(args.slice(1, 7));
+    if (!commandMatrix) {
+      skippedShadings += 1;
+      return { id, spec: null, matrix: null, background: false };
+    }
+    const matrix = multiplyMatrix(commandMatrix, spec.matrix);
+    const flags = Number(args[7]) || 0;
+    return {
+      id,
+      spec,
+      matrix,
+      background: (flags & 1) !== 0,
+      source: previous,
+    };
+  };
+
+  const paintShadingCommand = (command) => {
+    const args = command.args || [];
+    const id = Number(args[0]) | 0;
+    const spec = shadingSpecFor(id);
+    const commandMatrix = normalizeMatrix(args.slice(1, 7)) || IDENTITY.slice();
+    if (!spec) {
+      skippedShadings += 1;
+      return;
+    }
+    const shadingMatrix = multiplyMatrix(commandMatrix, spec.matrix);
+    const state = command.state || {};
+    const full = multiplyMatrix(base, shadingMatrix);
+    target.save();
+    target.globalCompositeOperation = blendModeName(state.blendMode);
+    target.globalAlpha = alphaValue(state.fillAlpha);
+    const flags = Number(args[7]) || 0;
+    if ((flags & 1) !== 0 && spec.background) {
+      target.setTransform(full[0], full[1], full[2], full[3], full[4], full[5]);
+      target.fillStyle = cssRgba(spec.background);
+      target.fillRect(-1e7, -1e7, 2e7, 2e7);
+    }
+    if (spec.bbox || !spec.extend[0] || !spec.extend[1]) {
+      applyShadingClip(target, full, spec);
+    }
+    target.setTransform(full[0], full[1], full[2], full[3], full[4], full[5]);
+    const gradient = createShadingGradient(target, spec);
+    if (!gradient) {
+      skippedShadings += 1;
+      target.restore();
+      return;
+    }
+    target.fillStyle = gradient;
+    target.fillRect(-1e7, -1e7, 2e7, 2e7);
+    target.restore();
+  };
+
+  const paintShadedPath = (evenodd, mode, selection, matrix, state) => {
+    const { spec, matrix: shadingMatrix, background } = selection;
+    if (!spec) {
+      return true;
+    }
+    const full = multiplyMatrix(base, shadingMatrix);
+    const rule = evenodd ? 'evenodd' : 'nonzero';
+    target.save();
+    target.globalCompositeOperation = blendModeName(state.blendMode);
+    if (mode === 'fill') {
+      target.globalAlpha = alphaValue(state.fillAlpha);
+      setTransform(target, matrix);
+      buildPath(target, segments);
+      if (background && spec.background) {
+        if (spec.bbox) {
+          target.save();
+          applyShadingBBoxClip(target, full, spec);
+          setTransform(target, matrix);
+          buildPath(target, segments);
+          target.fillStyle = cssRgba(spec.background);
+          target.fill(rule);
+          target.restore();
+        } else {
+          target.fillStyle = cssRgba(spec.background);
+          target.fill(rule);
+        }
+      }
+      if (spec.bbox || !spec.extend[0] || !spec.extend[1]) {
+        target.save();
+        applyShadingClip(target, full, spec);
+        setTransform(target, matrix);
+        buildPath(target, segments);
+        setTransform(target, full);
+        const gradient = createShadingGradient(target, spec);
+        if (!gradient) {
+          skippedShadings += 1;
+          target.restore();
+          target.restore();
+          return true;
+        }
+        target.fillStyle = gradient;
+        target.fill(rule);
+        target.restore();
+      } else {
+        setTransform(target, full);
+        const gradient = createShadingGradient(target, spec);
+        if (!gradient) {
+          skippedShadings += 1;
+          target.restore();
+          return true;
+        }
+        target.fillStyle = gradient;
+        target.fill(rule);
+      }
+      target.restore();
+      return true;
+    }
+    target.globalAlpha = alphaValue(state.strokeAlpha);
+    setTransform(target, matrix);
+    buildPath(target, segments);
+    target.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
+    target.miterLimit = state.miterLimit > 0 ? state.miterLimit : 10;
+    target.lineCap = ['butt', 'round', 'square'][state.lineCap] || 'butt';
+    target.lineJoin = ['miter', 'round', 'bevel'][state.lineJoin] || 'miter';
+    target.setLineDash(Array.isArray(state.dash) ? state.dash : []);
+    target.lineDashOffset = Number(state.dashPhase) || 0;
+    const stateCtm = normalizeMatrix(state.ctm) || IDENTITY.slice();
+    const inverseCtm = invertMatrix(stateCtm);
+    const toUser = inverseCtm
+      ? multiplyMatrix(inverseCtm, shadingMatrix)
+      : shadingMatrix;
+    const geometry = shadingGeometryInTransform(spec, toUser);
+    const gradient = createShadingGradient(target, spec, geometry);
+    if (!gradient) {
+      skippedShadings += 1;
+      target.restore();
+      return true;
+    }
+    if (background && spec.background) {
+      target.strokeStyle = cssRgba(spec.background);
+      target.stroke();
+    }
+    target.strokeStyle = gradient;
+    target.stroke();
+    target.restore();
+    return true;
   };
 
   const decodeImage = async (id) => {
@@ -452,6 +877,13 @@ export function createPsPageRenderer({
   const paintPath = (command, evenodd, mode) => {
     const state = command.state || {};
     const matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+    const selection = mode === 'fill' ? fillShading : strokeShading;
+    if (selection) {
+      if (paintShadedPath(evenodd, mode, selection, matrix, state)) {
+        segments = [];
+        return;
+      }
+    }
     target.save();
     setTransform(target, matrix);
     target.globalCompositeOperation = blendModeName(state.blendMode);
@@ -609,6 +1041,7 @@ export function createPsPageRenderer({
         case 20:
           target.save();
           saveDepth += 1;
+          shadingStateStack.push({ fillShading, strokeShading });
           break;
         case 21:
           // Match a stray restore_state with the nearest save_state; an
@@ -617,7 +1050,25 @@ export function createPsPageRenderer({
           if (saveDepth > 0) {
             target.restore();
             saveDepth -= 1;
+            const saved = shadingStateStack.pop();
+            fillShading = saved ? saved.fillShading : null;
+            strokeShading = saved ? saved.strokeShading : null;
           }
+          break;
+        case 24:
+          fillShading = null;
+          break;
+        case 25:
+          strokeShading = null;
+          break;
+        case 34:
+          paintShadingCommand(command);
+          break;
+        case 35:
+          fillShading = resolveShadingSelection(command, fillShading);
+          break;
+        case 36:
+          strokeShading = resolveShadingSelection(command, strokeShading);
           break;
         default:
           // Opcodes 22..33 are the colour/line/text-state command bridge;
@@ -637,6 +1088,11 @@ export function createPsPageRenderer({
     }
     pendingTextClips.length = 0;
     fontInfos.clear();
+    shadings.clear();
+    shadingStateStack.length = 0;
+    fillShading = null;
+    strokeShading = null;
+    skippedShadings = 0;
     target.setTransform(1, 0, 0, 1, 0, 0);
     target.globalAlpha = 1;
     target.globalCompositeOperation = 'source-over';
@@ -650,7 +1106,11 @@ export function createPsPageRenderer({
   return {
     begin,
     apply,
-    stats: () => ({ commands: commandCount, skippedImages: skipped }),
+    stats: () => ({
+      commands: commandCount,
+      skippedImages: skipped,
+      skippedShadings,
+    }),
     baseMatrix: () => base.slice(),
   };
 }
