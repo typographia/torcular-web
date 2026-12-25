@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 /// Aggregate timing for the raster path, exposed to hosts as `renderProfile`.
 /// Times are milliseconds; `last*` describes the most recent call while the
 /// cumulative fields include every call since the last reset.

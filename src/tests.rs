@@ -1515,6 +1515,10 @@ fn free_text_creation_and_edit_round_trip_contents_and_geometry() {
                 flags: None,
                 rect: Some([80.0, 90.0, 220.0, 50.0]),
                 font_size: Some(14.0),
+                strokes: None,
+                background: None,
+                border_color: None,
+                align: None,
                 regenerate_appearance: true,
             },
             true,
@@ -1582,6 +1586,10 @@ fn edit_annotation_updates_markup_and_ink_appearances() {
                 flags: None,
                 rect: Some([60.0, 110.0, 140.0, 24.0]),
                 font_size: None,
+                strokes: None,
+                background: None,
+                border_color: None,
+                align: None,
                 regenerate_appearance: false,
             },
             false,
@@ -1630,6 +1638,10 @@ fn edit_annotation_updates_markup_and_ink_appearances() {
                 flags: None,
                 rect: None,
                 font_size: None,
+                strokes: None,
+                background: None,
+                border_color: None,
+                align: None,
                 regenerate_appearance: true,
             },
             false,
@@ -1725,6 +1737,10 @@ fn edit_annotation_refuses_missing_targets() {
                 flags: None,
                 rect: None,
                 font_size: None,
+                strokes: None,
+                background: None,
+                border_color: None,
+                align: None,
                 regenerate_appearance: false,
             },
             false,
@@ -1845,4 +1861,461 @@ fn manifest_covers_the_file_and_every_page() {
     assert_eq!(manifest.pages.len(), 1);
     assert_eq!(manifest.file_sha256.len(), 64);
     assert_eq!(manifest.root_sha256.len(), 64);
+}
+
+fn appearance_content(document: &TorcularDocument, annot_id: (u32, u16)) -> String {
+    let dict = document.document.get_dictionary(annot_id).unwrap();
+    let ap = dict.get(b"AP").unwrap().as_dict().unwrap();
+    let appearance_id = ap.get(b"N").unwrap().as_reference().unwrap();
+    let stream = document
+        .document
+        .get_object(appearance_id)
+        .unwrap()
+        .as_stream()
+        .unwrap();
+    String::from_utf8_lossy(&stream.get_plain_content().unwrap()).into_owned()
+}
+
+fn rotated_sample_pdf(rotate: i64) -> Vec<u8> {
+    let mut document = LopdfDocument::load_mem(&sample_pdf()).unwrap();
+    let page_id = *document.get_pages().get(&1).unwrap();
+    document
+        .get_dictionary_mut(page_id)
+        .unwrap()
+        .set("Rotate", Object::Integer(rotate));
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn edit_annotation_restyles_and_moves_a_caret() {
+    let bytes = sample_pdf();
+    let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let saved = editing
+        .add_caret_impl(
+            1,
+            [100.0, 120.0, 12.0, 24.0],
+            [0.0, 0.0, 1.0],
+            0.5,
+            Some("caret note"),
+            false,
+        )
+        .unwrap();
+    let reloaded = TorcularDocument::open_for_editing(&saved).unwrap();
+    let caret = reloaded
+        .annotations_impl(Some(1))
+        .into_iter()
+        .find(|annotation| annotation.subtype == "Caret")
+        .expect("caret");
+    let id = caret.id.expect("caret id");
+    let edited = reloaded
+        .edit_annotation_impl(
+            &AnnotationEditRequest {
+                id,
+                page: 1,
+                contents: Some("moved caret".to_string()),
+                color: Some([1.0, 0.0, 0.0]),
+                opacity: Some(0.25),
+                width: Some(2.0),
+                style: None,
+                flags: None,
+                rect: Some([140.0, 160.0, 20.0, 30.0]),
+                font_size: None,
+                strokes: None,
+                background: None,
+                border_color: None,
+                align: None,
+                regenerate_appearance: false,
+            },
+            false,
+        )
+        .unwrap();
+    let after = TorcularDocument::open(&edited).unwrap();
+    let caret = after
+        .annotations_impl(Some(1))
+        .into_iter()
+        .find(|annotation| annotation.id == Some(id))
+        .expect("edited caret");
+    assert_eq!(caret.contents.as_deref(), Some("moved caret"));
+    assert_eq!(caret.color, Some([1.0, 0.0, 0.0]));
+    let rect = caret.rect.expect("rect");
+    assert!((rect.0 - 140.0).abs() < 1e-3, "{rect:?}");
+    assert!((rect.1 - 160.0).abs() < 1e-3, "{rect:?}");
+    assert!((rect.2 - 20.0).abs() < 1e-3, "{rect:?}");
+    assert!((rect.3 - 30.0).abs() < 1e-3, "{rect:?}");
+    let content = appearance_content(&after, id);
+    assert!(content.contains("1.0000 0.0000 0.0000 RG"), "{content}");
+    assert!(content.contains("2.000 w"), "{content}");
+    let dict = after.document.get_dictionary(id).unwrap();
+    assert_eq!(dict.get(b"CA").unwrap().as_float().unwrap(), 0.25);
+    assert_eq!(
+        dict.get(b"BS")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"W")
+            .unwrap()
+            .as_float()
+            .unwrap(),
+        2.0
+    );
+}
+
+#[test]
+fn edit_annotation_rebuilds_a_text_stamp_and_preserves_raw_stamp_artwork() {
+    let bytes = sample_pdf();
+    let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let saved = editing
+        .add_text_stamp_impl(
+            1,
+            [200.0, 200.0, 160.0, 50.0],
+            "Approved",
+            "APPROVED",
+            [0.8, 0.1, 0.1],
+            2.0,
+            Some("stamp note"),
+            false,
+        )
+        .unwrap();
+    let reloaded = TorcularDocument::open_for_editing(&saved).unwrap();
+    let stamp = reloaded
+        .annotations_impl(Some(1))
+        .into_iter()
+        .find(|annotation| annotation.subtype == "Stamp")
+        .expect("stamp");
+    let id = stamp.id.expect("stamp id");
+    let edited = reloaded
+        .edit_annotation_impl(
+            &AnnotationEditRequest {
+                id,
+                page: 1,
+                contents: Some("stamp edited".to_string()),
+                color: Some([0.0, 0.0, 1.0]),
+                opacity: Some(0.4),
+                width: Some(3.0),
+                style: None,
+                flags: None,
+                rect: Some([220.0, 240.0, 180.0, 60.0]),
+                font_size: None,
+                strokes: None,
+                background: None,
+                border_color: None,
+                align: None,
+                regenerate_appearance: false,
+            },
+            false,
+        )
+        .unwrap();
+    let after = TorcularDocument::open(&edited).unwrap();
+    let stamp = after
+        .annotations_impl(Some(1))
+        .into_iter()
+        .find(|annotation| annotation.id == Some(id))
+        .expect("edited stamp");
+    assert_eq!(stamp.contents.as_deref(), Some("stamp edited"));
+    assert_eq!(stamp.color, Some([0.0, 0.0, 1.0]));
+    let content = appearance_content(&after, id);
+    assert!(content.contains("(APPROVED) Tj"), "{content}");
+    assert!(content.contains("0.0000 0.0000 1.0000 RG"), "{content}");
+    assert!(content.contains("3.000 w"), "{content}");
+    assert!(content.contains("/GS gs"), "{content}");
+    assert!(content.contains("180.000 60.000"), "{content}");
+
+    let raw = torcular_write::annotation::create_stamp_annotation;
+    let raw_editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let raw_saved = raw_editing
+        .save_with_annotation_edit(false, |document| {
+            raw(
+                document,
+                &torcular_write::annotation::StampAnnotation {
+                    page: 1,
+                    rect: [50.0, 50.0, 150.0, 100.0],
+                    name: "Raw".to_string(),
+                    appearance: b"q 0 0 1 rg 0 0 100 50 re f Q".to_vec(),
+                    contents: Some("raw note".to_string()),
+                },
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let raw_reloaded = TorcularDocument::open_for_editing(&raw_saved).unwrap();
+    let raw_stamp = raw_reloaded
+        .annotations_impl(Some(1))
+        .into_iter()
+        .find(|annotation| annotation.subtype == "Stamp")
+        .expect("raw stamp");
+    let raw_id = raw_stamp.id.expect("raw id");
+    let raw_before = appearance_content(&raw_reloaded, raw_id);
+    let raw_edited = raw_reloaded
+        .edit_annotation_impl(
+            &AnnotationEditRequest {
+                id: raw_id,
+                page: 1,
+                contents: Some("raw edited".to_string()),
+                color: Some([1.0, 0.0, 0.0]),
+                opacity: Some(0.5),
+                width: Some(4.0),
+                style: None,
+                flags: None,
+                rect: Some([60.0, 70.0, 120.0, 60.0]),
+                font_size: None,
+                strokes: None,
+                background: None,
+                border_color: None,
+                align: None,
+                regenerate_appearance: true,
+            },
+            false,
+        )
+        .unwrap();
+    let raw_after = TorcularDocument::open(&raw_edited).unwrap();
+    assert_eq!(appearance_content(&raw_after, raw_id), raw_before);
+    let raw_stamp = raw_after
+        .annotations_impl(Some(1))
+        .into_iter()
+        .find(|annotation| annotation.id == Some(raw_id))
+        .expect("edited raw stamp");
+    assert_eq!(raw_stamp.contents.as_deref(), Some("raw edited"));
+}
+
+#[test]
+fn edit_annotation_replaces_ink_strokes_and_rect() {
+    let bytes = sample_pdf();
+    let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let saved = editing
+        .add_ink_impl(
+            1,
+            &[vec![(20.0, 20.0), (120.0, 80.0)]],
+            [0.0, 0.0, 0.0],
+            1.0,
+            false,
+        )
+        .unwrap();
+    let reloaded = TorcularDocument::open_for_editing(&saved).unwrap();
+    let ink = reloaded
+        .annotations_impl(Some(1))
+        .into_iter()
+        .find(|annotation| annotation.subtype == "Ink")
+        .expect("ink");
+    let id = ink.id.expect("ink id");
+    let edited = reloaded
+        .edit_annotation_impl(
+            &AnnotationEditRequest {
+                id,
+                page: 1,
+                contents: None,
+                color: Some([0.0, 0.0, 1.0]),
+                opacity: Some(0.6),
+                width: Some(2.5),
+                style: None,
+                flags: None,
+                rect: None,
+                font_size: None,
+                strokes: Some(vec![
+                    vec![(30.0, 40.0), (90.0, 60.0)],
+                    vec![(10.0, 100.0), (70.0, 130.0)],
+                ]),
+                background: None,
+                border_color: None,
+                align: None,
+                regenerate_appearance: false,
+            },
+            false,
+        )
+        .unwrap();
+    let after = TorcularDocument::open(&edited).unwrap();
+    let ink = after
+        .annotations_impl(Some(1))
+        .into_iter()
+        .find(|annotation| annotation.id == Some(id))
+        .expect("edited ink");
+    let rect = ink.rect.expect("rect");
+    // Display-space stroke bounds: x 10..90, y 40..130.
+    assert!((rect.0 - 10.0).abs() < 1e-3, "{rect:?}");
+    assert!((rect.1 - 40.0).abs() < 1e-3, "{rect:?}");
+    assert!((rect.2 - 80.0).abs() < 1e-3, "{rect:?}");
+    assert!((rect.3 - 90.0).abs() < 1e-3, "{rect:?}");
+    let content = appearance_content(&after, id);
+    assert!(content.contains("0.000 0.000 1.000 RG"), "{content}");
+    assert!(content.contains("2.500 w"), "{content}");
+    let dict = after.document.get_dictionary(id).unwrap();
+    let ink_list = dict.get(b"InkList").unwrap().as_array().unwrap();
+    assert_eq!(ink_list.len(), 2);
+    assert_eq!(ink_list[0].as_array().unwrap().len(), 4);
+    // The AP origin is the derived /Rect lower-left (10, 662 in PDF user space).
+    assert!(content.contains("20.000"), "{content}");
+}
+
+#[test]
+fn edit_annotation_updates_freetext_styles_and_rebuilds_appearance() {
+    let bytes = sample_pdf();
+    let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let saved = editing
+        .add_free_text_styled_impl(
+            1,
+            [72.0, 80.0, 200.0, 40.0],
+            "hello",
+            12.0,
+            [0.0, 0.0, 1.0],
+            false,
+        )
+        .unwrap();
+    let reloaded = TorcularDocument::open_for_editing(&saved).unwrap();
+    let free_text = reloaded
+        .annotations_impl(Some(1))
+        .into_iter()
+        .find(|annotation| annotation.subtype == "FreeText")
+        .expect("freetext");
+    let id = free_text.id.expect("id");
+    let edited = reloaded
+        .edit_annotation_impl(
+            &AnnotationEditRequest {
+                id,
+                page: 1,
+                contents: Some("styled text".to_string()),
+                color: Some([0.0, 1.0, 0.0]),
+                opacity: Some(0.5),
+                width: Some(3.0),
+                style: Some("D".to_string()),
+                flags: None,
+                rect: Some([80.0, 90.0, 220.0, 50.0]),
+                font_size: Some(14.0),
+                strokes: None,
+                background: Some([1.0, 0.0, 0.0]),
+                border_color: Some([0.0, 0.0, 1.0]),
+                align: Some(1),
+                regenerate_appearance: false,
+            },
+            false,
+        )
+        .unwrap();
+    let after = TorcularDocument::open(&edited).unwrap();
+    let dict = after.document.get_dictionary(id).unwrap();
+    assert_eq!(
+        dict.get(b"C").unwrap().as_array().unwrap()[0]
+            .as_float()
+            .unwrap(),
+        1.0
+    );
+    assert_eq!(dict.get(b"CA").unwrap().as_float().unwrap(), 0.5);
+    assert_eq!(dict.get(b"Q").unwrap().as_i64().unwrap(), 1);
+    let bs = dict.get(b"BS").unwrap().as_dict().unwrap();
+    assert_eq!(bs.get(b"W").unwrap().as_float().unwrap(), 3.0);
+    assert_eq!(bs.get(b"S").unwrap().as_name().unwrap(), b"D");
+    let mk = dict.get(b"MK").unwrap().as_dict().unwrap();
+    assert_eq!(
+        mk.get(b"BC").unwrap().as_array().unwrap()[2]
+            .as_float()
+            .unwrap(),
+        1.0
+    );
+    let content = appearance_content(&after, id);
+    assert!(content.contains("/GS gs"), "{content}");
+    assert!(content.contains("1 0 0 rg"), "{content}");
+    assert!(content.contains("0 0 1 RG 3.00 w [3] 0 d"), "{content}");
+    assert!(content.contains("0 1 0 rg"), "{content}");
+    assert!(content.contains("(styled text)"), "{content}");
+    assert!(content.contains("14.00 Tf"), "{content}");
+    let free_text = after
+        .annotations_impl(Some(1))
+        .into_iter()
+        .find(|annotation| annotation.id == Some(id))
+        .expect("edited freetext");
+    assert_eq!(free_text.contents.as_deref(), Some("styled text"));
+}
+
+#[test]
+fn edit_annotation_on_a_rotated_page_round_trips_display_geometry() {
+    let bytes = rotated_sample_pdf(90);
+    let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let saved = editing
+        .add_free_text_impl(1, [50.0, 100.0, 200.0, 40.0], "rotated", 12.0, false)
+        .unwrap();
+    let reloaded = TorcularDocument::open_for_editing(&saved).unwrap();
+    let free_text = reloaded
+        .annotations_impl(Some(1))
+        .into_iter()
+        .find(|annotation| annotation.subtype == "FreeText")
+        .expect("freetext");
+    let id = free_text.id.expect("id");
+    let rect = free_text.rect.expect("rect");
+    assert!((rect.0 - 50.0).abs() < 1e-3, "{rect:?}");
+    assert!((rect.1 - 100.0).abs() < 1e-3, "{rect:?}");
+    let edited = reloaded
+        .edit_annotation_impl(
+            &AnnotationEditRequest {
+                id,
+                page: 1,
+                contents: Some("rotated edit".to_string()),
+                color: None,
+                opacity: None,
+                width: None,
+                style: None,
+                flags: None,
+                rect: Some([60.0, 120.0, 180.0, 30.0]),
+                font_size: None,
+                strokes: None,
+                background: None,
+                border_color: None,
+                align: None,
+                regenerate_appearance: false,
+            },
+            false,
+        )
+        .unwrap();
+    let after = TorcularDocument::open(&edited).unwrap();
+    let free_text = after
+        .annotations_impl(Some(1))
+        .into_iter()
+        .find(|annotation| annotation.id == Some(id))
+        .expect("edited freetext");
+    let rect = free_text.rect.expect("rect");
+    assert!((rect.0 - 60.0).abs() < 1e-3, "{rect:?}");
+    assert!((rect.1 - 120.0).abs() < 1e-3, "{rect:?}");
+    assert!((rect.2 - 180.0).abs() < 1e-3, "{rect:?}");
+    assert!((rect.3 - 30.0).abs() < 1e-3, "{rect:?}");
+    assert_eq!(free_text.contents.as_deref(), Some("rotated edit"));
+}
+
+#[test]
+fn xfdf_remains_fields_only_and_ignores_annots() {
+    let bytes = two_field_form_pdf();
+    let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let with_highlight = editing
+        .add_highlight_impl(1, &[[50.0, 100.0, 200.0, 20.0]], Some("keep"), false)
+        .unwrap();
+    let annotated = TorcularDocument::open_for_editing(&with_highlight).unwrap();
+    let xml = annotated.export_xfdf().unwrap();
+    assert!(xml.contains("<fields>"), "{xml}");
+    assert!(!xml.contains("<annots"), "{xml}");
+    let before = annotated.annotations_impl(Some(1)).len();
+    assert!(annotated
+        .annotations_impl(Some(1))
+        .iter()
+        .any(|annotation| annotation.subtype == "Highlight"));
+    let import = r##"<?xml version="1.0"?>
+        <xfdf xmlns="http://ns.adobe.com/xfdf/">
+          <fields>
+            <field name="first"><value>gamma</value></field>
+          </fields>
+          <annots>
+            <highlight page="0" rect="10,20,30,40" color="#ff0000">
+              <contents>ignored annotation</contents>
+            </highlight>
+          </annots>
+        </xfdf>"##;
+    let saved = annotated.import_xfdf(import).unwrap();
+    let after = TorcularDocument::open(&saved).unwrap();
+    let fields = torcular_content::document_form_fields(&after.document);
+    let first = fields.iter().find(|field| field.name == "first").unwrap();
+    assert_eq!(first.value.as_deref(), Some("gamma"));
+    let second = fields.iter().find(|field| field.name == "second").unwrap();
+    assert_eq!(second.value.as_deref(), Some("beta"));
+    assert_eq!(after.annotations_impl(Some(1)).len(), before);
+    assert!(!after
+        .annotations_impl(Some(1))
+        .iter()
+        .any(|annotation| annotation.contents.as_deref() == Some("ignored annotation")));
 }

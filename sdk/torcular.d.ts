@@ -276,7 +276,15 @@ export interface FormAssignment {
   value: string;
 }
 
-/** Optional edits to one existing annotation (`edit_annotation`). */
+/**
+ * Optional edits to one existing annotation (`edit_annotation`).
+ *
+ * `color` is the annotation `/C` colour; for FreeText it is the text colour
+ * (`/DA`), while `background` edits `/C` and `borderColor` `/MK /BC`.
+ * `width` is the stroke/border width (`/BS /W`); `strokes` replaces an Ink
+ * annotation's `/InkList` in display space.  Caret and Stamp edits rebuild
+ * their generated appearance (a raw Stamp keeps its supplied artwork).
+ */
 export interface AnnotationEdit {
   contents?: string;
   color?: [number, number, number];
@@ -287,6 +295,14 @@ export interface AnnotationEdit {
   /** Display-space `[left, top, width, height]`. */
   rect?: DisplayQuad;
   fontSize?: number;
+  /** Replacement display-space Ink strokes (Ink only). */
+  strokes?: DisplayPoint[][];
+  /** FreeText background `/C` colour. */
+  background?: [number, number, number];
+  /** Border colour (`/MK /BC`) for FreeText and Stamps. */
+  borderColor?: [number, number, number];
+  /** FreeText `/Q` alignment: 0 left, 1 centre, 2 right. */
+  align?: 0 | 1 | 2;
   regenerateAppearance?: boolean;
 }
 
@@ -842,8 +858,9 @@ export class TorcularDocument {
   /**
    * Serialises the current AcroForm field values as XFDF (the XML form of
    * an AcroForm value set).  Fields without a value are omitted; read-only
-   * fields are kept.  Uses the same field pass as `form_fields()`, so the
-   * JS view and the XML cannot drift.  Does not require editing mode.
+   * fields are kept.  Fields only: `<annots>` is intentionally not exported.
+   * Uses the same field pass as `form_fields()`, so the JS view and the XML
+   * cannot drift.  Does not require editing mode.
    */
   /**
    * Updates `/Info` and, when `sync_xmp` is set, regenerates the XMP packet so
@@ -894,14 +911,19 @@ export class TorcularDocument {
     from_annotations: boolean,
     incremental: boolean,
   ): { bytes: Uint8Array; report: EditReport };
+  /**
+   * Serialises the current AcroForm field values as XFDF.  Fields only:
+   * annotations (`<annots>`) are intentionally not exported; use
+   * `annotations()`/`annotate_spec()` and `edit_annotation()` for annotations.
+   */
   export_xfdf(): string;
   /**
    * Parses an XFDF field set, applies its values, and returns the saved
-   * PDF bytes.  Unknown field names are ignored; malformed XML throws.
-   * The document must be opened for editing (`open_for_editing` or
-   * `open_for_editing_with_password`) — the same requirement as
-   * `save_with_form_values`.  The save appends an incremental revision
-   * where the source allows it.
+   * PDF bytes.  Unknown field names and `<annots>` elements are ignored;
+   * malformed XML throws.  The document must be opened for editing
+   * (`open_for_editing` or `open_for_editing_with_password`) — the same
+   * requirement as `save_with_form_values`.  The save appends an incremental
+   * revision where the source allows it.
    */
   import_xfdf(xml: string): Uint8Array;
   /**

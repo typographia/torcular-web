@@ -197,20 +197,7 @@ export function stampNameFromText(text) {
 
 export function annotationCapabilities(subtype) {
   const key = String(subtype ?? '').trim().toLowerCase();
-  if (HIDDEN_SUBTYPES.has(key)) {
-    return {
-      edit: false,
-      delete: false,
-      contents: false,
-      color: false,
-      opacity: false,
-      width: false,
-      rect: false,
-      fontSize: false,
-      regenerate: false,
-    };
-  }
-  const base = {
+  const empty = {
     edit: true,
     delete: true,
     contents: false,
@@ -219,8 +206,16 @@ export function annotationCapabilities(subtype) {
     width: false,
     rect: false,
     fontSize: false,
+    strokes: false,
+    background: false,
+    borderColor: false,
+    borderStyle: false,
+    align: false,
     regenerate: false,
   };
+  if (HIDDEN_SUBTYPES.has(key)) {
+    return { ...empty, edit: false, delete: false };
+  }
   switch (key) {
     case 'highlight':
     case 'underline':
@@ -229,7 +224,7 @@ export function annotationCapabilities(subtype) {
     case 'square':
     case 'circle':
       return {
-        ...base,
+        ...empty,
         contents: true,
         color: true,
         opacity: true,
@@ -239,22 +234,52 @@ export function annotationCapabilities(subtype) {
       };
     case 'freetext':
       return {
-        ...base,
+        ...empty,
         contents: true,
         color: true,
+        opacity: true,
+        width: true,
         rect: true,
         fontSize: true,
+        background: true,
+        borderColor: true,
+        borderStyle: true,
+        align: true,
         regenerate: true,
       };
     case 'ink':
-      return { ...base, color: true, opacity: true, width: true, regenerate: true };
+      return {
+        ...empty,
+        color: true,
+        opacity: true,
+        width: true,
+        rect: true,
+        strokes: true,
+        regenerate: true,
+      };
     case 'caret':
-      return { ...base, contents: true, rect: true };
+      return {
+        ...empty,
+        contents: true,
+        color: true,
+        opacity: true,
+        width: true,
+        rect: true,
+        regenerate: true,
+      };
     case 'stamp':
-      return { ...base, contents: true, rect: true };
+      return {
+        ...empty,
+        contents: true,
+        color: true,
+        opacity: true,
+        width: true,
+        rect: true,
+        regenerate: true,
+      };
     case 'text':
       return {
-        ...base,
+        ...empty,
         contents: true,
         color: true,
         opacity: true,
@@ -263,17 +288,7 @@ export function annotationCapabilities(subtype) {
         regenerate: true,
       };
     default:
-      return {
-        edit: false,
-        delete: true,
-        contents: false,
-        color: false,
-        opacity: false,
-        width: false,
-        rect: false,
-        fontSize: false,
-        regenerate: false,
-      };
+      return { ...empty, edit: false };
   }
 }
 
@@ -282,6 +297,20 @@ export function visibleAnnotations(annotations) {
   return annotations.filter(
     (annotation) =>
       !HIDDEN_SUBTYPES.has(String(annotation?.subtype ?? '').trim().toLowerCase()),
+  );
+}
+
+export function annotationHasId(annotation) {
+  const id = annotation?.id;
+  return (
+    Array.isArray(id) &&
+    id.length === 2 &&
+    Number.isInteger(id[0]) &&
+    Number.isInteger(id[1]) &&
+    id[0] >= 0 &&
+    id[0] <= 0xffffffff &&
+    id[1] >= 0 &&
+    id[1] <= 65535
   );
 }
 
@@ -415,6 +444,40 @@ export function buildAnnotationEditRequest({ annotation, changes, incremental = 
       min: 0,
       exclusiveMin: true,
     });
+  }
+  if (changes.style !== undefined) {
+    if (typeof changes.style !== 'string') throw new Error('style must be a string');
+    edits.style = changes.style;
+  }
+  if (changes.strokes !== undefined) {
+    if (!Array.isArray(changes.strokes) || changes.strokes.length === 0) {
+      throw new Error('strokes must be a non-empty array');
+    }
+    edits.strokes = changes.strokes.map((stroke, strokeIndex) => {
+      if (!Array.isArray(stroke) || stroke.length < 2) {
+        throw new Error(`stroke ${strokeIndex} needs at least two points`);
+      }
+      return stroke.map((point) => {
+        if (!Array.isArray(point) || point.length !== 2) {
+          throw new Error('stroke points must be [x, y]');
+        }
+        return [
+          finiteNumber(point[0], `stroke ${strokeIndex} x`),
+          finiteNumber(point[1], `stroke ${strokeIndex} y`),
+        ];
+      });
+    });
+  }
+  if (changes.background !== undefined) {
+    edits.background = normalizeColor(changes.background, 'background');
+  }
+  if (changes.borderColor !== undefined) {
+    edits.borderColor = normalizeColor(changes.borderColor, 'borderColor');
+  }
+  if (changes.align !== undefined) {
+    const align = finiteNumber(changes.align, 'align', { min: 0, max: 2 });
+    if (!Number.isInteger(align)) throw new Error('align must be 0, 1 or 2');
+    edits.align = align;
   }
   if (changes.regenerateAppearance !== undefined) {
     edits.regenerateAppearance = Boolean(changes.regenerateAppearance);

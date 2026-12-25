@@ -10,6 +10,7 @@ import { buildTextLayer } from './text-layer.js';
 import { createCacheProvider } from './cache-provider.js';
 import {
   annotationCapabilities,
+  annotationHasId,
   annotationRectText,
   annotationSummary,
   buildAnnotationCreateRequest,
@@ -1431,15 +1432,16 @@ function requestThumbnails(pages) {
     if (!entry || entry.drawn || entry.requested) continue;
     entry.requested = true;
     state.counters.thumbnailRequested += 1;
-    selected.push({ page, entry });
+    selected.push({ page, entry, version: entry.requestVersion || 0 });
   }
   if (selected.length === 0) return;
 
   const renderMissing = (records) => {
-    for (const { page, entry } of records) {
+    for (const { page, entry, version } of records) {
       if (!entry.requested || entry.drawn) continue;
+      if ((entry.requestVersion || 0) !== version) continue;
       state.counters.thumbnailCacheMisses += 1;
-      post({ type: 'thumbnail', id: state.docId, page, width });
+      post({ type: 'thumbnail', id: state.docId, page, width, version });
     }
   };
 
@@ -1452,8 +1454,9 @@ function requestThumbnails(pages) {
   Promise.resolve(cacheGetMany(keys))
     .then((values) => {
       const missing = [];
-      selected.forEach(({ page, entry }, index) => {
+      selected.forEach(({ page, entry, version }, index) => {
         if (!entry.requested || entry.drawn) return;
+        if ((entry.requestVersion || 0) !== version) return;
         const cached = values?.[index];
         if (cached && cached.width > 0 && cached.height > 0 && cached.data) {
           entry.requested = false;
@@ -1463,7 +1466,7 @@ function requestThumbnails(pages) {
           }
           drawThumbnail(entry, page, cached.width, cached.height, cached.data);
         } else {
-          missing.push({ page, entry });
+          missing.push({ page, entry, version });
         }
       });
       renderMissing(missing);
@@ -1474,6 +1477,12 @@ function requestThumbnails(pages) {
 function onThumbnail(message) {
   const entry = state.thumbEls[message.page - 1];
   if (!entry) return;
+  if (
+    message.version !== undefined &&
+    message.version !== (entry.requestVersion || 0)
+  ) {
+    return;
+  }
   entry.requested = false;
   state.counters.thumbnailRendered += 1;
   if (state.debug.traceThumbnail) {
@@ -1761,7 +1770,7 @@ function pageMatrixFor(page) {
 }
 
 function annotationKey(annotation) {
-  return Array.isArray(annotation?.id) && annotation.id.length === 2
+  return annotationHasId(annotation)
     ? `${annotation.id[0]}:${annotation.id[1]}`
     : null;
 }
@@ -1997,6 +2006,13 @@ function renderPageOverlays() {
 }
 
 function selectAnnotation(annotation, { focusEditor = false } = {}) {
+  if (annotation && !annotationHasId(annotation)) {
+    state.selectedAnnotationKey = null;
+    renderAnnotationList();
+    renderAnnotationEditor();
+    setAnnotationMessage('this annotation has no editable object id');
+    return;
+  }
   state.selectedAnnotationKey = annotation ? annotationKey(annotation) : null;
   renderAnnotationList();
   renderAnnotationEditor();
@@ -2016,7 +2032,7 @@ function editorLabel(text, input) {
 function renderAnnotationEditor() {
   annotationEditorEl.replaceChildren();
   const annotation = findSelectedAnnotation();
-  if (!annotation || !annotation.id) {
+  if (!annotation || !annotationHasId(annotation)) {
     annotationEditorEl.hidden = true;
     return;
   }
@@ -2086,6 +2102,50 @@ function renderAnnotationEditor() {
     fields.fontSize = { input };
     annotationEditorEl.appendChild(editorLabel('Font size', input));
   }
+  if (caps.strokes) {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.placeholder = 'x,y x,y; ... (keep current)';
+    fields.strokes = { input };
+    annotationEditorEl.appendChild(editorLabel('Ink strokes', input));
+  }
+  if (caps.background) {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.placeholder = '#rrggbb (keep current)';
+    fields.background = { input };
+    annotationEditorEl.appendChild(editorLabel('Background colour', input));
+  }
+  if (caps.borderColor) {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.placeholder = '#rrggbb (keep current)';
+    fields.borderColor = { input };
+    annotationEditorEl.appendChild(editorLabel('Border colour', input));
+  }
+  if (caps.borderStyle) {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.placeholder = 'S / D / B / I / U (keep current)';
+    fields.borderStyle = { input };
+    annotationEditorEl.appendChild(editorLabel('Border style', input));
+  }
+  if (caps.align) {
+    const select = document.createElement('select');
+    for (const [value, label] of [
+      ['', 'keep current'],
+      ['0', 'left'],
+      ['1', 'centre'],
+      ['2', 'right'],
+    ]) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      select.appendChild(option);
+    }
+    fields.align = { select };
+    annotationEditorEl.appendChild(editorLabel('Alignment', select));
+  }
   const actions = document.createElement('div');
   actions.className = 'annot-row';
   const saveBtn = document.createElement('button');
@@ -2112,6 +2172,21 @@ function renderAnnotationEditor() {
       if (fields.fontSize && fields.fontSize.input.value.trim() !== '') {
         changes.fontSize = Number(fields.fontSize.input.value);
       }
+      if (fields.strokes && fields.strokes.input.value.trim() !== '') {
+        changes.strokes = parseInkStrokes(fields.strokes.input.value);
+      }
+      if (fields.background && fields.background.input.value.trim() !== '') {
+        changes.background = hexToRgb(fields.background.input.value);
+      }
+      if (fields.borderColor && fields.borderColor.input.value.trim() !== '') {
+        changes.borderColor = hexToRgb(fields.borderColor.input.value);
+      }
+      if (fields.borderStyle && fields.borderStyle.input.value.trim() !== '') {
+        changes.style = fields.borderStyle.input.value.trim();
+      }
+      if (fields.align && fields.align.select.value !== '') {
+        changes.align = Number(fields.align.select.value);
+      }
       if (caps.regenerate) changes.regenerateAppearance = true;
       const request = buildAnnotationEditRequest({
         annotation,
@@ -2122,7 +2197,7 @@ function renderAnnotationEditor() {
       setStatus('annotation updated');
       setAnnotationMessage('annotation updated');
       await refreshAnnotations();
-      refreshPageVisual(annotation.page);
+      await refreshTouchedPages([annotation.page]);
     });
   });
   actions.appendChild(saveBtn);
@@ -2165,14 +2240,19 @@ function renderAnnotationList() {
     });
     row.appendChild(main);
     const caps = annotationCapabilities(annotation.subtype);
-    if (caps.edit && annotation.id) {
+    const editableId = annotationHasId(annotation);
+    if (!editableId) {
+      row.dataset.uneditable = '1';
+      row.title = 'inline annotation without an object id';
+    }
+    if (caps.edit && editableId) {
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
       editBtn.textContent = 'Edit';
       editBtn.addEventListener('click', () => selectAnnotation(annotation, { focusEditor: true }));
       row.appendChild(editBtn);
     }
-    if (caps.delete && annotation.id) {
+    if (caps.delete && editableId) {
       const deleteBtn = document.createElement('button');
       deleteBtn.type = 'button';
       deleteBtn.textContent = 'Delete';
@@ -2206,13 +2286,19 @@ async function deleteAnnotation(annotation) {
     setStatus('annotation deleted');
     setAnnotationMessage('annotation deleted');
     await refreshAnnotations();
-    refreshPageVisual(annotation.page);
+    await refreshTouchedPages([annotation.page]);
   });
 }
 
 function refreshPageVisual(page) {
   const entry = state.pageEls[page - 1];
   if (!entry) return;
+  entry.preview.hidden = true;
+  if (entry.preview.width || entry.preview.height) {
+    entry.preview.width = 1;
+    entry.preview.height = 1;
+  }
+  entry.pageEl.classList.remove('has-preview');
   if (state.pending.has(page)) {
     state.pendingRefresh.add(page);
     return;
@@ -2225,8 +2311,58 @@ function refreshPageVisual(page) {
   ensureRendered(page, state.renderGeneration, { priority: 1, force: true });
 }
 
-function refreshPages(pages) {
-  for (const page of new Set(pages)) refreshPageVisual(page);
+async function invalidatePageThumbnails(pages) {
+  const unique = [
+    ...new Set(
+      pages.filter(
+        (page) => Number.isInteger(page) && page >= 1 && page <= state.pages,
+      ),
+    ),
+  ];
+  if (!unique.length) return unique;
+  const deletions = [];
+  for (const page of unique) {
+    state.thumbPreviewData.delete(page);
+    const entry = state.thumbEls[page - 1];
+    if (entry) {
+      entry.requestVersion = (entry.requestVersion || 0) + 1;
+      entry.canvas.width = 0;
+      entry.canvas.height = 0;
+      entry.drawn = false;
+      entry.requested = false;
+      delete entry.thumb.dataset.drawn;
+    }
+    const index = state.drawnThumbs.indexOf(page);
+    if (index >= 0) state.drawnThumbs.splice(index, 1);
+    const pageEntry = state.pageEls[page - 1];
+    if (pageEntry) {
+      pageEntry.preview.hidden = true;
+      if (pageEntry.preview.width || pageEntry.preview.height) {
+        pageEntry.preview.width = 1;
+        pageEntry.preview.height = 1;
+      }
+      pageEntry.pageEl.classList.remove('has-preview');
+    }
+    if (state.debug.thumbnailKv && state.sourceKey) {
+      try {
+        deletions.push(
+          Promise.resolve(
+            state.cacheProvider.delete(thumbnailCacheKey(page, THUMBNAIL_WIDTH)),
+          ).catch(() => false),
+        );
+      } catch {
+        // cache provider unavailable; the in-memory entry was still dropped
+      }
+    }
+  }
+  await Promise.all(deletions);
+  return unique;
+}
+
+async function refreshTouchedPages(pages) {
+  const unique = await invalidatePageThumbnails(pages);
+  for (const page of unique) refreshPageVisual(page);
+  if (unique.length) requestThumbnails(unique);
 }
 
 function createAnnotationMessage(overrides = {}) {
@@ -2271,7 +2407,7 @@ async function submitAnnotationCreate(message, page) {
   setStatus(`annotation added on page ${page}`);
   setAnnotationMessage('annotation added');
   await refreshAnnotations();
-  refreshPageVisual(page);
+  await refreshTouchedPages([page]);
 }
 
 async function refreshFormFields() {
@@ -2302,7 +2438,7 @@ async function importXfdf() {
       state.formFields.map((field) => field.page).filter((page) => Number.isInteger(page) && page >= 1),
     ),
   ];
-  refreshPages(pages.length ? pages : [1]);
+  await refreshTouchedPages(pages.length ? pages : [1]);
   downloadBytes(reply.bytes, '-xfdf.pdf');
   setStatus('XFDF imported and saved');
   setAnnotationMessage('XFDF imported and saved');
@@ -2724,7 +2860,7 @@ document.getElementById('save').addEventListener('click', () => {
             .filter((page) => Number.isInteger(page) && page >= 1),
         ),
       ];
-      refreshPages(pages.length ? pages : [1]);
+      await refreshTouchedPages(pages.length ? pages : [1]);
       downloadBytes(reply.bytes, '-filled.pdf');
     } else {
       setStatus('saving...');

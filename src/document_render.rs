@@ -498,9 +498,8 @@ impl TorcularDocument {
         bytes: usize,
     ) {
         let total_ms = start.elapsed().as_secs_f64() * 1000.0;
-        self.render_profile.record(
-            display_ms, raster_ms, copy_ms, total_ms, pixels, bytes,
-        );
+        self.render_profile
+            .record(display_ms, raster_ms, copy_ms, total_ms, pixels, bytes);
     }
 
     /// Rasterises one tile; shared by the wasm surface and tests.

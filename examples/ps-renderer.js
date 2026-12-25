@@ -2019,6 +2019,7 @@ export function createPsPageRenderer({
     let localWideTextMatrix = null;
     const localShadingStack = [];
     const localTextClips = [];
+    const localGroupStack = [];
     const withTileMask = async (paint) => {
       const selection = localSoftMask;
       if (!selection || !selection.spec) {
@@ -2315,6 +2316,90 @@ export function createPsPageRenderer({
         case 41:
           localSoftMask = null;
           break;
+        case 44: {
+          const flags = Number(args[0]) || 0;
+          const isolated = (flags & 1) !== 0;
+          const gray = isolated && (flags & 2) !== 0;
+          const formMask = (flags & 4) !== 0;
+          const knockout = (flags & 8) !== 0;
+          const cmyk = (flags & 16) !== 0;
+          const style = command.state || {};
+          const selection = localSoftMask;
+          const layer = acquireLayerIn(tileMaskScope);
+          const layerCtx = layer ? layer.getContext('2d') : null;
+          if (!layer || !layerCtx) {
+            localGroupStack.push({ passThrough: true, selection, style, formMask });
+            break;
+          }
+          localGroupStack.push({
+            passThrough: false,
+            parentCtx: paintCtx,
+            layer,
+            layerCtx,
+            style,
+            isolated,
+            gray,
+            knockout,
+            cmyk,
+            formMask,
+            selection,
+          });
+          paintCtx = layerCtx;
+          localSoftMask = null;
+          break;
+        }
+        case 45: {
+          const frame = localGroupStack.pop();
+          if (!frame) break;
+          if (frame.passThrough) {
+            localSoftMask = frame.selection;
+            break;
+          }
+          paintCtx = frame.parentCtx;
+          localSoftMask = frame.selection;
+          const layer = frame.layer;
+          const layerCtx = frame.layerCtx;
+          if (
+            frame.gray &&
+            typeof layerCtx.getImageData === 'function' &&
+            typeof layerCtx.putImageData === 'function'
+          ) {
+            const image = layerCtx.getImageData(0, 0, tileWidth, tileHeight);
+            const data = image.data;
+            for (let index = 0; index < data.length; index += 4) {
+              const luma = Math.round(
+                0.2126 * data[index] +
+                  0.7152 * data[index + 1] +
+                  0.0722 * data[index + 2],
+              );
+              data[index] = luma;
+              data[index + 1] = luma;
+              data[index + 2] = luma;
+            }
+            layerCtx.putImageData(image, 0, 0);
+          }
+          if (frame.selection && frame.selection.spec) {
+            const mask = await maskSurfaceFor(frame.selection, tileMaskScope);
+            if (mask) {
+              layerCtx.save();
+              layerCtx.setTransform(1, 0, 0, 1, 0, 0);
+              layerCtx.globalAlpha = 1;
+              layerCtx.globalCompositeOperation = 'destination-in';
+              layerCtx.drawImage(mask, 0, 0);
+              layerCtx.restore();
+            } else {
+              skippedSoftMasks += 1;
+            }
+          }
+          paintCtx.save();
+          paintCtx.setTransform(1, 0, 0, 1, 0, 0);
+          paintCtx.globalCompositeOperation = blendModeName(frame.style.blendMode);
+          paintCtx.globalAlpha = frame.formMask ? 1 : alphaValue(frame.style.fillAlpha);
+          paintCtx.drawImage(layer, 0, 0);
+          paintCtx.restore();
+          if (tileMaskScope.layers.length < 4) tileMaskScope.layers.push(layer);
+          break;
+        }
         case 15:
           localWideTextMatrix = (command.args || []).slice(0, 6);
           break;
@@ -2692,6 +2777,7 @@ export function createPsPageRenderer({
     let localSoftMask = null;
     let localWideTextMatrix = null;
     const localShadingStack = [];
+    const localGroupStack = [];
     const withLocalMask = async (paint) => {
       const selection = localSoftMask;
       if (!selection || !selection.spec) {
@@ -2989,6 +3075,90 @@ export function createPsPageRenderer({
         case 41:
           localSoftMask = null;
           break;
+        case 44: {
+          const flags = Number(args[0]) || 0;
+          const isolated = (flags & 1) !== 0;
+          const gray = isolated && (flags & 2) !== 0;
+          const formMask = (flags & 4) !== 0;
+          const knockout = (flags & 8) !== 0;
+          const cmyk = (flags & 16) !== 0;
+          const style = command.state || {};
+          const selection = localSoftMask;
+          const layer = acquireLayerIn(scope);
+          const layerCtx = layer ? layer.getContext('2d') : null;
+          if (!layer || !layerCtx) {
+            localGroupStack.push({ passThrough: true, selection, style, formMask });
+            break;
+          }
+          localGroupStack.push({
+            passThrough: false,
+            parentCtx: activeCtx,
+            layer,
+            layerCtx,
+            style,
+            isolated,
+            gray,
+            knockout,
+            cmyk,
+            formMask,
+            selection,
+          });
+          activeCtx = layerCtx;
+          localSoftMask = null;
+          break;
+        }
+        case 45: {
+          const frame = localGroupStack.pop();
+          if (!frame) break;
+          if (frame.passThrough) {
+            localSoftMask = frame.selection;
+            break;
+          }
+          activeCtx = frame.parentCtx;
+          localSoftMask = frame.selection;
+          const layer = frame.layer;
+          const layerCtx = frame.layerCtx;
+          if (
+            frame.gray &&
+            typeof layerCtx.getImageData === 'function' &&
+            typeof layerCtx.putImageData === 'function'
+          ) {
+            const image = layerCtx.getImageData(0, 0, scope.width, scope.height);
+            const data = image.data;
+            for (let index = 0; index < data.length; index += 4) {
+              const luma = Math.round(
+                0.2126 * data[index] +
+                  0.7152 * data[index + 1] +
+                  0.0722 * data[index + 2],
+              );
+              data[index] = luma;
+              data[index + 1] = luma;
+              data[index + 2] = luma;
+            }
+            layerCtx.putImageData(image, 0, 0);
+          }
+          if (frame.selection && frame.selection.spec) {
+            const mask = await maskSurfaceFor(frame.selection, scope);
+            if (mask) {
+              layerCtx.save();
+              layerCtx.setTransform(1, 0, 0, 1, 0, 0);
+              layerCtx.globalAlpha = 1;
+              layerCtx.globalCompositeOperation = 'destination-in';
+              layerCtx.drawImage(mask, 0, 0);
+              layerCtx.restore();
+            } else {
+              skippedSoftMasks += 1;
+            }
+          }
+          activeCtx.save();
+          activeCtx.setTransform(1, 0, 0, 1, 0, 0);
+          activeCtx.globalCompositeOperation = blendModeName(frame.style.blendMode);
+          activeCtx.globalAlpha = frame.formMask ? 1 : alphaValue(frame.style.fillAlpha);
+          activeCtx.drawImage(layer, 0, 0);
+          activeCtx.restore();
+          if (scope.layers.length < 4) scope.layers.push(layer);
+          break;
+        }
         case 15:
           localWideTextMatrix = (command.args || []).slice(0, 6);
           break;
@@ -3380,6 +3550,8 @@ export function createPsPageRenderer({
           const isolated = (flags & 1) !== 0;
           const gray = isolated && (flags & 2) !== 0;
           const formMask = (flags & 4) !== 0;
+          const knockout = (flags & 8) !== 0;
+          const cmyk = (flags & 16) !== 0;
           const style = command.state || {};
           const layer = acquireLayerIn(pageMaskScope);
           const layerCtx = layer ? layer.getContext('2d') : null;
@@ -3402,6 +3574,8 @@ export function createPsPageRenderer({
             style,
             isolated,
             gray,
+            knockout,
+            cmyk,
             formMask,
             selection,
           });

@@ -35,7 +35,7 @@ use torcular_write::annot_model::{
 };
 use torcular_write::annotation::{
     create_caret_annotation, create_free_text_annotation, create_highlight_annotation,
-    create_ink_annotation, create_text_stamp_annotation, update_free_text_annotation,
+    create_ink_annotation, create_text_stamp_annotation, update_free_text_annotation_with_style,
     CaretAnnotation, FreeTextAnnotation, HighlightAnnotation, InkAnnotation, TextStampAnnotation,
 };
 use torcular_write::formfill::{write_with_filled_form, FieldValue};

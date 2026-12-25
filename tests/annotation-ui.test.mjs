@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   annotationCapabilities,
+  annotationHasId,
   annotationRectText,
   annotationSummary,
   buildAnnotationCreateRequest,
@@ -295,15 +296,79 @@ test('edit and delete requests validate annotation ids and changes', () => {
   assert.throws(() => buildAnnotationDeleteRequest([12]), /\[object, generation\]/);
 });
 
+test('edit requests carry strokes, FreeText colours/alignment and validate ids', () => {
+  const annotation = { id: [12, 0], page: 1, subtype: 'Ink' };
+  const edit = buildAnnotationEditRequest({
+    annotation,
+    changes: {
+      strokes: [
+        [
+          [10, 20],
+          [30, 40],
+        ],
+      ],
+      background: [1, 1, 0],
+      borderColor: [1, 0, 0],
+      align: 1,
+      style: 'D',
+    },
+  });
+  assert.deepEqual(edit.edits, {
+    strokes: [
+      [
+        [10, 20],
+        [30, 40],
+      ],
+    ],
+    background: [1, 1, 0],
+    borderColor: [1, 0, 0],
+    align: 1,
+    style: 'D',
+  });
+  assert.throws(
+    () => buildAnnotationEditRequest({ annotation, changes: { strokes: [[[1, 2]]] } }),
+    /two points/,
+  );
+  assert.throws(
+    () => buildAnnotationEditRequest({ annotation, changes: { align: 3 } }),
+    /too large/,
+  );
+  assert.throws(
+    () => buildAnnotationEditRequest({ annotation, changes: { background: [2, 0, 0] } }),
+    /too large/,
+  );
+  assert.equal(annotationHasId({ id: [12, 0] }), true);
+  assert.equal(annotationHasId({ id: [12] }), false);
+  assert.equal(annotationHasId({ id: [12.5, 0] }), false);
+  assert.equal(annotationHasId({}), false);
+});
+
 test('capabilities, visibility and summaries drive the sidebar editor', () => {
   const text = annotationCapabilities('FreeText');
   assert.equal(text.edit, true);
   assert.equal(text.contents, true);
   assert.equal(text.fontSize, true);
-  assert.equal(text.width, false);
-  assert.equal(annotationCapabilities('Ink').rect, false);
-  assert.equal(annotationCapabilities('Stamp').color, false);
-  assert.equal(annotationCapabilities('Caret').color, false);
+  assert.equal(text.color, true);
+  assert.equal(text.opacity, true);
+  assert.equal(text.width, true);
+  assert.equal(text.background, true);
+  assert.equal(text.borderColor, true);
+  assert.equal(text.borderStyle, true);
+  assert.equal(text.align, true);
+  const ink = annotationCapabilities('Ink');
+  assert.equal(ink.rect, true);
+  assert.equal(ink.strokes, true);
+  assert.equal(ink.color, true);
+  assert.equal(ink.opacity, true);
+  assert.equal(ink.width, true);
+  for (const subtype of ['Stamp', 'Caret']) {
+    const caps = annotationCapabilities(subtype);
+    assert.equal(caps.color, true, subtype);
+    assert.equal(caps.opacity, true, subtype);
+    assert.equal(caps.width, true, subtype);
+    assert.equal(caps.rect, true, subtype);
+    assert.equal(caps.contents, true, subtype);
+  }
   assert.equal(annotationCapabilities('Link').edit, false);
   assert.equal(annotationCapabilities('Widget').delete, false);
 

@@ -1222,7 +1222,13 @@ self.onmessage = async (event) => {
           const thumbnail = document.page_thumbnail(message.page, message.width);
           workerCounters.thumbnailDone += 1;
           self.postMessage(
-            { type: 'thumbnail', id: message.id, page: message.page, ...thumbnail },
+            {
+              type: 'thumbnail',
+              id: message.id,
+              page: message.page,
+              version: message.version,
+              ...thumbnail,
+            },
             [thumbnail.data.buffer],
           );
         }, 20);

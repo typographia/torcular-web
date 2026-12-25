@@ -17,6 +17,14 @@ pub(crate) struct AnnotationEditRequest {
     /// Display-space `[left, top, width, height]`, converted per page.
     pub(crate) rect: Option<[f64; 4]>,
     pub(crate) font_size: Option<f64>,
+    /// Display-space Ink stroke points, converted per page.
+    pub(crate) strokes: Option<Vec<Vec<(f64, f64)>>>,
+    /// FreeText `/C` background colour.
+    pub(crate) background: Option<[f64; 3]>,
+    /// FreeText / Stamp border colour (`/MK /BC`).
+    pub(crate) border_color: Option<[f64; 3]>,
+    /// FreeText `/Q` alignment: 0 left, 1 centre, 2 right.
+    pub(crate) align: Option<u8>,
     pub(crate) regenerate_appearance: bool,
 }
 
@@ -119,6 +127,53 @@ fn parse_annotation_edit(
         ),
         None => None,
     };
+    let colour_property = |keys: &[&str], context: &str| -> Result<Option<[f64; 3]>, JsValue> {
+        for key in keys {
+            if let Some(value) = js_optional_property(object, key) {
+                let array = value
+                    .dyn_into::<js_sys::Array>()
+                    .map_err(|_| js_error(format!("{context} must be an array")))?;
+                let parsed = parse_color(&array)?;
+                if !parsed
+                    .iter()
+                    .all(|component| (0.0..=1.0).contains(component))
+                {
+                    return Err(js_error(format!("{context} components must be in 0..1")));
+                }
+                return Ok(Some(parsed));
+            }
+        }
+        Ok(None)
+    };
+    let background = colour_property(&["background", "backgroundColor"], "background")?;
+    let border_color = colour_property(&["borderColor", "borderColour"], "borderColor")?;
+    let strokes = match js_optional_property(object, "strokes") {
+        Some(value) => {
+            let array = value
+                .dyn_into::<js_sys::Array>()
+                .map_err(|_| js_error("strokes must be an array"))?;
+            let parsed = parse_strokes(&array)?;
+            if parsed.is_empty() || parsed.iter().all(|stroke| stroke.len() < 2) {
+                return Err(js_error(
+                    "strokes must include at least one stroke with two points",
+                ));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    let align = match js_optional_property(object, "align") {
+        Some(value) => {
+            let number = value
+                .as_f64()
+                .ok_or_else(|| js_error("align must be a number"))?;
+            if !number.is_finite() || number.fract() != 0.0 || !(0.0..=2.0).contains(&number) {
+                return Err(js_error("align must be 0, 1 or 2"));
+            }
+            Some(number as u8)
+        }
+        None => None,
+    };
     let regenerate_appearance = js_optional_property(object, "regenerateAppearance")
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
@@ -133,6 +188,10 @@ fn parse_annotation_edit(
         flags,
         rect,
         font_size,
+        strokes,
+        background,
+        border_color,
+        align,
         regenerate_appearance,
     })
 }
@@ -196,14 +255,20 @@ impl TorcularDocument {
 
     /// Serialises the same AcroForm field list `form_fields()` exposes as
     /// XFDF.  Fields without a value are omitted; read-only fields are kept.
+    ///
+    /// XFDF support is intentionally **fields-only**: annotations (`<annots>`)
+    /// are not exported, so this XML round-trips AcroForm values without
+    /// flattening or re-encoding annotation geometry/appearances.  Use
+    /// `annotations()` and `edit_annotation()`/`annotate_spec()` for annotations.
     pub fn export_xfdf(&self) -> Result<String, JsValue> {
         Ok(torcular_write::xfdf::export(&self.collected_form_fields()))
     }
 
     /// Parses an XFDF field set, applies its values and returns the saved
-    /// PDF bytes.  Unknown field names are ignored.  Malformed XML is a
-    /// typed error.  Requires `open_for_editing`/`open_for_editing_with_password`,
-    /// like `save_with_form_values`; the save is incremental.
+    /// PDF bytes.  Unknown field names and `<annots>` elements are ignored.
+    /// Malformed XML is a typed error.  Requires
+    /// `open_for_editing`/`open_for_editing_with_password`, like
+    /// `save_with_form_values`; the save is incremental.
     pub fn import_xfdf(&self, xml: &str) -> Result<Vec<u8>, JsValue> {
         self.import_xfdf_impl(xml).map_err(js_error)
     }
@@ -488,10 +553,12 @@ impl TorcularDocument {
     /// Edits one existing annotation addressed by `id` (`[object, generation]`)
     /// and returns the saved PDF bytes.  `edits` accepts any subset of
     /// `contents`, `color`, `opacity`, `width`, `style`, `flags`, `rect`
-    /// (display-space `[left, top, width, height]`), `fontSize` (FreeText) and
-    /// `regenerateAppearance`.  FreeText text, rectangle, font size and colour
-    /// rebuild its appearance from `/DA`; markup/shape/ink annotations
-    /// regenerate their appearance automatically when style keys change.
+    /// (display-space `[left, top, width, height]`), `fontSize` (FreeText),
+    /// `strokes` (display-space Ink points), `background`, `borderColor`,
+    /// `align` and `regenerateAppearance`.  FreeText text/geometry/style
+    /// rebuilds its appearance from `/DA`, `/C` and `/BS`; caret, text-stamp,
+    /// highlight/shape and ink annotations regenerate their appearance
+    /// automatically when geometry/style keys change.
     pub fn edit_annotation(
         &self,
         id: js_sys::Array,
@@ -888,6 +955,7 @@ impl TorcularDocument {
                     color[2].clamp(0.0, 1.0) as f32,
                 ],
                 border_width: border_width as f32,
+                opacity: 1.0,
                 contents: contents.map(str::to_owned),
             };
             create_text_stamp_annotation(document, &spec).map(|_| ())
@@ -921,7 +989,45 @@ impl TorcularDocument {
                 }
                 None => None,
             };
+            let user_strokes = match &request.strokes {
+                Some(strokes) => {
+                    let info = self.page_info(request.page)?;
+                    let mut converted = Vec::with_capacity(strokes.len());
+                    for (stroke_index, stroke) in strokes.iter().enumerate() {
+                        if stroke.len() < 2 {
+                            return Err(format!("stroke {stroke_index} needs at least two points"));
+                        }
+                        let mut points = Vec::with_capacity(stroke.len());
+                        for (point_index, &(left, top)) in stroke.iter().enumerate() {
+                            if !left.is_finite() || !top.is_finite() {
+                                return Err(format!(
+                                    "stroke {stroke_index} point {point_index} must be finite"
+                                ));
+                            }
+                            let (x, y) = display_to_user_point(info, left, top);
+                            points.push([x as f32, y as f32]);
+                        }
+                        converted.push(points);
+                    }
+                    Some(converted)
+                }
+                None => None,
+            };
             let colour = request.color.map(|values| {
+                [
+                    values[0].clamp(0.0, 1.0) as f32,
+                    values[1].clamp(0.0, 1.0) as f32,
+                    values[2].clamp(0.0, 1.0) as f32,
+                ]
+            });
+            let background = request.background.map(|values| {
+                [
+                    values[0].clamp(0.0, 1.0) as f32,
+                    values[1].clamp(0.0, 1.0) as f32,
+                    values[2].clamp(0.0, 1.0) as f32,
+                ]
+            });
+            let border_color = request.border_color.map(|values| {
                 [
                     values[0].clamp(0.0, 1.0) as f32,
                     values[1].clamp(0.0, 1.0) as f32,
@@ -931,38 +1037,41 @@ impl TorcularDocument {
             let opacity = request.opacity.map(|value| value.clamp(0.0, 1.0) as f32);
             let width = request.width.map(|value| value.clamp(0.0, 100.0) as f32);
             if subtype == "FreeText" {
-                let style_edit = AnnotEdit {
-                    colour: None,
-                    opacity,
-                    border_width: width,
-                    border_style: request.style.clone(),
-                    flags: request.flags,
-                    contents: None,
-                    rect: None,
-                    regenerate_appearance: false,
-                };
-                if style_edit.opacity.is_some()
-                    || style_edit.border_width.is_some()
-                    || style_edit.border_style.is_some()
-                    || style_edit.flags.is_some()
-                {
-                    update_annotation(document, id, style_edit)
-                        .map_err(|error| error.to_string())?;
-                }
-                let has_appearance_edit = request.contents.is_some()
-                    || user_rect.is_some()
-                    || request.font_size.is_some()
-                    || colour.is_some()
-                    || request.regenerate_appearance;
-                if has_appearance_edit {
-                    update_free_text_annotation(
+                if let Some(flags) = request.flags {
+                    update_annotation(
                         document,
                         id,
-                        request.contents.as_deref(),
-                        user_rect,
-                        request.font_size.map(|value| value as f32),
-                        colour,
-                    )?;
+                        AnnotEdit {
+                            flags: Some(flags),
+                            ..AnnotEdit::default()
+                        },
+                    )
+                    .map_err(|error| error.to_string())?;
+                }
+                let style_edit = torcular_write::annotation::FreeTextStyleEdit {
+                    text: request.contents.clone(),
+                    rect: user_rect,
+                    font_size: request.font_size.map(|value| value as f32),
+                    text_color: colour,
+                    background: background.map(Some),
+                    border_color: border_color.map(Some),
+                    border_width: width,
+                    border_style: request.style.clone().map(Some),
+                    opacity,
+                    align: request.align,
+                };
+                let has_style_edit = style_edit.text.is_some()
+                    || style_edit.rect.is_some()
+                    || style_edit.font_size.is_some()
+                    || style_edit.text_color.is_some()
+                    || style_edit.background.is_some()
+                    || style_edit.border_color.is_some()
+                    || style_edit.border_width.is_some()
+                    || style_edit.border_style.is_some()
+                    || style_edit.opacity.is_some()
+                    || style_edit.align.is_some();
+                if has_style_edit || request.regenerate_appearance {
+                    update_free_text_annotation_with_style(document, id, &style_edit)?;
                 }
                 return Ok(());
             }
@@ -996,13 +1105,16 @@ impl TorcularDocument {
                     | "Square"
                     | "Circle"
                     | "Ink"
+                    | "Caret"
+                    | "Stamp"
                     | "Text"
             );
             let styled = colour.is_some()
                 || opacity.is_some()
                 || width.is_some()
                 || request.style.is_some()
-                || user_rect.is_some();
+                || user_rect.is_some()
+                || user_strokes.is_some();
             let edit = AnnotEdit {
                 colour,
                 opacity,
@@ -1011,6 +1123,7 @@ impl TorcularDocument {
                 flags: request.flags,
                 contents: request.contents.clone(),
                 rect: user_rect,
+                strokes: user_strokes,
                 regenerate_appearance: request.regenerate_appearance
                     || (appearance_supported && styled),
             };
