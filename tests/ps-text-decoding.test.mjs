@@ -293,6 +293,52 @@ test('renderer batches contiguous embedded-font glyphs into shaped strings', asy
   }
 });
 
+test('renderer scales shaped embedded-font runs to the VM advance', async () => {
+  const previousFontFace = globalThis.FontFace;
+  const previousDocument = globalThis.document;
+  class FakeFontFace {
+    async load() {
+      return this;
+    }
+  }
+  globalThis.FontFace = FakeFontFace;
+  globalThis.document = { fonts: { add() {} } };
+  try {
+    const { canvas, calls } = createFakeCanvas(100, 200, {
+      measureWidth: (text) => (text === 'fi' ? 13 : 6),
+    });
+    const vm = {
+      fontInfo: () => ({
+        id: 1,
+        codeBytes: 1,
+        vertical: false,
+        fontData: new Uint8Array([1, 2, 3]),
+      }),
+      fontWidth: (_id, code) => (code === 0x66 ? 0.6 : 0.4),
+    };
+    const renderer = createPsPageRenderer({ canvas, vm, dpi: 72 });
+    const base = baseMatrix({ width: 100, height: 200, dpi: 72 });
+    const state = baseState();
+    renderer.begin();
+    await renderer.apply([
+      { opcode: 12, args: [1, 1, 0, 0, 1, 10, 20, 0x66], state },
+      { opcode: 12, args: [1, 1, 0, 0, 1, 17.2, 20, 0x69], state },
+    ]);
+    const texts = calls.filter((call) => call[0] === 'fillText');
+    assert.deepEqual(texts.map((call) => call[1]), ['fi']);
+    const ratio = 12 / 13;
+    assertMatrixClose(
+      texts[0][9],
+      multiplyMatrix(base, [ratio, 0, 0, 1, 10, 20]),
+    );
+  } finally {
+    if (previousFontFace === undefined) delete globalThis.FontFace;
+    else globalThis.FontFace = previousFontFace;
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+  }
+});
+
 test('renderer falls back to per-glyph text when shaped width diverges', async () => {
   const previousFontFace = globalThis.FontFace;
   const previousDocument = globalThis.document;

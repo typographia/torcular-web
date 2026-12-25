@@ -38,8 +38,9 @@
 //     otherwise the glyph face is the host's choice.  Embedded-font runs
 //     that stay on one baseline, style and VM advance keep a single
 //     `fillText`/`strokeText` string so Canvas2D shapes ligatures/marks, with
-//     a `measureText` width check against the VM advances and per-glyph
-//     fallback when the host metrics or positions diverge.
+//     a `measureText` width check against the VM advances, bounded horizontal
+//     scaling when shaping changes the run width, and per-glyph fallback when
+//     the host metrics or positions diverge.
 //     `fontResolver(fontId)` can supply a CSS family (or
 //     `{family, weight, style}`).
 //   - ExtGState soft masks render alpha/luminosity mask groups into cached
@@ -1740,6 +1741,7 @@ export function createPsPageRenderer({
       return;
     }
     let useBatch = false;
+    let horizontalScale = 1;
     if (typeof target.measureText === 'function') {
       target.save();
       target.font = `${run.size}px ${run.family}`;
@@ -1751,10 +1753,26 @@ export function createPsPageRenderer({
       }
       target.restore();
       const tolerance = Math.max(0.5, run.totalWidth * 0.02);
-      useBatch = Number.isFinite(measured) && Math.abs(measured - run.totalWidth) <= tolerance;
+      if (Number.isFinite(measured) && Math.abs(measured - run.totalWidth) <= tolerance) {
+        useBatch = true;
+      } else if (Number.isFinite(measured) && measured > 0 && run.totalWidth > 0) {
+        // Shaped ligatures/kerning change the host width; stretch the shaped
+        // run along the baseline to the VM advance so later glyphs keep their
+        // positions, as long as the correction stays visually bounded.
+        const ratio = run.totalWidth / measured;
+        if (Number.isFinite(ratio) && ratio >= 0.5 && ratio <= 1.5) {
+          useBatch = true;
+          horizontalScale = ratio;
+        }
+      }
     }
     if (useBatch) {
-      paintTextRun(run, run.text, run.entries[0].matrix);
+      const matrix = run.entries[0].matrix;
+      const scaled =
+        horizontalScale === 1
+          ? matrix
+          : [matrix[0] * horizontalScale, matrix[1] * horizontalScale, matrix[2], matrix[3], matrix[4], matrix[5]];
+      paintTextRun(run, run.text, scaled);
       return;
     }
     for (const entry of run.entries) {
