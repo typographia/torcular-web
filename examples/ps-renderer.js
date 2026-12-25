@@ -35,8 +35,11 @@
 //     matrix, so the renderer paints the upright fallback glyph at that
 //     origin.  Embedded font programs exposed by `fontInfo(id).fontData`
 //     register through `FontFace` when the host provides `document.fonts`;
-//     otherwise the glyph face is the host's choice.  Shaping is left to
-//     Canvas2D after decoding through `textMap`.
+//     otherwise the glyph face is the host's choice.  Embedded-font runs
+//     that stay on one baseline, style and VM advance keep a single
+//     `fillText`/`strokeText` string so Canvas2D shapes ligatures/marks, with
+//     a `measureText` width check against the VM advances and per-glyph
+//     fallback when the host metrics or positions diverge.
 //     `fontResolver(fontId)` can supply a CSS family (or
 //     `{family, weight, style}`).
 //   - ExtGState soft masks render alpha/luminosity mask groups into cached
@@ -1122,6 +1125,7 @@ export function createPsPageRenderer({
   let skippedSoftMasks = 0;
   let saveDepth = 0;
   const pendingTextClips = [];
+  let pendingTextRun = null;
 
   const familyFor = (fontId) => {
     if (typeof fontResolver === 'function') {
@@ -1614,41 +1618,39 @@ export function createPsPageRenderer({
     target.clip(evenodd ? 'evenodd' : 'nonzero');
   };
 
-  const drawText = async (command) => {
-    const args = command.args || [];
-    const state = command.state || {};
-    const text = state.text || [];
-    const size = text[1] > 0 ? text[1] : 1;
-    const renderMode = text[2] || 0;
-    const rise = Number(text[6]) || 0;
-    const wide = command.opcode === 37;
-    const code = wide
-      ? (Number(args[1]) || 0) * 0x10000 + (Number(args[2]) || 0)
-      : args[7] | 0;
-    if (renderMode === 3) return;
-    const fontId = args[0] | 0;
-    const info = fontInfoFor(fontId);
-    const glyph = decodeFontText(code, info);
-    if (!glyph) return;
-    const textMatrixValue = (index, fallback) => {
-      const value = Number(text[index]);
-      return Number.isFinite(value) ? value : fallback;
-    };
-    const textMatrix = wide
-      ? [
-          textMatrixValue(7, 1),
-          textMatrixValue(8, 0),
-          textMatrixValue(9, 0),
-          textMatrixValue(10, 1),
-          textMatrixValue(11, 0),
-          textMatrixValue(12, 0),
-        ]
-      : [args[1], args[2], args[3], args[4], args[5], args[6]];
-    let matrix = multiplyMatrix(base, state.ctm || IDENTITY);
-    matrix = multiplyMatrix(matrix, textMatrix);
-    if (rise) matrix = multiplyMatrix(matrix, translateMatrix(0, rise));
+  const textRunStyleKey = (fontId, size, renderMode, state, linear, rise) =>
+    JSON.stringify([
+      fontId,
+      size,
+      renderMode,
+      linear,
+      rise,
+      state.ctm || IDENTITY,
+      state.fill,
+      state.stroke,
+      state.fillAlpha,
+      state.strokeAlpha,
+      state.blendMode,
+      state.lineWidth,
+      state.miterLimit,
+      state.lineCap,
+      state.lineJoin,
+      state.dash,
+      state.dashPhase,
+    ]);
+
+  const glyphAdvance = (fontId, code) => {
+    if (!vm || typeof vm.fontWidth !== 'function') return null;
+    try {
+      const value = Number(vm.fontWidth(fontId, code));
+      return Number.isFinite(value) && value >= 0 ? value : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const paintTextGlyph = (glyph, family, matrix, state, size, renderMode) => {
     target.save();
-    const family = (await resolveFontFamily(fontId)) || familyFor(fontId);
     target.font = `${size}px ${family}`;
     setTransform(target, matrix);
     target.textBaseline = 'alphabetic';
@@ -1671,6 +1673,152 @@ export function createPsPageRenderer({
     }
     if (clips) pendingTextClips.push({ matrix: matrix.slice(), size });
     target.restore();
+  };
+
+  const paintTextRun = (run, text, matrix) => {
+    target.save();
+    target.font = `${run.size}px ${run.family}`;
+    setTransform(target, matrix);
+    target.textBaseline = 'alphabetic';
+    target.globalCompositeOperation = blendModeName(run.state.blendMode);
+    if (run.renderMode === 0 || run.renderMode === 2) {
+      target.globalAlpha = alphaValue(run.state.fillAlpha);
+      target.fillStyle = cssColor(run.state.fill);
+      target.fillText(text, 0, 0);
+    }
+    if (run.renderMode === 1 || run.renderMode === 2) {
+      target.globalAlpha = alphaValue(run.state.strokeAlpha);
+      target.strokeStyle = cssColor(run.state.stroke);
+      target.lineWidth = run.state.lineWidth > 0 ? run.state.lineWidth : 1;
+      target.strokeText(text, 0, 0);
+    }
+    target.restore();
+  };
+
+  const flushPendingTextRun = () => {
+    const run = pendingTextRun;
+    if (!run) return;
+    pendingTextRun = null;
+    if (run.entries.length === 1) {
+      paintTextRun(run, run.entries[0].glyph, run.entries[0].matrix);
+      return;
+    }
+    let useBatch = false;
+    if (typeof target.measureText === 'function') {
+      target.save();
+      target.font = `${run.size}px ${run.family}`;
+      let measured = null;
+      try {
+        measured = Number(target.measureText(run.text).width);
+      } catch {
+        measured = null;
+      }
+      target.restore();
+      const tolerance = Math.max(0.5, run.totalWidth * 0.02);
+      useBatch = Number.isFinite(measured) && Math.abs(measured - run.totalWidth) <= tolerance;
+    }
+    if (useBatch) {
+      paintTextRun(run, run.text, run.entries[0].matrix);
+      return;
+    }
+    for (const entry of run.entries) {
+      paintTextRun(run, entry.glyph, entry.matrix);
+    }
+  };
+
+  const drawText = async (command) => {
+    const args = command.args || [];
+    const state = command.state || {};
+    const text = state.text || [];
+    const size = text[1] > 0 ? text[1] : 1;
+    const renderMode = text[2] || 0;
+    const rise = Number(text[6]) || 0;
+    const wide = command.opcode === 37;
+    const code = wide
+      ? (Number(args[1]) || 0) * 0x10000 + (Number(args[2]) || 0)
+      : args[7] | 0;
+    if (renderMode === 3) {
+      flushPendingTextRun();
+      return;
+    }
+    const fontId = args[0] | 0;
+    const info = fontInfoFor(fontId);
+    const glyph = decodeFontText(code, info);
+    if (!glyph) return;
+    const textMatrixValue = (index, fallback) => {
+      const value = Number(text[index]);
+      return Number.isFinite(value) ? value : fallback;
+    };
+    const textMatrix = wide
+      ? [
+          textMatrixValue(7, 1),
+          textMatrixValue(8, 0),
+          textMatrixValue(9, 0),
+          textMatrixValue(10, 1),
+          textMatrixValue(11, 0),
+          textMatrixValue(12, 0),
+        ]
+      : [args[1], args[2], args[3], args[4], args[5], args[6]];
+    let matrix = multiplyMatrix(base, state.ctm || IDENTITY);
+    matrix = multiplyMatrix(matrix, textMatrix);
+    if (rise) matrix = multiplyMatrix(matrix, translateMatrix(0, rise));
+    const resolvedFamily = await resolveFontFamily(fontId);
+    const family = resolvedFamily || familyFor(fontId);
+    const linear = textMatrix.slice(0, 4).map((value) => Number(value) || 0);
+    const spacingDefaults =
+      Number(text[3] ?? 0) === 0 &&
+      Number(text[4] ?? 0) === 0 &&
+      Number(text[5] ?? 100) === 100;
+    const batchable =
+      !wide &&
+      !activeSoftMask &&
+      code >= 0 &&
+      code <= 0xffff &&
+      (renderMode === 0 || renderMode === 1 || renderMode === 2) &&
+      Boolean(info && info.fontData && !info.vertical) &&
+      Boolean(resolvedFamily) &&
+      spacingDefaults &&
+      typeof target.measureText === 'function' &&
+      typeof vm?.fontWidth === 'function';
+    const advance = batchable ? glyphAdvance(fontId, code) : null;
+    if (advance === null) {
+      flushPendingTextRun();
+      paintTextGlyph(glyph, family, matrix, state, size, renderMode);
+      return;
+    }
+    const origin = [Number(args[5]) || 0, Number(args[6]) || 0];
+    const styleKey = textRunStyleKey(fontId, size, renderMode, state, linear, rise);
+    if (pendingTextRun && pendingTextRun.styleKey === styleKey) {
+      const run = pendingTextRun;
+      const expectedX = run.lastOrigin[0] + run.lastWidth * run.size * linear[0];
+      const expectedY = run.lastOrigin[1] + run.lastWidth * run.size * linear[1];
+      const tolerance = 1e-3 + 1e-4 * Math.max(Math.abs(expectedX), Math.abs(expectedY));
+      if (
+        Math.abs(origin[0] - expectedX) <= tolerance &&
+        Math.abs(origin[1] - expectedY) <= tolerance
+      ) {
+        run.text += glyph;
+        run.totalWidth += advance * size;
+        run.lastOrigin = origin;
+        run.lastWidth = advance;
+        run.entries.push({ glyph, matrix });
+        return;
+      }
+    }
+    flushPendingTextRun();
+    pendingTextRun = {
+      styleKey,
+      family,
+      state,
+      size,
+      renderMode,
+      rise,
+      text: glyph,
+      totalWidth: advance * size,
+      lastOrigin: origin,
+      lastWidth: advance,
+      entries: [{ glyph, matrix }],
+    };
   };
 
   const paintImageBitmap = (bitmap, ctm, state) => {
@@ -3026,6 +3174,7 @@ export function createPsPageRenderer({
   const apply = async (commands) => {
     for (const command of commands || []) {
       commandCount += 1;
+      if (pendingTextRun && command.opcode !== 12) flushPendingTextRun();
       if (pendingTextClips.length > 0) {
         const textRelated =
           command.opcode === 10 ||
@@ -3256,6 +3405,7 @@ export function createPsPageRenderer({
           break;
       }
     }
+    flushPendingTextRun();
   };
 
   const begin = () => {
@@ -3264,6 +3414,7 @@ export function createPsPageRenderer({
       saveDepth -= 1;
     }
     pendingTextClips.length = 0;
+    pendingTextRun = null;
     fontInfos.clear();
     shadings.clear();
     shadingBitmaps.clear();

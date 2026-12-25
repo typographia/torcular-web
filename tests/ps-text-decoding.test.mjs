@@ -240,6 +240,102 @@ test('renderer loads embedded font programs through FontFace', async () => {
   }
 });
 
+test('renderer batches contiguous embedded-font glyphs into shaped strings', async () => {
+  const previousFontFace = globalThis.FontFace;
+  const previousDocument = globalThis.document;
+  class FakeFontFace {
+    async load() {
+      return this;
+    }
+  }
+  globalThis.FontFace = FakeFontFace;
+  globalThis.document = { fonts: { add() {} } };
+  try {
+    const { canvas, calls } = createFakeCanvas(100, 200, {
+      measureWidth: (text) => ({ A: 7.2, B: 8.4, AB: 15.6 })[text] ?? 0,
+    });
+    const vm = {
+      fontInfo: () => ({
+        id: 1,
+        codeBytes: 1,
+        vertical: false,
+        fontData: new Uint8Array([1, 2, 3]),
+      }),
+      fontWidth: (_id, code) => ({ 0x41: 0.6, 0x42: 0.7 })[code],
+    };
+    const renderer = createPsPageRenderer({ canvas, vm, dpi: 72 });
+    const base = baseMatrix({ width: 100, height: 200, dpi: 72 });
+    const state = baseState();
+    renderer.begin();
+    await renderer.apply([
+      { opcode: 12, args: [1, 1, 0, 0, 1, 10, 20, 0x41], state },
+      { opcode: 12, args: [1, 1, 0, 0, 1, 17.2, 20, 0x42], state },
+    ]);
+    let texts = calls.filter((call) => call[0] === 'fillText');
+    assert.deepEqual(texts.map((call) => call[1]), ['AB']);
+    assert.equal(texts[0][4], '12px torcular-font-1');
+    assertMatrixClose(texts[0][9], multiplyMatrix(base, [1, 0, 0, 1, 10, 20]));
+
+    calls.length = 0;
+    await renderer.apply([
+      { opcode: 12, args: [1, 1, 0, 0, 1, 10, 20, 0x41], state },
+      { opcode: 12, args: [1, 1, 0, 0, 1, 17.2, 20, 0x42], state },
+      { opcode: 12, args: [1, 1, 0, 0, 1, 40, 20, 0x41], state },
+    ]);
+    texts = calls.filter((call) => call[0] === 'fillText');
+    assert.deepEqual(texts.map((call) => call[1]), ['AB', 'A']);
+    assertMatrixClose(texts[1][9], multiplyMatrix(base, [1, 0, 0, 1, 40, 20]));
+  } finally {
+    if (previousFontFace === undefined) delete globalThis.FontFace;
+    else globalThis.FontFace = previousFontFace;
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+  }
+});
+
+test('renderer falls back to per-glyph text when shaped width diverges', async () => {
+  const previousFontFace = globalThis.FontFace;
+  const previousDocument = globalThis.document;
+  class FakeFontFace {
+    async load() {
+      return this;
+    }
+  }
+  globalThis.FontFace = FakeFontFace;
+  globalThis.document = { fonts: { add() {} } };
+  try {
+    const { canvas, calls } = createFakeCanvas(100, 200, {
+      measureWidth: (text) => (text === 'AB' ? 99 : 7.2),
+    });
+    const vm = {
+      fontInfo: () => ({
+        id: 1,
+        codeBytes: 1,
+        vertical: false,
+        fontData: new Uint8Array([1, 2, 3]),
+      }),
+      fontWidth: (_id, code) => (code === 0x41 ? 0.6 : 0.7),
+    };
+    const renderer = createPsPageRenderer({ canvas, vm, dpi: 72 });
+    const state = baseState();
+    renderer.begin();
+    await renderer.apply([
+      { opcode: 12, args: [1, 1, 0, 0, 1, 10, 20, 0x41], state },
+      { opcode: 12, args: [1, 1, 0, 0, 1, 17.2, 20, 0x42], state },
+    ]);
+    const texts = calls.filter((call) => call[0] === 'fillText');
+    assert.deepEqual(texts.map((call) => call[1]), ['A', 'B']);
+    const base = baseMatrix({ width: 100, height: 200, dpi: 72 });
+    assertMatrixClose(texts[0][9], multiplyMatrix(base, [1, 0, 0, 1, 10, 20]));
+    assertMatrixClose(texts[1][9], multiplyMatrix(base, [1, 0, 0, 1, 17.2, 20]));
+  } finally {
+    if (previousFontFace === undefined) delete globalThis.FontFace;
+    else globalThis.FontFace = previousFontFace;
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+  }
+});
+
 test('renderer decodes ShowText per cached font metadata', async () => {
   const infoCalls = [];
   const infos = new Map([
