@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  applyAlphaMaskToRgba,
   baseMatrix,
   createPsPageRenderer,
   multiplyMatrix,
@@ -232,4 +233,92 @@ test('imageDecoder still takes precedence over built-in mask tinting', async () 
   const draws = calls.filter((call) => call[0] === 'drawImage');
   assert.equal(draws.length, 1);
   assert.equal(draws[0][1], bitmap);
+});
+
+test('applyAlphaMaskToRgba applies coverage, matte and colour-key ranges', () => {
+  const rgba = new Uint8ClampedArray([100, 110, 120, 255, 40, 50, 60, 255]);
+  applyAlphaMaskToRgba(rgba, 2, 1, {
+    kind: 'coverage',
+    width: 2,
+    height: 1,
+    data: new Uint8Array([255, 128]),
+    matte: null,
+  });
+  assert.equal(rgba[0], 100);
+  assert.equal(rgba[1], 110);
+  assert.equal(rgba[2], 120);
+  assert.equal(rgba[3], 255);
+  assert.equal(rgba[4], 40);
+  assert.equal(rgba[5], 50);
+  assert.equal(rgba[6], 60);
+  assert.equal(rgba[7], 128);
+
+  const matted = new Uint8ClampedArray([100, 110, 120, 255]);
+  applyAlphaMaskToRgba(matted, 1, 1, {
+    kind: 'coverage',
+    width: 1,
+    height: 1,
+    data: new Uint8Array([128]),
+    matte: [10, 20, 30],
+  });
+  assert.deepEqual(
+    Array.from(matted),
+    [
+      Math.round(((100 - 10) * 255) / 128 + 10),
+      Math.round(((110 - 20) * 255) / 128 + 20),
+      Math.round(((120 - 30) * 255) / 128 + 30),
+      128,
+    ],
+  );
+
+  const keyed = new Uint8ClampedArray([
+    5, 100, 80, 255, 200, 100, 80, 255, 5, 100, 100, 255,
+  ]);
+  applyAlphaMaskToRgba(keyed, 3, 1, {
+    kind: 'ranges',
+    bits: 8,
+    components: 3,
+    ranges: [0, 50, 0, 200, 0, 90],
+    matte: null,
+  });
+  assert.equal(keyed[3], 0, 'sample inside the colour-key range is masked out');
+  assert.equal(keyed[7], 255, 'sample outside the range stays opaque');
+  assert.equal(keyed[11], 255);
+});
+
+test('codec alpha coverage masks the decoded raw bitmap', async () => {
+  await withImageGlobals(async () => {
+    const { canvas, calls } = createFakeCanvas();
+    const vm = {
+      imageInfo(id) {
+        return {
+          id,
+          width: 2,
+          height: 1,
+          components: 3,
+          filter: 0,
+          data: new Uint8Array([10, 20, 30, 40, 50, 60]),
+          alphaMask: {
+            kind: 'coverage',
+            width: 2,
+            height: 1,
+            data: new Uint8Array([255, 128]),
+            matte: null,
+          },
+        };
+      },
+    };
+    const renderer = createPsPageRenderer({ canvas, vm, dpi: 72 });
+    renderer.begin();
+    await renderer.apply([
+      { opcode: 13, args: [1, 1, 0, 0, 1, 0, 0, 0], state: baseState() },
+    ]);
+    const draws = calls.filter((call) => call[0] === 'drawImage');
+    assert.equal(draws.length, 1);
+    assert.deepEqual(
+      Array.from(draws[0][1].data),
+      [10, 20, 30, 255, 40, 50, 60, 128],
+    );
+    assert.equal(renderer.stats().skippedImages, 0);
+  });
 });

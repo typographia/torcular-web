@@ -977,6 +977,75 @@ function rgbaFromSamples(spec) {
   return { rgba, width, height };
 }
 
+/// Applies a codec-image `alphaMask` (coverage or colour-key ranges plus
+/// optional `/Matte`) to straight RGBA pixels in place.  Used by the Canvas2D
+/// renderer for codec payloads decoded by the host, and exported so tests can
+/// cover the mask math without a canvas backend.
+export function applyAlphaMaskToRgba(rgba, width, height, mask) {
+  if (!rgba || !mask || width <= 0 || height <= 0) return rgba;
+  const pixels = width * height;
+  if (mask.kind === 'ranges') {
+    const bits = Math.max(1, Math.min(16, Number(mask.bits) || 8));
+    const maximum = bits >= 30 ? 0xffffffff : (1 << bits) - 1;
+    const components = Number(mask.components) || 1;
+    const ranges = Array.from(mask.ranges || []);
+    if ((components !== 1 && components !== 3) || ranges.length < components * 2) {
+      return rgba;
+    }
+    const sample = (value) =>
+      Math.max(0, Math.min(maximum, Math.round((value / 255) * maximum)));
+    for (let index = 0; index < pixels; index += 1) {
+      const dst = index * 4;
+      let masked = true;
+      if (components === 1) {
+        const value = sample(rgba[dst]);
+        masked = value >= ranges[0] && value <= ranges[1];
+      } else {
+        for (let channel = 0; channel < 3; channel += 1) {
+          const value = sample(rgba[dst + channel]);
+          if (value < ranges[channel * 2] || value > ranges[channel * 2 + 1]) {
+            masked = false;
+            break;
+          }
+        }
+      }
+      if (masked) rgba[dst + 3] = 0;
+    }
+    return rgba;
+  }
+  if (mask.kind !== 'coverage') return rgba;
+  const maskWidth = Number(mask.width) | 0;
+  const maskHeight = Number(mask.height) | 0;
+  const data = mask.data;
+  if (maskWidth <= 0 || maskHeight <= 0 || !data || data.length < maskWidth * maskHeight) {
+    return rgba;
+  }
+  const matte = Array.isArray(mask.matte) && mask.matte.length === 3 ? mask.matte : null;
+  for (let y = 0; y < height; y += 1) {
+    const sy = Math.min(maskHeight - 1, Math.floor((y * maskHeight) / height));
+    for (let x = 0; x < width; x += 1) {
+      const sx = Math.min(maskWidth - 1, Math.floor((x * maskWidth) / width));
+      const coverage = Math.max(0, Math.min(255, Number(data[sy * maskWidth + sx]) || 0));
+      const dst = (y * width + x) * 4;
+      if (matte) {
+        if (coverage === 0) {
+          rgba[dst] = 255;
+          rgba[dst + 1] = 255;
+          rgba[dst + 2] = 255;
+        } else {
+          for (let channel = 0; channel < 3; channel += 1) {
+            const value =
+              ((rgba[dst + channel] - matte[channel]) * 255) / coverage + matte[channel];
+            rgba[dst + channel] = Math.max(0, Math.min(255, Math.round(value)));
+          }
+        }
+      }
+      rgba[dst + 3] = Math.round((rgba[dst + 3] * coverage) / 255);
+    }
+  }
+  return rgba;
+}
+
 async function bitmapFromRgba(rgba, width, height) {
   if (typeof ImageData !== 'function' || rgba.length !== width * height * 4) {
     return null;
@@ -1373,6 +1442,44 @@ export function createPsPageRenderer({
           spec.mask === true),
     );
 
+  const applyImageAlphaMask = async (id, bitmap) => {
+    if (!bitmap) return bitmap;
+    const mask = imageInfos.get(id)?.alphaMask;
+    if (!mask) return bitmap;
+    const spec = imageInfos.get(id);
+    const width = Number(spec?.width) || Number(bitmap.width) || 0;
+    const height = Number(spec?.height) || Number(bitmap.height) || 0;
+    if (width <= 0 || height <= 0) return bitmap;
+    if (bitmap.data && typeof bitmap.data.length === 'number') {
+      const pixels = width * height * 4;
+      if (bitmap.data.length >= pixels) {
+        const rgba = new Uint8ClampedArray(bitmap.data.slice(0, pixels));
+        applyAlphaMaskToRgba(rgba, width, height, mask);
+        const masked = await bitmapFromRgba(rgba, width, height);
+        if (masked) return masked;
+      }
+    }
+    const surface = makeTileSurface(width, height);
+    const surfaceCtx = surface?.getContext?.('2d');
+    if (
+      surfaceCtx &&
+      typeof surfaceCtx.drawImage === 'function' &&
+      typeof surfaceCtx.getImageData === 'function' &&
+      typeof surfaceCtx.putImageData === 'function'
+    ) {
+      try {
+        surfaceCtx.drawImage(bitmap, 0, 0, width, height);
+        const image = surfaceCtx.getImageData(0, 0, width, height);
+        applyAlphaMaskToRgba(image.data, width, height, mask);
+        surfaceCtx.putImageData(image, 0, 0);
+        return surface;
+      } catch {
+        return bitmap;
+      }
+    }
+    return bitmap;
+  };
+
   const decodeImage = async (id) => {
     if (images.has(id)) return images.get(id);
     let bitmap = null;
@@ -1391,6 +1498,9 @@ export function createPsPageRenderer({
             bitmap = await bitmapFromEncoded(spec.data, 'image/jp2');
           }
         }
+      }
+      if (bitmap && imageInfos.get(id)?.alphaMask) {
+        bitmap = await applyImageAlphaMask(id, bitmap);
       }
     } catch {
       bitmap = null;

@@ -10,9 +10,10 @@ use std::sync::Arc;
 use torcular_content::ps_ir::PsProgram;
 use torcular_content::ps_vm::{
     compile_program_spanned, parse_ps_program_spanned, ContextRegister, ControlRegister,
-    DebugRegister, FontMetrics, HostCommand, HostRegister, ImageFilter, ImageSpec, PageContent,
-    PageSnapshot, RunOutcome, StepOutcome, TraceFrame, Vm, VmCheckpoint, VmErrorReport, VmMode,
-    VmPattern, VmShading, VmShadingKind, VmSoftMask, VmTileStyle, HOST_COMMAND_ARGS,
+    DebugRegister, FontMetrics, HostCommand, HostRegister, ImageAlphaKind, ImageAlphaMask,
+    ImageFilter, ImageSpec, PageContent, PageSnapshot, RunOutcome, StepOutcome, TraceFrame, Vm,
+    VmCheckpoint, VmErrorReport, VmMode, VmPattern, VmShading, VmShadingKind, VmSoftMask,
+    VmTileStyle, HOST_COMMAND_ARGS,
 };
 
 fn error_js(error: impl std::fmt::Display) -> JsValue {
@@ -69,6 +70,58 @@ fn number_array(values: &[f64]) -> js_sys::Array {
         array.set(index as u32, JsValue::from_f64(*value));
     }
     array
+}
+
+fn image_alpha_js(alpha: Option<&ImageAlphaMask>) -> JsValue {
+    let Some(mask) = alpha else {
+        return JsValue::NULL;
+    };
+    let object = js_sys::Object::new();
+    match &mask.kind {
+        ImageAlphaKind::Coverage {
+            width,
+            height,
+            data,
+        } => {
+            set_property(&object, "kind", JsValue::from_str("coverage"));
+            set_property(&object, "width", JsValue::from_f64(f64::from(*width)));
+            set_property(&object, "height", JsValue::from_f64(f64::from(*height)));
+            set_property(
+                &object,
+                "data",
+                js_sys::Uint8Array::from(data.as_slice()).into(),
+            );
+        }
+        ImageAlphaKind::Ranges {
+            bits,
+            components,
+            ranges,
+        } => {
+            set_property(&object, "kind", JsValue::from_str("ranges"));
+            set_property(&object, "bits", JsValue::from_f64(f64::from(*bits)));
+            set_property(
+                &object,
+                "components",
+                JsValue::from_f64(f64::from(*components)),
+            );
+            let values: Vec<f64> = ranges.iter().map(|value| *value as f64).collect();
+            set_property(&object, "ranges", number_array(&values).into());
+        }
+    }
+    set_property(
+        &object,
+        "matte",
+        match mask.matte {
+            Some(matte) => number_array(&[
+                f64::from(matte[0]),
+                f64::from(matte[1]),
+                f64::from(matte[2]),
+            ])
+            .into(),
+            None => JsValue::NULL,
+        },
+    );
+    object.into()
 }
 
 /// Snapshot of the page/device state that a host renderer needs at the exact
@@ -853,7 +906,7 @@ impl TorcularPsVm {
         span_js(self.vm.source_span(proc, pc))
     }
 
-    /// Encodes a self-contained `PSVC` v19 checkpoint for the unit host.
+    /// Encodes a self-contained `PSVC` v20 checkpoint for the unit host.
     pub fn checkpoint(&self) -> Result<Vec<u8>, JsValue> {
         self.vm.checkpoint().encode().map_err(error_js)
     }
@@ -974,6 +1027,7 @@ impl TorcularPsVm {
                 components,
                 filter: ImageFilter::Raw,
                 data: data.to_vec(),
+                alpha: None,
             },
         );
     }
@@ -989,6 +1043,7 @@ impl TorcularPsVm {
                 components: 1,
                 filter: ImageFilter::Mask,
                 data: data.to_vec(),
+                alpha: None,
             },
         );
     }
@@ -1015,6 +1070,7 @@ impl TorcularPsVm {
                 components,
                 filter,
                 data: data.to_vec(),
+                alpha: None,
             },
         );
         Ok(())
@@ -1223,10 +1279,13 @@ impl TorcularPsVm {
     }
 
     /// Image geometry and payload for `id`: `{width, height, components,
-    /// filter, filterName, imageMask, data}`.  Raw samples are 8-bit packed
-    /// by component; mask data is 8-bit coverage (0 transparent, 255 paints
-    /// with the current fill colour); DCT/JPX/CCITT/JBIG2 data is the encoded
-    /// payload.
+    /// filter, filterName, imageMask, data, alphaMask}`.  Raw samples are
+    /// 8-bit packed by component; mask data is 8-bit coverage (0 transparent,
+    /// 255 paints with the current fill colour); DCT/JPX/CCITT/JBIG2 data is
+    /// the encoded payload.  `alphaMask` is null or `{kind: "coverage",
+    /// width, height, data, matte}` / `{kind: "ranges", bits, components,
+    /// ranges, matte}` for raw `/SMask`/`/Matte` and `/Mask` metadata beside
+    /// a codec payload.
     #[wasm_bindgen(js_name = imageInfo)]
     pub fn image_info(&self, id: u32) -> JsValue {
         let Some(image) = self.vm.image_spec(id) else {
@@ -1263,6 +1322,7 @@ impl TorcularPsVm {
             "data",
             js_sys::Uint8Array::from(image.data.as_slice()).into(),
         );
+        set_property(&object, "alphaMask", image_alpha_js(image.alpha.as_ref()));
         object.into()
     }
 
@@ -1296,7 +1356,7 @@ impl TorcularPsVm {
         soft_mask_js(id, mask)
     }
 
-    /// Encodes a compact `PSPS` v16 page snapshot.  The program IR is kept by
+    /// Encodes a compact `PSPS` v17 page snapshot.  The program IR is kept by
     /// this VM and replaced by its 32-byte digest in the payload, so a page
     /// jump snapshot stays small regardless of program size.
     #[wasm_bindgen(js_name = pageSnapshot)]
@@ -1321,7 +1381,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes a self-contained `PSPC` v18 page content (program IR + context
+    /// Encodes a self-contained `PSPC` v19 page content (program IR + context
     /// + compact VM snapshot).  Unlike `pageSnapshot`, this can be restored
     /// without separately retaining the program IR.
     #[wasm_bindgen(js_name = pageContent)]
@@ -1331,7 +1391,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes minimal `PSPC` v18 page content: page program IR + context
+    /// Encodes minimal `PSPC` v19 page content: page program IR + context
     /// registers only (no VM stacks/dicts/save snapshot).  Use this when the
     /// page PS is self-contained and starts from a fresh VM.
     #[wasm_bindgen(js_name = pageProgramContent)]
@@ -1341,7 +1401,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Restores a self-contained `PSPC` v18 page content, replacing the loaded
+    /// Restores a self-contained `PSPC` v19 page content, replacing the loaded
     /// program and VM state.  Debug counters and breakpoints are reset.
     #[wasm_bindgen(js_name = restorePageContent)]
     pub fn restore_page_content(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
