@@ -279,6 +279,7 @@ impl TorcularDocument {
                 self.raster = None;
                 self.image_cache.clear();
                 self.font_cache = FontCache::new();
+                torcular_content::clear_legacy_font_cache();
                 torcular_render::clear_image_cache();
                 self.text_cache.borrow_mut().clear();
                 self.text_items_cache.borrow_mut().clear();
