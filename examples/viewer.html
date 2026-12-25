@@ -32,7 +32,7 @@
       #status { font-size: 0.85rem; color: #53606e; max-width: 40ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .app { display: flex; flex: 1; min-height: 0; }
       aside {
-        width: 250px;
+        width: 280px;
         flex: 0 0 auto;
         overflow: auto;
         background: #f6f7f9;
@@ -73,6 +73,46 @@
       #signature-list .signature[data-status="unsupported"] { border-left-color: #c77700; }
       #signature-list .signature strong { display: block; font-size: 0.82rem; }
       #signature-list .signature .sig-detail { color: #56616d; overflow-wrap: anywhere; }
+      #annotation-panel label,
+      #xfdf-panel label { display: flex; flex-direction: column; gap: 0.1rem; font-size: 0.74rem; color: #56616d; min-width: 0; flex: 1; }
+      #annotation-panel input[type="text"],
+      #annotation-panel input[type="number"],
+      #annotation-panel select,
+      #xfdf-text {
+        font: inherit;
+        font-size: 0.78rem;
+        width: 100%;
+        padding: 0.12rem 0.25rem;
+        min-width: 0;
+      }
+      #annotation-panel input[type="checkbox"] { accent-color: #1a73e8; }
+      #annotation-panel .annot-row,
+      #xfdf-panel .annot-row { display: flex; gap: 0.35rem; align-items: end; flex-wrap: wrap; margin: 0.25rem 0; }
+      #annotation-panel .annot-row > label { flex: 1 1 90px; }
+      #annotation-panel .annot-row > button { flex: 0 0 auto; }
+      #annotation-panel input[type="color"] { width: 2.2rem; height: 1.5rem; padding: 0; }
+      #annotation-list { display: flex; flex-direction: column; gap: 0.2rem; margin: 0.35rem 0; max-height: 13rem; overflow: auto; }
+      .annotation-item {
+        border-left: 3px solid #9aa4af;
+        background: #fff;
+        padding: 0.22rem 0.35rem;
+        font-size: 0.76rem;
+        display: flex;
+        gap: 0.3rem;
+        align-items: center;
+      }
+      .annotation-item.selected { border-left-color: #1a73e8; background: #e8f0fe; }
+      .annotation-item .annot-main { flex: 1; min-width: 0; overflow-wrap: anywhere; cursor: pointer; text-align: left; border: 0; background: transparent; padding: 0; font: inherit; color: #1d2129; }
+      .annotation-item .annot-main:hover { text-decoration: underline; }
+      .annotation-item .annot-page { color: #66707c; font-size: 0.7rem; margin-right: 0.2rem; }
+      .annotation-item button { padding: 0.05rem 0.3rem; font-size: 0.7rem; }
+      #annotation-editor { border: 1px solid #ccd0d6; background: #fff; padding: 0.35rem; margin: 0.3rem 0; }
+      #annotation-editor h3 { font-size: 0.78rem; margin: 0 0 0.25rem; }
+      #annotation-message { min-height: 1em; margin: 0.2rem 0; }
+      #xfdf-file { font-size: 0.72rem; max-width: 9rem; }
+      #a11y-report { font-size: 0.76rem; margin-top: 0.3rem; }
+      #a11y-report ul { margin: 0.2rem 0; padding-left: 0.9rem; }
+      #a11y-report .a11y-summary { color: #56616d; margin-bottom: 0.2rem; }
       main { flex: 1; overflow: auto; padding: 1.2rem 0 3rem; }
       #pages { display: flex; flex-direction: column; align-items: center; gap: 1.1rem; }
       .page {
@@ -131,6 +171,21 @@
       }
       .page .link-layer a:hover { background: rgba(26, 115, 232, 0.22); }
       .page .form-layer { position: absolute; inset: 0; pointer-events: none; }
+      .page .annot-layer { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+      .page .annot-layer.drawing { pointer-events: auto; cursor: crosshair; }
+      .page .annot-box {
+        position: absolute;
+        border: 1px dashed rgba(26, 115, 232, 0.55);
+        background: rgba(26, 115, 232, 0.06);
+        pointer-events: none;
+      }
+      .page .annot-draft {
+        position: absolute;
+        border: 1px dashed #1a73e8;
+        background: rgba(26, 115, 232, 0.16);
+        pointer-events: none;
+      }
+      .page .annot-draft-stroke { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
       .page .form-layer input,
       .page .form-layer select,
       .page .form-layer textarea {
@@ -173,7 +228,7 @@
         main { overflow: visible; padding: 0; }
         #pages { display: block; }
         .page { box-shadow: none; margin: 0 auto; break-after: page; page-break-after: always; }
-        .page .link-layer, .page .search-hit, .page .form-layer { display: none; }
+        .page .link-layer, .page .search-hit, .page .form-layer, .page .annot-layer { display: none; }
       }
     </style>
   </head>
@@ -209,7 +264,74 @@
         <button id="submit-form" type="button" hidden>Submit form</button>
         <h2 id="signatures-heading" hidden>Signatures</h2>
         <div id="signature-list" role="list" aria-labelledby="signatures-heading"></div>
-        <p class="hint">Drag to select text. Ctrl/Cmd+C copies.</p>
+        <h2 id="annotations-heading">Annotations</h2>
+        <div id="annotation-panel" aria-labelledby="annotations-heading">
+          <div class="annot-row">
+            <label>Type
+              <select id="annotation-type" aria-label="Annotation type">
+                <option value="highlight">Highlight</option>
+                <option value="underline">Underline</option>
+                <option value="strikeout">Strikeout</option>
+                <option value="squiggly">Squiggly</option>
+                <option value="ink">Ink</option>
+                <option value="freetext">Free text</option>
+                <option value="caret">Caret</option>
+                <option value="textstamp">Text stamp</option>
+                <option value="square">Square</option>
+                <option value="circle">Circle</option>
+              </select>
+            </label>
+            <label style="flex:0 0 auto">Save
+              <span style="display:flex;gap:0.2rem;align-items:center">
+                <input id="annotation-incremental" type="checkbox" checked aria-label="Incremental save" /> incremental
+              </span>
+            </label>
+          </div>
+          <div class="annot-row">
+            <label>Page <input id="annotation-page" type="number" min="1" value="1" aria-label="Annotation page" /></label>
+            <label style="flex:0 0 auto">Draw
+              <span style="display:flex;gap:0.2rem;align-items:center">
+                <input id="annotation-draw" type="checkbox" aria-label="Draw annotation on page" /> on page
+              </span>
+            </label>
+          </div>
+          <label>Text / note <input id="annotation-text" type="text" placeholder="FreeText or note" aria-label="Annotation text" /></label>
+          <label>Stamp label <input id="annotation-stamp-text" type="text" value="DRAFT" aria-label="Stamp text" /></label>
+          <label>Rect l,t,w,h (pt) <input id="annotation-rect" type="text" value="72,72,180,36" aria-label="Annotation rectangle" /></label>
+          <label>Ink strokes (x,y x,y; ...) <input id="annotation-strokes" type="text" placeholder="72,72 120,100; 20,120 80,90" aria-label="Ink strokes" /></label>
+          <div class="annot-row">
+            <label>Color <input id="annotation-color" type="color" value="#ffcc00" aria-label="Annotation color" /></label>
+            <label>Opacity <input id="annotation-opacity" type="number" min="0" max="1" step="0.05" value="0.4" aria-label="Annotation opacity" /></label>
+          </div>
+          <div class="annot-row">
+            <label>Width <input id="annotation-width" type="number" min="0.1" step="0.1" value="2" aria-label="Stroke width" /></label>
+            <label>Font <input id="annotation-font-size" type="number" min="4" step="1" value="12" aria-label="FreeText font size" /></label>
+          </div>
+          <div class="annot-row">
+            <button id="annotation-add" type="button">Add annotation</button>
+            <button id="annotation-refresh" type="button">Refresh list</button>
+          </div>
+          <div id="annotation-list" role="list" aria-label="Annotation list"></div>
+          <div id="annotation-editor" hidden></div>
+          <p id="annotation-message" class="hint" role="status" aria-live="polite"></p>
+        </div>
+        <h2>XFDF</h2>
+        <div id="xfdf-panel">
+          <div class="annot-row">
+            <button id="xfdf-export" type="button">Export XFDF</button>
+            <input id="xfdf-file" type="file" accept=".xfdf,application/xml,text/xml" aria-label="Load XFDF file" />
+          </div>
+          <textarea id="xfdf-text" rows="4" placeholder="Paste XFDF here" aria-label="XFDF text"></textarea>
+          <div class="annot-row">
+            <button id="xfdf-import" type="button">Import XFDF</button>
+          </div>
+        </div>
+        <h2>Accessibility</h2>
+        <div id="a11y-panel">
+          <button id="a11y-check" type="button">Check accessibility</button>
+          <div id="a11y-report" role="status" aria-live="polite"></div>
+        </div>
+        <p class="hint">Drag to select text. Ctrl/Cmd+C copies. Check Draw to annotate pages.</p>
       </aside>
       <main id="scroller">
         <div id="pages"></div>

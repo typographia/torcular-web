@@ -23,11 +23,19 @@
 //   {type: 'cache-limits', id, limits}                set cache budgets
 //   {type: 'close',  id}                              drop the document
 //   {type: 'invalidate', id, page}
+//   {type: 'annotations', id[, page]}                 list annotations (all when page omitted)
 //   {type: 'highlight', id, page, rects, contents, incremental} -> {type: 'saved', id, bytes}
 //   {type: 'ink',       id, page, strokes, color, borderWidth, incremental} -> {type: 'saved', id, bytes}
-//   {type: 'freetext',  id, page, rect, text, fontSize, incremental} -> {type: 'saved', id, bytes}
+//   {type: 'freetext',  id, page, rect, text, fontSize, color?, incremental} -> {type: 'saved', id, bytes}
+//   {type: 'annotate-spec', id, spec, incremental}    create/edit/delete via JSON spec
+//   {type: 'edit-annotation', id, annotationId, page, edits, incremental} -> {type: 'saved', id, bytes}
+//   {type: 'save-current', id}                        download bytes of the edited handle
+//   {type: 'page-matrices', id}                       display -> user affine per page
+//   {type: 'a11y', id}                                accessibility report (null if untagged)
 //   {type: 'xfdf-out', id}                            export current field values
 //   {type: 'xfdf-in',  id, xml}                       apply values and save
+//   Responses carrying a caller `requestId` echo it back (and mutate the
+//   editing handle after every save so chained edits build on prior bytes).
 // Messages out:
 //   {type: 'ready',      id, pages}
 //   {type: 'read',       id, loaded, total}          data ingest progress
@@ -60,7 +68,36 @@ function attachHostJs(document) {
     document.set_js_provider((code) => (0, eval)(code));
   }
   return document;
-}// Where a document came from, for the on-demand signature report.
+}
+
+function withRequestId(message, payload) {
+  return message?.requestId === undefined ? payload : { ...payload, requestId: message.requestId };
+}
+
+/// Replaces the worker's editing handle with the bytes just saved so the
+/// next edit builds on the previous one (incremental revisions chain and a
+/// full rewrite starts from the latest state) while rendered page canvases
+/// and the viewer's scroll position/state stay intact.
+function replaceEditingDocument(id, document, bytes) {
+  const next = attachHostJs(TorcularDocument.open_for_editing(bytes.slice()));
+  try {
+    document?.free();
+  } catch {
+    // already released
+  }
+  documents.set(id, next);
+  return next;
+}
+
+function postSaved(message, document, bytes, extra = {}) {
+  replaceEditingDocument(message.id, document, bytes);
+  self.postMessage(
+    withRequestId(message, { type: 'saved', id: message.id, bytes, ...extra }),
+    [bytes.buffer],
+  );
+}
+
+// Where a document came from, for the on-demand signature report.
 const sources = new Map();
 // Transferred OffscreenCanvas per rendered page.  The viewer releases pages
 // outside its ~10-page window (`release`), which zeroes the bitmap here; the
@@ -940,7 +977,7 @@ self.onmessage = async (event) => {
       }
       case 'open-file': {
         let rangedFailed = false;
-        if (message.ranged && typeof FileReaderSync === 'function') {
+        if (message.ranged && !message.editing && typeof FileReaderSync === 'function') {
           try {
             const reader = new PdfFileRangeReader(message.file);
             const document = TorcularDocument.openRanged(reader.length, (offset, length) =>
@@ -990,7 +1027,7 @@ self.onmessage = async (event) => {
       }
       case 'open-url': {
         let rangedFailed = false;
-        if (message.ranged) {
+        if (message.ranged && !message.editing) {
           try {
             const reader = await PdfUrlRangeReader.create(message.url, {
               headers: message.headers,
@@ -1208,12 +1245,14 @@ self.onmessage = async (event) => {
       case 'annotations': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
-        self.postMessage({
-          type: 'annotations',
-          id: message.id,
-          page: message.page,
-          annotations: document.annotations(message.page),
-        });
+        self.postMessage(
+          withRequestId(message, {
+            type: 'annotations',
+            id: message.id,
+            page: message.page ?? null,
+            annotations: document.annotations(message.page ?? null),
+          }),
+        );
         break;
       }
       case 'search': {
@@ -1230,11 +1269,13 @@ self.onmessage = async (event) => {
       case 'form-fields': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
-        self.postMessage({
-          type: 'form-fields',
-          id: message.id,
-          fields: document.form_fields(),
-        });
+        self.postMessage(
+          withRequestId(message, {
+            type: 'form-fields',
+            id: message.id,
+            fields: document.form_fields(),
+          }),
+        );
         break;
       }
       case 'submit-form': {
@@ -1264,7 +1305,19 @@ self.onmessage = async (event) => {
           !!message.flatten,
           !!message.incremental,
         );
-        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        postSaved(message, document, bytes);
+        break;
+      }
+      case 'save-current': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        const bytes =
+          typeof document.current_bytes === 'function'
+            ? document.current_bytes()
+            : document.save_with_form_values([], false, false);
+        self.postMessage(withRequestId(message, { type: 'saved', id: message.id, bytes }), [
+          bytes.buffer,
+        ]);
         break;
       }
       case 'manifest': {
@@ -1276,7 +1329,13 @@ self.onmessage = async (event) => {
       case 'a11y': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
-        self.postMessage({ type: 'a11y', id: message.id, report: document.a11y_report() });
+        self.postMessage(
+          withRequestId(message, {
+            type: 'a11y',
+            id: message.id,
+            report: document.a11y_report(),
+          }),
+        );
         break;
       }
       case 'images': {
@@ -1295,9 +1354,10 @@ self.onmessage = async (event) => {
           message.location ?? null,
           message.field ?? null,
         );
-        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        postSaved(message, document, bytes);
         break;
-      }      case 'markup': {
+      }
+      case 'markup': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         const bytes = document.add_markup(
@@ -1309,9 +1369,10 @@ self.onmessage = async (event) => {
           message.contents ?? null,
           message.incremental !== false,
         );
-        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        postSaved(message, document, bytes);
         break;
-      }      case 'metadata-set': {
+      }
+      case 'metadata-set': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         const bytes = document.set_metadata(
@@ -1319,17 +1380,19 @@ self.onmessage = async (event) => {
           !!message.syncXmp,
           message.incremental !== false,
         );
-        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        postSaved(message, document, bytes);
         break;
       }
       case 'page-matrices': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
-        self.postMessage({
-          type: 'page-matrices',
-          id: message.id,
-          matrices: document.page_display_to_user_matrices(),
-        });
+        self.postMessage(
+          withRequestId(message, {
+            type: 'page-matrices',
+            id: message.id,
+            matrices: document.page_display_to_user_matrices(),
+          }),
+        );
         break;
       }
       case 'xfa': {
@@ -1359,17 +1422,25 @@ self.onmessage = async (event) => {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         const bytes = document.annotate_spec(message.spec, !!message.incremental);
-        // Keep the editing handle on the EDITED bytes: the next spec must
-        // apply on top of this one.  The viewer is not reopened (it keeps its
-        // pages, scroll position and text layers) — it only re-requests the
-        // annotations of the touched pages.
-        try {
-          document.free();
-        } catch {
-          // already released
+        // Keep the editing handle on the EDITED bytes (postSaved) so the
+        // next spec applies on top of this one.  The viewer keeps its pages,
+        // scroll position and layers and only re-requests the touched pages.
+        postSaved(message, document, bytes);
+        break;
+      }
+      case 'edit-annotation': {
+        const document = documents.get(message.id);
+        if (!document) throw new Error(`unknown document ${message.id}`);
+        if (typeof document.edit_annotation !== 'function') {
+          throw new Error('this build has no edit-annotation support');
         }
-        documents.set(message.id, TorcularDocument.open_for_editing(bytes.slice()));
-        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        const bytes = document.edit_annotation(
+          message.annotationId,
+          message.page,
+          message.edits || {},
+          message.incremental !== false,
+        );
+        postSaved(message, document, bytes);
         break;
       }
       case 'redact': {
@@ -1380,27 +1451,26 @@ self.onmessage = async (event) => {
           !!message.fromAnnotations,
           message.incremental !== false,
         );
-        self.postMessage(
-          { type: 'saved', id: message.id, bytes: result.bytes, report: result.report },
-          [result.bytes.buffer],
-        );
+        postSaved(message, document, result.bytes, { report: result.report });
         break;
       }
       case 'xfdf-out': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
-        self.postMessage({
-          type: 'xfdf',
-          id: message.id,
-          xml: document.export_xfdf(),
-        });
+        self.postMessage(
+          withRequestId(message, {
+            type: 'xfdf',
+            id: message.id,
+            xml: document.export_xfdf(),
+          }),
+        );
         break;
       }
       case 'xfdf-in': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         const bytes = document.import_xfdf(message.xml);
-        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        postSaved(message, document, bytes);
         break;
       }
       case 'highlight': {
@@ -1412,7 +1482,7 @@ self.onmessage = async (event) => {
           message.contents ?? null,
           !!message.incremental,
         );
-        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        postSaved(message, document, bytes);
         break;
       }
       case 'ink': {
@@ -1425,20 +1495,31 @@ self.onmessage = async (event) => {
           message.borderWidth ?? 1.5,
           !!message.incremental,
         );
-        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        postSaved(message, document, bytes);
         break;
       }
       case 'freetext': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
-        const bytes = document.add_free_text(
-          message.page,
-          message.rect || [],
-          message.text ?? '',
-          message.fontSize ?? 12,
-          !!message.incremental,
-        );
-        self.postMessage({ type: 'saved', id: message.id, bytes }, [bytes.buffer]);
+        const incremental = !!message.incremental;
+        const bytes =
+          message.color && typeof document.add_free_text_styled === 'function'
+            ? document.add_free_text_styled(
+                message.page,
+                message.rect || [],
+                message.text ?? '',
+                message.fontSize ?? 12,
+                message.color,
+                incremental,
+              )
+            : document.add_free_text(
+                message.page,
+                message.rect || [],
+                message.text ?? '',
+                message.fontSize ?? 12,
+                incremental,
+              );
+        postSaved(message, document, bytes);
         break;
       }
       case 'cancel': {
@@ -1540,6 +1621,7 @@ self.onmessage = async (event) => {
     self.postMessage({
       type: 'error',
       id: message.id,
+      requestId: message?.requestId,
       message: String(error),
       stack: error?.stack || null,
     });

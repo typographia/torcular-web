@@ -30,10 +30,13 @@ use torcular_syntax::{
     lopdf::{Document, LoadOptions, Object as LopdfObject, Reader},
     PdfFile, DEFAULT_MAX_DECOMPRESSED_SIZE,
 };
-use torcular_write::annot_model::{create_annotation, AnnotSubtype, NewAnnotation};
+use torcular_write::annot_model::{
+    create_annotation, update_annotation, AnnotEdit, AnnotSubtype, NewAnnotation,
+};
 use torcular_write::annotation::{
-    create_free_text_annotation, create_highlight_annotation, create_ink_annotation,
-    FreeTextAnnotation, HighlightAnnotation, InkAnnotation,
+    create_caret_annotation, create_free_text_annotation, create_highlight_annotation,
+    create_ink_annotation, create_text_stamp_annotation, update_free_text_annotation,
+    CaretAnnotation, FreeTextAnnotation, HighlightAnnotation, InkAnnotation, TextStampAnnotation,
 };
 use torcular_write::formfill::{write_with_filled_form, FieldValue};
 use torcular_write::metadata::InfoEdits;

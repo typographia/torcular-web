@@ -9,6 +9,22 @@
 import { buildTextLayer } from './text-layer.js';
 import { createCacheProvider } from './cache-provider.js';
 import {
+  annotationCapabilities,
+  annotationRectText,
+  annotationSummary,
+  buildAnnotationCreateRequest,
+  buildAnnotationDeleteRequest,
+  buildAnnotationEditRequest,
+  displayToUserMatrixFromGeometry,
+  formatRectText,
+  hexToRgb,
+  parseInkStrokes,
+  parseRectText,
+  rectValues,
+  rgbToHex,
+  visibleAnnotations,
+} from './annotation-ui.js';
+import {
   createPageJumpScheduler,
   createPsPagePipeline,
   getCachedPageContent,
@@ -48,6 +64,29 @@ const fieldListEl = document.getElementById('field-list');
 const submitBtn = document.getElementById('submit-form');
 const signaturesHeadingEl = document.getElementById('signatures-heading');
 const signatureListEl = document.getElementById('signature-list');
+const annotationTypeEl = document.getElementById('annotation-type');
+const annotationIncrementalEl = document.getElementById('annotation-incremental');
+const annotationPageEl = document.getElementById('annotation-page');
+const annotationDrawEl = document.getElementById('annotation-draw');
+const annotationTextEl = document.getElementById('annotation-text');
+const annotationStampTextEl = document.getElementById('annotation-stamp-text');
+const annotationRectEl = document.getElementById('annotation-rect');
+const annotationStrokesEl = document.getElementById('annotation-strokes');
+const annotationColorEl = document.getElementById('annotation-color');
+const annotationOpacityEl = document.getElementById('annotation-opacity');
+const annotationWidthEl = document.getElementById('annotation-width');
+const annotationFontSizeEl = document.getElementById('annotation-font-size');
+const annotationAddBtn = document.getElementById('annotation-add');
+const annotationRefreshBtn = document.getElementById('annotation-refresh');
+const annotationListEl = document.getElementById('annotation-list');
+const annotationEditorEl = document.getElementById('annotation-editor');
+const annotationMessageEl = document.getElementById('annotation-message');
+const xfdfExportBtn = document.getElementById('xfdf-export');
+const xfdfFileEl = document.getElementById('xfdf-file');
+const xfdfTextEl = document.getElementById('xfdf-text');
+const xfdfImportBtn = document.getElementById('xfdf-import');
+const a11yCheckBtn = document.getElementById('a11y-check');
+const a11yReportEl = document.getElementById('a11y-report');
 
 const state = {
   worker: null,
@@ -122,6 +161,15 @@ const state = {
   signatures: [],
   assignments: new Map(),
   focusedField: null,
+  annotations: [],
+  selectedAnnotationKey: null,
+  annotationDrag: null,
+  drawMode: false,
+  pageMatrices: [],
+  requests: new Map(),
+  requestSeq: 0,
+  pendingRefresh: new Set(),
+  editing: true,
   source: null,
   restarts: 0,
   watchdog: null,
@@ -153,6 +201,23 @@ function post(message) {
   state.worker.postMessage(message);
 }
 
+function requestWorker(message) {
+  return new Promise((resolve, reject) => {
+    if (!state.worker) {
+      reject(new Error('worker is not running'));
+      return;
+    }
+    const requestId = ++state.requestSeq;
+    state.requests.set(requestId, { resolve, reject });
+    try {
+      post({ ...message, id: state.docId, requestId });
+    } catch (error) {
+      state.requests.delete(requestId);
+      reject(error);
+    }
+  });
+}
+
 function startWorker() {
   const worker = new Worker('worker.js', { type: 'module' });
   worker.onerror = (event) => {
@@ -170,6 +235,17 @@ function handleMessage(message) {
   if (message.id !== undefined && message.id !== state.docId) return;
   if (message.type !== 'error' && message.type !== 'ready') {
     armWatchdog();
+  }
+  if (message.requestId !== undefined && state.requests.has(message.requestId)) {
+    const pending = state.requests.get(message.requestId);
+    state.requests.delete(message.requestId);
+    if (message.type === 'error') {
+      console.error('worker error', message.message, message.stack || '');
+      pending.reject(new Error(message.message));
+    } else {
+      pending.resolve(message);
+    }
+    return;
   }
   switch (message.type) {
     case 'read':
@@ -225,6 +301,14 @@ function handleMessage(message) {
     case 'signatures':
       state.signatures = message.signatures || [];
       renderSignatures();
+      break;
+    case 'annotations':
+      state.annotations = message.annotations || [];
+      renderAnnotationList();
+      renderPageOverlays();
+      break;
+    case 'page-matrices':
+      state.pageMatrices = message.matrices || [];
       break;
     case 'saved':
       downloadBytes(message.bytes);
@@ -300,6 +384,8 @@ function onReady(message) {
   state.currentPage = 1;
   state.rotations = new Map();
   state.thumbPreviewData = new Map();
+  if (xfdfTextEl) xfdfTextEl.value = '';
+  syncAnnotationPageInput();
   updatePageDisplay();
   state.rendered.clear();
   state.pending.clear();
@@ -309,6 +395,13 @@ function onReady(message) {
   state.formFields = [];
   state.signatures = message.signatures || [];
   state.assignments.clear();
+  state.annotations = [];
+  state.selectedAnnotationKey = null;
+  state.annotationDrag = null;
+  state.pageMatrices = [];
+  renderAnnotationList();
+  renderAnnotationEditor();
+  clearA11yReport();
   pagesEl.replaceChildren();
   thumbsEl.replaceChildren();
   state.pageEls = [];
@@ -323,6 +416,18 @@ function onReady(message) {
     if (message.signatures === undefined) {
       post({ type: 'signatures', id: state.docId });
     }
+    requestWorker({ type: 'page-matrices' })
+      .then((reply) => {
+        state.pageMatrices = reply.matrices || [];
+      })
+      .catch(() => {});
+    requestWorker({ type: 'annotations' })
+      .then((reply) => {
+        state.annotations = reply.annotations || [];
+        renderAnnotationList();
+        renderPageOverlays();
+      })
+      .catch((error) => setAnnotationMessage(String(error?.message ?? error)));
   }
   const total = message.pages;
   setStatus(total ? `${total} page(s) — ${title || 'untitled'}` : 'empty document');
@@ -469,8 +574,13 @@ function buildPages() {
     formLayer.className = 'form-layer';
     inner.appendChild(formLayer);
 
+    const annotationLayer = document.createElement('div');
+    annotationLayer.className = 'annot-layer';
+    inner.appendChild(annotationLayer);
+
     pagesEl.appendChild(pageEl);
-    state.pageEls.push({
+    const entry = {
+      page,
       pageEl,
       inner,
       canvas,
@@ -478,9 +588,16 @@ function buildPages() {
       textLayer,
       linkLayer,
       formLayer,
+      annotationLayer,
+      cssWidth,
+      cssHeight,
+      pointWidth: width / ((96 / 72) * state.zoom * DPR),
+      pointHeight: height / ((96 / 72) * state.zoom * DPR),
       rendered: false,
       rotation,
-    });
+    };
+    state.pageEls.push(entry);
+    attachAnnotationLayer(entry);
     pageObserver.observe(pageEl);
 
     const thumb = document.createElement('div');
@@ -506,6 +623,8 @@ function buildPages() {
   }
   state.pageObservers = { pageObserver, thumbObserver };
   attachForms();
+  renderPageOverlays();
+  applyAnnotationDrawMode();
   updatePageDisplay();
   setStatus(`${state.pages} page(s) at ${Math.round(state.zoom * 100)}%`);
 }
@@ -942,6 +1061,9 @@ function onPageDone(message) {
     console.debug('torcular render done', message.page, message.width, message.height);
   }
   setStatus(`page ${message.page} of ${state.pages} — ${Math.round(state.zoom * 100)}%`);
+  if (state.pendingRefresh.delete(message.page)) {
+    refreshPageVisual(message.page);
+  }
   if (message.page === state.currentPage) prefetchFollowing(message.page);
   scheduleTrim();
 }
@@ -961,6 +1083,7 @@ function updateCurrentPageFromViewport() {
     state.currentPage = current;
     highlightPage(current);
     updatePageDisplay();
+    syncAnnotationPageInput();
     prefetchFollowing(current);
   }
 }
@@ -1587,17 +1710,649 @@ async function submitForm(fieldName) {
   }
 }
 
-function downloadBytes(bytes) {
-  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  const blob = new Blob([data], { type: 'application/pdf' });
+function documentBaseName() {
+  return document.title.replace(/ — Torcular$/, '') || 'document';
+}
+
+function downloadBlob(data, filename, type = 'application/octet-stream') {
+  const blob = new Blob([data], { type });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
-  anchor.download = (document.title.replace(/ — Torcular$/, '') || 'document') + '-filled.pdf';
+  anchor.download = filename;
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+function downloadBytes(bytes, suffix = '-filled.pdf', type = 'application/pdf') {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  downloadBlob(data, documentBaseName() + suffix, type);
+}
+
+function setAnnotationMessage(text) {
+  annotationMessageEl.textContent = text || '';
+}
+
+async function runAnnotationAction(label, action) {
+  try {
+    return await action();
+  } catch (error) {
+    const text = String(error?.message ?? error);
+    setAnnotationMessage(text);
+    setStatus(`${label}: ${text}`);
+    console.error(label, error);
+    return null;
+  }
+}
+
+function pageMatrixFor(page) {
+  if (Number.isInteger(page) && state.pageMatrices[page - 1]) {
+    return state.pageMatrices[page - 1];
+  }
+  const geometry = state.geometries[page - 1];
+  if (!geometry) return null;
+  try {
+    return displayToUserMatrixFromGeometry(geometry);
+  } catch {
+    return null;
+  }
+}
+
+function annotationKey(annotation) {
+  return Array.isArray(annotation?.id) && annotation.id.length === 2
+    ? `${annotation.id[0]}:${annotation.id[1]}`
+    : null;
+}
+
+function findSelectedAnnotation() {
+  if (!state.selectedAnnotationKey) return null;
+  return (
+    state.annotations.find(
+      (annotation) => annotationKey(annotation) === state.selectedAnnotationKey,
+    ) || null
+  );
+}
+
+function syncAnnotationPageInput() {
+  if (!annotationPageEl || document.activeElement === annotationPageEl) return;
+  annotationPageEl.value = String(
+    Math.min(Math.max(1, state.currentPage), Math.max(1, state.pages || 1)),
+  );
+}
+
+function clampToPage(entry, point) {
+  const maxX = Number.isFinite(entry.pointWidth) && entry.pointWidth > 0 ? entry.pointWidth : Infinity;
+  const maxY = Number.isFinite(entry.pointHeight) && entry.pointHeight > 0 ? entry.pointHeight : Infinity;
+  return {
+    x: Math.min(Math.max(0, point.x), maxX),
+    y: Math.min(Math.max(0, point.y), maxY),
+  };
+}
+
+function pageDisplayPoint(entry, event) {
+  const rect = entry.pageEl.getBoundingClientRect();
+  const sx = event.clientX - rect.left;
+  const sy = event.clientY - rect.top;
+  let x;
+  let y;
+  switch (entry.rotation ?? 0) {
+    case 90:
+      x = sy;
+      y = entry.cssHeight - sx;
+      break;
+    case 180:
+      x = entry.cssWidth - sx;
+      y = entry.cssHeight - sy;
+      break;
+    case 270:
+      x = entry.cssWidth - sy;
+      y = sx;
+      break;
+    default:
+      x = sx;
+      y = sy;
+      break;
+  }
+  const scale = (96 / 72) * state.zoom;
+  return { x: x / scale, y: y / scale };
+}
+
+function clearDraft(entry) {
+  if (!entry.annotationLayer) return;
+  for (const draft of entry.annotationLayer.querySelectorAll(
+    '.annot-draft, .annot-draft-stroke',
+  )) {
+    draft.remove();
+  }
+}
+
+function updateDraftRect(entry, drag) {
+  if (!drag.draftEl) {
+    drag.draftEl = document.createElement('div');
+    drag.draftEl.className = 'annot-draft';
+    entry.annotationLayer.appendChild(drag.draftEl);
+  }
+  const scale = (96 / 72) * state.zoom;
+  const left = Math.min(drag.start.x, drag.current.x);
+  const top = Math.min(drag.start.y, drag.current.y);
+  const width = Math.abs(drag.current.x - drag.start.x);
+  const height = Math.abs(drag.current.y - drag.start.y);
+  drag.draftEl.style.left = `${left * scale}px`;
+  drag.draftEl.style.top = `${top * scale}px`;
+  drag.draftEl.style.width = `${width * scale}px`;
+  drag.draftEl.style.height = `${height * scale}px`;
+}
+
+function updateDraftInk(entry, drag) {
+  const scale = (96 / 72) * state.zoom;
+  drag.polyline.setAttribute(
+    'points',
+    drag.points.map((point) => `${point.x * scale},${point.y * scale}`).join(' '),
+  );
+}
+
+function onAnnotationPointerDown(entry, event) {
+  if (!annotationDrawEl.checked || event.button !== 0) return;
+  event.preventDefault();
+  annotationPageEl.value = String(entry.page);
+  const point = clampToPage(entry, pageDisplayPoint(entry, event));
+  const type = annotationTypeEl.value;
+  if (type === 'ink') {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'annot-draft-stroke');
+    const polyline = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+    polyline.setAttribute('fill', 'none');
+    polyline.setAttribute('stroke', annotationColorEl.value);
+    polyline.setAttribute(
+      'stroke-width',
+      String(Math.max(1, Number(annotationWidthEl.value) || 2) * (96 / 72) * state.zoom),
+    );
+    polyline.setAttribute('stroke-linecap', 'round');
+    polyline.setAttribute('stroke-linejoin', 'round');
+    svg.appendChild(polyline);
+    entry.annotationLayer.appendChild(svg);
+    const drag = {
+      kind: 'ink',
+      entry,
+      pointerId: event.pointerId,
+      points: [point],
+      svg,
+      polyline,
+    };
+    state.annotationDrag = drag;
+    updateDraftInk(entry, drag);
+  } else {
+    const drag = {
+      kind: 'rect',
+      entry,
+      pointerId: event.pointerId,
+      start: point,
+      current: point,
+    };
+    state.annotationDrag = drag;
+    updateDraftRect(entry, drag);
+  }
+  try {
+    entry.annotationLayer.setPointerCapture(event.pointerId);
+  } catch {
+    // pointer capture is best-effort
+  }
+}
+
+function attachAnnotationLayer(entry) {
+  const layer = entry.annotationLayer;
+  layer.addEventListener('pointerdown', (event) => onAnnotationPointerDown(entry, event));
+  layer.addEventListener('pointermove', (event) => {
+    const drag = state.annotationDrag;
+    if (!drag || drag.entry !== entry || drag.pointerId !== event.pointerId) return;
+    const point = clampToPage(entry, pageDisplayPoint(entry, event));
+    if (drag.kind === 'ink') {
+      const last = drag.points[drag.points.length - 1];
+      if (Math.hypot(point.x - last.x, point.y - last.y) >= 0.5) {
+        drag.points.push(point);
+        updateDraftInk(entry, drag);
+      }
+    } else {
+      drag.current = point;
+      updateDraftRect(entry, drag);
+    }
+  });
+  const finish = (event) => {
+    const drag = state.annotationDrag;
+    if (!drag || drag.entry !== entry || drag.pointerId !== event.pointerId) return;
+    state.annotationDrag = null;
+    try {
+      layer.releasePointerCapture(event.pointerId);
+    } catch {
+      // already released
+    }
+    clearDraft(entry);
+    void runAnnotationAction('annotation add', async () => {
+      if (drag.kind === 'ink') {
+        const strokes = [drag.points.map((point) => [point.x, point.y])];
+        const request = createAnnotationMessage({ type: 'ink', page: entry.page, strokes });
+        await submitAnnotationCreate(request.message, request.page);
+        return;
+      }
+      const left = Math.min(drag.start.x, drag.current.x);
+      const top = Math.min(drag.start.y, drag.current.y);
+      const width = Math.abs(drag.current.x - drag.start.x);
+      const height = Math.abs(drag.current.y - drag.start.y);
+      if (width < 2 || height < 2) return;
+      annotationRectEl.value = formatRectText([left, top, width, height]);
+      const request = createAnnotationMessage({
+        page: entry.page,
+        rect: [left, top, width, height],
+      });
+      await submitAnnotationCreate(request.message, request.page);
+    });
+  };
+  layer.addEventListener('pointerup', finish);
+  layer.addEventListener('pointercancel', finish);
+}
+
+function applyAnnotationDrawMode() {
+  state.drawMode = Boolean(annotationDrawEl.checked);
+  for (const entry of state.pageEls) {
+    entry.annotationLayer?.classList.toggle('drawing', state.drawMode);
+  }
+}
+
+function renderPageOverlays() {
+  const scale = (96 / 72) * state.zoom;
+  const annotations = visibleAnnotations(state.annotations);
+  for (const entry of state.pageEls) {
+    const layer = entry.annotationLayer;
+    if (!layer) continue;
+    for (const box of layer.querySelectorAll('.annot-box')) box.remove();
+    for (const annotation of annotations) {
+      if (annotation.page !== entry.page || !annotation.rect) continue;
+      let rect;
+      try {
+        rect = rectValues(annotation.rect);
+      } catch {
+        continue;
+      }
+      const [left, top, width, height] = rect;
+      if (width <= 0 || height <= 0) continue;
+      const box = document.createElement('div');
+      box.className = 'annot-box';
+      box.style.left = `${left * scale}px`;
+      box.style.top = `${top * scale}px`;
+      box.style.width = `${width * scale}px`;
+      box.style.height = `${height * scale}px`;
+      if (Array.isArray(annotation.color) && annotation.color.length === 3) {
+        const [r, g, b] = annotation.color.map((value) =>
+          Math.round(Math.max(0, Math.min(1, Number(value) || 0)) * 255),
+        );
+        box.style.borderColor = `rgba(${r}, ${g}, ${b}, 0.8)`;
+        box.style.background = `rgba(${r}, ${g}, ${b}, 0.08)`;
+      }
+      box.title = annotationSummary(annotation);
+      layer.appendChild(box);
+    }
+  }
+}
+
+function selectAnnotation(annotation, { focusEditor = false } = {}) {
+  state.selectedAnnotationKey = annotation ? annotationKey(annotation) : null;
+  renderAnnotationList();
+  renderAnnotationEditor();
+  if (focusEditor) {
+    annotationEditorEl.scrollIntoView({ block: 'nearest' });
+    annotationEditorEl.querySelector('input, textarea, select, button')?.focus();
+  }
+}
+
+function editorLabel(text, input) {
+  const label = document.createElement('label');
+  label.textContent = text;
+  label.appendChild(input);
+  return label;
+}
+
+function renderAnnotationEditor() {
+  annotationEditorEl.replaceChildren();
+  const annotation = findSelectedAnnotation();
+  if (!annotation || !annotation.id) {
+    annotationEditorEl.hidden = true;
+    return;
+  }
+  const caps = annotationCapabilities(annotation.subtype);
+  if (!caps.edit) {
+    annotationEditorEl.hidden = true;
+    return;
+  }
+  annotationEditorEl.hidden = false;
+  const heading = document.createElement('h3');
+  heading.textContent = `Edit ${annotation.subtype} (page ${annotation.page})`;
+  annotationEditorEl.appendChild(heading);
+  const fields = {};
+  if (caps.contents) {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = annotation.contents ?? '';
+    fields.contents = { input, initial: input.value };
+    annotationEditorEl.appendChild(editorLabel('Contents', input));
+  }
+  if (caps.color) {
+    const input = document.createElement('input');
+    input.type = 'color';
+    const fallback = String(annotation.subtype).toLowerCase() === 'freetext' ? '#000000' : '#ffcc00';
+    const initial =
+      Array.isArray(annotation.color) && annotation.color.length === 3
+        ? rgbToHex(annotation.color)
+        : fallback;
+    input.value = initial;
+    fields.color = { input, initial };
+    annotationEditorEl.appendChild(editorLabel('Color', input));
+  }
+  if (caps.opacity) {
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.min = '0';
+    input.max = '1';
+    input.step = '0.05';
+    input.placeholder = 'keep current';
+    fields.opacity = { input };
+    annotationEditorEl.appendChild(editorLabel('Opacity', input));
+  }
+  if (caps.width) {
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.min = '0';
+    input.max = '100';
+    input.step = '0.1';
+    input.placeholder = 'keep current';
+    fields.width = { input };
+    annotationEditorEl.appendChild(editorLabel('Stroke width', input));
+  }
+  if (caps.rect) {
+    const input = document.createElement('input');
+    input.type = 'text';
+    const initial = annotationRectText(annotation);
+    input.value = initial;
+    fields.rect = { input, initial };
+    annotationEditorEl.appendChild(editorLabel('Rect l,t,w,h (pt)', input));
+  }
+  if (caps.fontSize) {
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.min = '4';
+    input.step = '1';
+    input.placeholder = 'keep current';
+    fields.fontSize = { input };
+    annotationEditorEl.appendChild(editorLabel('Font size', input));
+  }
+  const actions = document.createElement('div');
+  actions.className = 'annot-row';
+  const saveBtn = document.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.textContent = 'Save changes';
+  saveBtn.addEventListener('click', () => {
+    void runAnnotationAction('annotation update', async () => {
+      const changes = {};
+      if (fields.contents && fields.contents.input.value !== fields.contents.initial) {
+        changes.contents = fields.contents.input.value;
+      }
+      if (fields.color && fields.color.input.value !== fields.color.initial) {
+        changes.color = hexToRgb(fields.color.input.value);
+      }
+      if (fields.opacity && fields.opacity.input.value.trim() !== '') {
+        changes.opacity = Number(fields.opacity.input.value);
+      }
+      if (fields.width && fields.width.input.value.trim() !== '') {
+        changes.width = Number(fields.width.input.value);
+      }
+      if (fields.rect && fields.rect.input.value.trim() !== fields.rect.initial) {
+        changes.rect = parseRectText(fields.rect.input.value);
+      }
+      if (fields.fontSize && fields.fontSize.input.value.trim() !== '') {
+        changes.fontSize = Number(fields.fontSize.input.value);
+      }
+      if (caps.regenerate) changes.regenerateAppearance = true;
+      const request = buildAnnotationEditRequest({
+        annotation,
+        changes,
+        incremental: annotationIncrementalEl.checked,
+      });
+      await requestWorker(request);
+      setStatus('annotation updated');
+      setAnnotationMessage('annotation updated');
+      await refreshAnnotations();
+      refreshPageVisual(annotation.page);
+    });
+  });
+  actions.appendChild(saveBtn);
+  if (caps.delete) {
+    const deleteBtn = document.createElement('button');
+    deleteBtn.type = 'button';
+    deleteBtn.textContent = 'Delete';
+    deleteBtn.addEventListener('click', () => void deleteAnnotation(annotation));
+    actions.appendChild(deleteBtn);
+  }
+  annotationEditorEl.appendChild(actions);
+}
+
+function renderAnnotationList() {
+  annotationListEl.replaceChildren();
+  const annotations = visibleAnnotations(state.annotations);
+  if (annotations.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'hint';
+    empty.textContent = 'No annotations';
+    annotationListEl.appendChild(empty);
+    return;
+  }
+  for (const annotation of annotations) {
+    const row = document.createElement('div');
+    row.className = 'annotation-item';
+    row.setAttribute('role', 'listitem');
+    const key = annotationKey(annotation);
+    if (key && key === state.selectedAnnotationKey) row.classList.add('selected');
+    const main = document.createElement('button');
+    main.type = 'button';
+    main.className = 'annot-main';
+    const page = document.createElement('span');
+    page.className = 'annot-page';
+    page.textContent = `p.${annotation.page}`;
+    main.append(page, document.createTextNode(annotationSummary(annotation)));
+    main.addEventListener('click', () => {
+      selectAnnotation(annotation);
+      scrollToPage(annotation.page);
+    });
+    row.appendChild(main);
+    const caps = annotationCapabilities(annotation.subtype);
+    if (caps.edit && annotation.id) {
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.textContent = 'Edit';
+      editBtn.addEventListener('click', () => selectAnnotation(annotation, { focusEditor: true }));
+      row.appendChild(editBtn);
+    }
+    if (caps.delete && annotation.id) {
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.textContent = 'Delete';
+      deleteBtn.setAttribute(
+        'aria-label',
+        `Delete ${annotation.subtype} on page ${annotation.page}`,
+      );
+      deleteBtn.addEventListener('click', () => void deleteAnnotation(annotation));
+      row.appendChild(deleteBtn);
+    }
+    annotationListEl.appendChild(row);
+  }
+}
+
+async function refreshAnnotations() {
+  if (!state.pages) return;
+  const reply = await requestWorker({ type: 'annotations' });
+  state.annotations = reply.annotations || [];
+  renderAnnotationList();
+  renderPageOverlays();
+  renderAnnotationEditor();
+}
+
+async function deleteAnnotation(annotation) {
+  await runAnnotationAction('annotation delete', async () => {
+    const request = buildAnnotationDeleteRequest(annotation.id, annotationIncrementalEl.checked);
+    await requestWorker({ ...request, spec: JSON.stringify(request.spec) });
+    if (state.selectedAnnotationKey === annotationKey(annotation)) {
+      state.selectedAnnotationKey = null;
+    }
+    setStatus('annotation deleted');
+    setAnnotationMessage('annotation deleted');
+    await refreshAnnotations();
+    refreshPageVisual(annotation.page);
+  });
+}
+
+function refreshPageVisual(page) {
+  const entry = state.pageEls[page - 1];
+  if (!entry) return;
+  if (state.pending.has(page)) {
+    state.pendingRefresh.add(page);
+    return;
+  }
+  if (!entry.rendered) return;
+  entry.rendered = false;
+  state.rendered.delete(page);
+  delete entry.pageEl.dataset.rendered;
+  entry.pageEl.classList.add('loading');
+  ensureRendered(page, state.renderGeneration, { priority: 1, force: true });
+}
+
+function refreshPages(pages) {
+  for (const page of new Set(pages)) refreshPageVisual(page);
+}
+
+function createAnnotationMessage(overrides = {}) {
+  const type = overrides.type ?? annotationTypeEl.value;
+  const page = Number(overrides.page ?? annotationPageEl.value);
+  const color = hexToRgb(annotationColorEl.value);
+  const opacity = Number(annotationOpacityEl.value);
+  const width = Number(annotationWidthEl.value);
+  const fontSize = Number(annotationFontSizeEl.value);
+  const text = annotationTextEl.value;
+  const stampText = annotationStampTextEl.value;
+  let rect = overrides.rect;
+  if (rect === undefined && type !== 'ink') rect = parseRectText(annotationRectEl.value);
+  let strokes = overrides.strokes;
+  if (strokes === undefined && type === 'ink') strokes = parseInkStrokes(annotationStrokesEl.value);
+  const matrix = pageMatrixFor(page);
+  if (!matrix) throw new Error(`page ${page} geometry is not ready`);
+  const message = buildAnnotationCreateRequest({
+    type,
+    page,
+    rect,
+    strokes,
+    matrix,
+    color,
+    opacity,
+    width,
+    fontSize,
+    text,
+    contents: text,
+    stampText,
+    incremental: annotationIncrementalEl.checked,
+  });
+  return { message, page };
+}
+
+async function submitAnnotationCreate(message, page) {
+  const payload = { ...message };
+  if (payload.type === 'annotate-spec' && typeof payload.spec !== 'string') {
+    payload.spec = JSON.stringify(payload.spec);
+  }
+  await requestWorker(payload);
+  setStatus(`annotation added on page ${page}`);
+  setAnnotationMessage('annotation added');
+  await refreshAnnotations();
+  refreshPageVisual(page);
+}
+
+async function refreshFormFields() {
+  const reply = await requestWorker({ type: 'form-fields' });
+  state.formFields = reply.fields || [];
+  attachForms();
+  renderFieldList();
+}
+
+async function exportXfdf() {
+  const reply = await requestWorker({ type: 'xfdf-out' });
+  const xml = reply.xml || '';
+  xfdfTextEl.value = xml;
+  downloadBlob(xml, `${documentBaseName()}.xfdf`, 'application/xml');
+  setStatus('XFDF exported');
+  setAnnotationMessage('XFDF exported');
+}
+
+async function importXfdf() {
+  const xml = xfdfTextEl.value.trim();
+  if (!xml) throw new Error('paste or load an XFDF file first');
+  const reply = await requestWorker({ type: 'xfdf-in', xml });
+  state.assignments.clear();
+  await refreshFormFields();
+  await refreshAnnotations();
+  const pages = [
+    ...new Set(
+      state.formFields.map((field) => field.page).filter((page) => Number.isInteger(page) && page >= 1),
+    ),
+  ];
+  refreshPages(pages.length ? pages : [1]);
+  downloadBytes(reply.bytes, '-xfdf.pdf');
+  setStatus('XFDF imported and saved');
+  setAnnotationMessage('XFDF imported and saved');
+}
+
+function clearA11yReport() {
+  a11yReportEl.replaceChildren();
+}
+
+function countA11yNodes(nodes) {
+  let total = 0;
+  for (const node of nodes || []) total += 1 + countA11yNodes(node.kids);
+  return total;
+}
+
+function renderA11yReport(report) {
+  a11yReportEl.replaceChildren();
+  if (!report) {
+    const empty = document.createElement('p');
+    empty.className = 'hint';
+    empty.textContent = 'No tagged structure tree (untagged PDF).';
+    a11yReportEl.appendChild(empty);
+    return;
+  }
+  const summary = document.createElement('div');
+  summary.className = 'a11y-summary';
+  summary.textContent = `Language: ${report.language || 'not set'} · figures without alt: ${report.figuresWithoutAlt ?? 0} · nodes: ${countA11yNodes(report.nodes)}`;
+  a11yReportEl.appendChild(summary);
+  let budget = 200;
+  const build = (nodes) => {
+    const list = document.createElement('ul');
+    for (const node of nodes || []) {
+      if (budget <= 0) break;
+      budget -= 1;
+      const item = document.createElement('li');
+      const page = Number.isInteger(node.page) ? ` (p.${node.page + 1})` : '';
+      const label = node.alt || node.actualText || node.title;
+      item.textContent = `${node.role}${page}${label ? ` — ${label}` : ''}`;
+      if (node.kids?.length && budget > 0) item.appendChild(build(node.kids));
+      list.appendChild(item);
+    }
+    return list;
+  };
+  if (report.nodes?.length) a11yReportEl.appendChild(build(report.nodes));
+}
+
+async function runA11yCheck() {
+  const reply = await requestWorker({ type: 'a11y' });
+  renderA11yReport(reply.report);
+  setStatus(reply.report ? 'accessibility report ready' : 'document is not tagged');
 }
 
 function renderSignatures() {
@@ -1781,6 +2536,12 @@ function closeCurrentDocument() {
     request.reject(new Error('document closed'));
   }
   state.pageContentRequests.clear();
+  for (const pending of state.requests.values()) {
+    pending.reject(new Error('document closed'));
+  }
+  state.requests.clear();
+  state.annotationDrag = null;
+  state.pendingRefresh.clear();
   if (state.psPath?.pipeline) {
     state.psPath.pipeline.invalidate(state.docId + 1);
   } else {
@@ -1844,23 +2605,31 @@ function trustFingerprints() {
   return values.flatMap((value) => value.split(',')).map((value) => value.trim()).filter(Boolean);
 }
 
+function editingEnabled(fallback = true) {
+  const edit = new URLSearchParams(location.search).get('edit');
+  if (edit === null) return fallback;
+  return edit !== '0' && edit !== 'false';
+}
+
 function openFile(file, { reset = true } = {}) {
   closeCurrentDocument();
   state.docId += 1;
   state.source = { kind: 'file', file };
   state.sourceKey = `file:${file.name}:${file.size}:${file.lastModified || 0}`;
+  state.editing = editingEnabled(true);
   if (reset) state.restarts = 0;
   state.rendered.clear();
   clearWatchdog();
   setStatus(`opening ${file.name}...`);
-  // Prefer true random access; the worker falls back to uploading the whole
-  // file if the bytes are encrypted or the xref cannot be read in ranges.
+  // An editing open keeps the original bytes so form/annotation/XFDF edits
+  // can be saved; `?edit=0` keeps the read-only ranged/lazy path.
   post({
     type: 'open-file',
     id: state.docId,
     file,
     lazy: true,
     ranged: true,
+    editing: state.editing,
     trust: trustFingerprints(),
     trustPem: trustStorePem,
   });
@@ -1871,6 +2640,7 @@ function openUrl(url, { reset = true } = {}) {
   state.docId += 1;
   state.source = { kind: 'url', url };
   state.sourceKey = `url:${url}`;
+  state.editing = editingEnabled(false);
   if (reset) state.restarts = 0;
   state.rendered.clear();
   clearWatchdog();
@@ -1881,6 +2651,7 @@ function openUrl(url, { reset = true } = {}) {
     url,
     lazy: true,
     ranged: true,
+    editing: state.editing,
     trust: trustFingerprints(),
     trustPem: trustStorePem,
   });
@@ -1926,20 +2697,109 @@ document.getElementById('rotate').addEventListener('click', () => {
 });
 
 document.getElementById('save').addEventListener('click', () => {
-  if (state.assignments.size === 0) {
-    setStatus('no changed form fields');
-    return;
+  void runAnnotationAction('save', async () => {
+    if (!state.pages) throw new Error('choose a PDF first');
+    const incremental = annotationIncrementalEl.checked;
+    if (state.assignments.size > 0) {
+      const assignments = [];
+      for (const [name, value] of state.assignments) {
+        if (value !== '') assignments.push({ name, value });
+      }
+      if (assignments.length === 0) {
+        throw new Error('no changed form fields to save');
+      }
+      setStatus('saving...');
+      const reply = await requestWorker({
+        type: 'save',
+        assignments,
+        flatten: false,
+        incremental,
+      });
+      state.assignments.clear();
+      await refreshFormFields();
+      const pages = [
+        ...new Set(
+          state.formFields
+            .map((field) => field.page)
+            .filter((page) => Number.isInteger(page) && page >= 1),
+        ),
+      ];
+      refreshPages(pages.length ? pages : [1]);
+      downloadBytes(reply.bytes, '-filled.pdf');
+    } else {
+      setStatus('saving...');
+      const reply = await requestWorker({ type: 'save-current' });
+      downloadBytes(reply.bytes, '-edited.pdf');
+    }
+    setStatus('saved');
+    setAnnotationMessage('saved');
+  });
+});
+
+annotationAddBtn?.addEventListener('click', () => {
+  void runAnnotationAction('annotation add', async () => {
+    if (!state.pages) throw new Error('choose a PDF first');
+    const request = createAnnotationMessage();
+    await submitAnnotationCreate(request.message, request.page);
+  });
+});
+
+annotationRefreshBtn?.addEventListener('click', () => {
+  void runAnnotationAction('annotations', async () => {
+    await refreshAnnotations();
+    setAnnotationMessage('annotations refreshed');
+  });
+});
+
+annotationDrawEl?.addEventListener('change', () => {
+  applyAnnotationDrawMode();
+  if (state.drawMode) {
+    syncAnnotationPageInput();
+    const type = annotationTypeEl.value;
+    setAnnotationMessage(
+      type === 'ink'
+        ? 'draw on a page to add an ink stroke'
+        : 'drag on a page to place the selected annotation',
+    );
+  } else {
+    setAnnotationMessage('');
   }
-  const assignments = [];
-  for (const [name, value] of state.assignments) {
-    if (value !== '') assignments.push({ name, value });
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && annotationDrawEl?.checked) {
+    annotationDrawEl.checked = false;
+    applyAnnotationDrawMode();
+    setAnnotationMessage('draw mode off');
   }
-  if (assignments.length === 0) {
-    setStatus('no changed form fields to save');
-    return;
-  }
-  setStatus('saving...');
-  post({ type: 'save', id: state.docId, assignments, flatten: false, incremental: false });
+});
+
+xfdfExportBtn?.addEventListener('click', () => {
+  void runAnnotationAction('XFDF export', exportXfdf);
+});
+
+xfdfImportBtn?.addEventListener('click', () => {
+  void runAnnotationAction('XFDF import', importXfdf);
+});
+
+xfdfFileEl?.addEventListener('change', (event) => {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  void file
+    .text()
+    .then((text) => {
+      xfdfTextEl.value = text;
+      setStatus(`loaded ${file.name}`);
+      setAnnotationMessage(`loaded ${file.name}`);
+    })
+    .catch((error) => {
+      setAnnotationMessage(String(error?.message ?? error));
+    });
+  xfdfFileEl.value = '';
+});
+
+a11yCheckBtn?.addEventListener('click', () => {
+  void runAnnotationAction('accessibility', runA11yCheck);
 });
 
 document.getElementById('print').addEventListener('click', async () => {

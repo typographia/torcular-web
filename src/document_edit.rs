@@ -2,6 +2,167 @@
 
 use super::*;
 
+/// Plain-Rust annotation edit request backing the wasm `edit_annotation` API
+/// so native tests can exercise the same path without building JS objects.
+#[derive(Clone, Debug)]
+pub(crate) struct AnnotationEditRequest {
+    pub(crate) id: (u32, u16),
+    pub(crate) page: u32,
+    pub(crate) contents: Option<String>,
+    pub(crate) color: Option<[f64; 3]>,
+    pub(crate) opacity: Option<f64>,
+    pub(crate) width: Option<f64>,
+    pub(crate) style: Option<String>,
+    pub(crate) flags: Option<u32>,
+    /// Display-space `[left, top, width, height]`, converted per page.
+    pub(crate) rect: Option<[f64; 4]>,
+    pub(crate) font_size: Option<f64>,
+    pub(crate) regenerate_appearance: bool,
+}
+
+fn js_optional_property(object: &js_sys::Object, key: &str) -> Option<JsValue> {
+    let value = js_sys::Reflect::get(object, &JsValue::from_str(key)).ok()?;
+    (!value.is_undefined() && !value.is_null()).then_some(value)
+}
+
+fn parse_annotation_edit(
+    id: &js_sys::Array,
+    page: u32,
+    object: &js_sys::Object,
+) -> Result<AnnotationEditRequest, JsValue> {
+    if page == 0 {
+        return Err(js_error("page must be 1-based"));
+    }
+    let id_values = parse_js_numbers(id, 2, "id")?;
+    let object_id = id_values[0];
+    let generation = id_values[1];
+    if object_id < 0.0 || object_id.fract() != 0.0 || object_id > f64::from(u32::MAX) {
+        return Err(js_error("id object must be an unsigned integer"));
+    }
+    if generation < 0.0 || generation.fract() != 0.0 || generation > f64::from(u16::MAX) {
+        return Err(js_error("id generation must be an unsigned integer"));
+    }
+    let contents = match js_optional_property(object, "contents") {
+        Some(value) => Some(
+            value
+                .as_string()
+                .ok_or_else(|| js_error("contents must be a string"))?,
+        ),
+        None => None,
+    };
+    let color = match js_optional_property(object, "color") {
+        Some(value) => {
+            let array = value
+                .dyn_into::<js_sys::Array>()
+                .map_err(|_| js_error("color must be an array"))?;
+            let parsed = parse_color(&array)?;
+            if !parsed
+                .iter()
+                .all(|component| (0.0..=1.0).contains(component))
+            {
+                return Err(js_error("color components must be in 0..1"));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    let number = |key: &str, context: &str| -> Result<Option<f64>, JsValue> {
+        match js_optional_property(object, key) {
+            Some(value) => {
+                let number = value
+                    .as_f64()
+                    .ok_or_else(|| js_error(format!("{context} must be a number")))?;
+                if !number.is_finite() {
+                    return Err(js_error(format!("{context} must be finite")));
+                }
+                Ok(Some(number))
+            }
+            None => Ok(None),
+        }
+    };
+    let opacity = number("opacity", "opacity")?;
+    if opacity.is_some_and(|value| !(0.0..=1.0).contains(&value)) {
+        return Err(js_error("opacity must be in 0..1"));
+    }
+    let width = number("width", "width")?;
+    if width.is_some_and(|value| !(0.0..=100.0).contains(&value)) {
+        return Err(js_error("width must be in 0..100"));
+    }
+    let font_size = number("fontSize", "fontSize")?;
+    if font_size.is_some_and(|value| value <= 0.0) {
+        return Err(js_error("fontSize must be positive"));
+    }
+    let rect = match js_optional_property(object, "rect") {
+        Some(value) => {
+            let array = value
+                .dyn_into::<js_sys::Array>()
+                .map_err(|_| js_error("rect must be an array"))?;
+            let values = parse_js_numbers(&array, 4, "rect")?;
+            Some([values[0], values[1], values[2], values[3]])
+        }
+        None => None,
+    };
+    let flags = match number("flags", "flags")? {
+        Some(value) => {
+            if value < 0.0 || value.fract() != 0.0 || value > f64::from(u32::MAX) {
+                return Err(js_error("flags must be an unsigned integer"));
+            }
+            Some(value as u32)
+        }
+        None => None,
+    };
+    let style = match js_optional_property(object, "style") {
+        Some(value) => Some(
+            value
+                .as_string()
+                .ok_or_else(|| js_error("style must be a string"))?,
+        ),
+        None => None,
+    };
+    let regenerate_appearance = js_optional_property(object, "regenerateAppearance")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    Ok(AnnotationEditRequest {
+        id: (object_id as u32, generation as u16),
+        page,
+        contents,
+        color,
+        opacity,
+        width,
+        style,
+        flags,
+        rect,
+        font_size,
+        regenerate_appearance,
+    })
+}
+
+fn display_quad_to_user_rect(
+    info: &PageInfo,
+    rect: [f64; 4],
+    context: &str,
+) -> Result<[f32; 4], String> {
+    let [left, top, width, height] = rect;
+    if ![left, top, width, height]
+        .iter()
+        .all(|value| value.is_finite())
+    {
+        return Err(format!("{context} rect has a non-finite value"));
+    }
+    if width <= 0.0 || height <= 0.0 {
+        return Err(format!(
+            "{context} rect must have positive width and height"
+        ));
+    }
+    let user = user_rect(info, left, top, width, height);
+    Ok([
+        user[0] as f32,
+        user[1] as f32,
+        user[2] as f32,
+        user[3] as f32,
+    ])
+}
+
 #[wasm_bindgen]
 impl TorcularDocument {
     /// Writes the document with the given `{name, value}` assignments, new
@@ -101,6 +262,73 @@ impl TorcularDocument {
         let quad = [values[0], values[1], values[2], values[3]];
         self.add_free_text_impl(page, quad, text, font_size, incremental)
             .map_err(js_error)
+    }
+
+    /// Adds a `/FreeText` annotation with an explicit RGB text colour.  The
+    /// geometry and defaults match `add_free_text`.
+    pub fn add_free_text_styled(
+        &self,
+        page: u32,
+        rect: js_sys::Array,
+        text: &str,
+        font_size: f64,
+        color: js_sys::Array,
+        incremental: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let values = parse_js_numbers(&rect, 4, "rect")?;
+        let quad = [values[0], values[1], values[2], values[3]];
+        let color = parse_color(&color)?;
+        self.add_free_text_styled_impl(page, quad, text, font_size, color, incremental)
+            .map_err(js_error)
+    }
+
+    /// Adds a `/Caret` annotation.  `rect` is a display-space
+    /// `[left, top, width, height]` quad; `color` is `[r, g, b]` in 0..1.
+    pub fn add_caret(
+        &self,
+        page: u32,
+        rect: js_sys::Array,
+        color: js_sys::Array,
+        opacity: f64,
+        contents: Option<String>,
+        incremental: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let values = parse_js_numbers(&rect, 4, "rect")?;
+        let quad = [values[0], values[1], values[2], values[3]];
+        let color = parse_color(&color)?;
+        self.add_caret_impl(page, quad, color, opacity, contents.as_deref(), incremental)
+            .map_err(js_error)
+    }
+
+    /// Adds a `/Stamp` annotation with a generated bordered text label
+    /// (`name` is the PDF stamp name without spaces, e.g. `Draft`; `text` is
+    /// the printable ASCII label).  `rect` is display-space
+    /// `[left, top, width, height]`.
+    pub fn add_text_stamp(
+        &self,
+        page: u32,
+        rect: js_sys::Array,
+        name: &str,
+        text: &str,
+        color: js_sys::Array,
+        border_width: f64,
+        contents: Option<String>,
+        incremental: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let values = parse_js_numbers(&rect, 4, "rect")?;
+        let quad = [values[0], values[1], values[2], values[3]];
+        let color = parse_color(&color)?;
+        self.add_text_stamp_impl(
+            page,
+            quad,
+            name,
+            text,
+            color,
+            border_width,
+            contents.as_deref(),
+            incremental,
+        )
+        .map_err(js_error)
     }
 
     /// Updates `/Info` and, when `sync_xmp` is set, regenerates the XMP packet
@@ -255,6 +483,31 @@ impl TorcularDocument {
             torcular_write::annot_spec::apply_annotation_spec(document, &value)
         })
         .map_err(js_error)
+    }
+
+    /// Edits one existing annotation addressed by `id` (`[object, generation]`)
+    /// and returns the saved PDF bytes.  `edits` accepts any subset of
+    /// `contents`, `color`, `opacity`, `width`, `style`, `flags`, `rect`
+    /// (display-space `[left, top, width, height]`), `fontSize` (FreeText) and
+    /// `regenerateAppearance`.  FreeText text, rectangle, font size and colour
+    /// rebuild its appearance from `/DA`; markup/shape/ink annotations
+    /// regenerate their appearance automatically when style keys change.
+    pub fn edit_annotation(
+        &self,
+        id: js_sys::Array,
+        page: u32,
+        edits: js_sys::Object,
+        incremental: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let request = parse_annotation_edit(&id, page, &edits)?;
+        self.edit_annotation_impl(&request, incremental)
+            .map_err(js_error)
+    }
+
+    /// Returns the current edited document bytes without downloading them
+    /// through a mutation.  Requires editing mode (or a complete lazy open).
+    pub fn current_bytes(&self) -> Result<Vec<u8>, JsValue> {
+        self.current_bytes_impl().map_err(js_error)
     }
 
     /// The canonical content manifest: file hash, per-page content hashes and
@@ -534,8 +787,23 @@ impl TorcularDocument {
         font_size: f64,
         incremental: bool,
     ) -> Result<Vec<u8>, String> {
+        self.add_free_text_styled_impl(page, rect, text, font_size, [0.0, 0.0, 0.0], incremental)
+    }
+
+    pub(crate) fn add_free_text_styled_impl(
+        &self,
+        page: u32,
+        rect: [f64; 4],
+        text: &str,
+        font_size: f64,
+        color: [f64; 3],
+        incremental: bool,
+    ) -> Result<Vec<u8>, String> {
         if !font_size.is_finite() || font_size <= 0.0 {
             return Err("font size must be a positive finite number".to_string());
+        }
+        if !color.iter().all(|value| value.is_finite()) {
+            return Err("color components must be finite numbers".to_string());
         }
         self.save_with_annotation_edit(incremental, |document| {
             let info = self.page_info(page)?;
@@ -545,9 +813,212 @@ impl TorcularDocument {
                 rect: user,
                 text: text.to_string(),
                 font_size: font_size as f32,
+                text_color: [
+                    color[0].clamp(0.0, 1.0) as f32,
+                    color[1].clamp(0.0, 1.0) as f32,
+                    color[2].clamp(0.0, 1.0) as f32,
+                ],
                 ..FreeTextAnnotation::default()
             };
             create_free_text_annotation(document, &spec).map(|_| ())
         })
+    }
+
+    pub(crate) fn add_caret_impl(
+        &self,
+        page: u32,
+        rect: [f64; 4],
+        color: [f64; 3],
+        opacity: f64,
+        contents: Option<&str>,
+        incremental: bool,
+    ) -> Result<Vec<u8>, String> {
+        if !opacity.is_finite() {
+            return Err("opacity must be a finite number".to_string());
+        }
+        if !color.iter().all(|value| value.is_finite()) {
+            return Err("color components must be finite numbers".to_string());
+        }
+        self.save_with_annotation_edit(incremental, |document| {
+            let info = self.page_info(page)?;
+            let rect = display_quad_to_user_rect(info, rect, "caret")?;
+            let spec = CaretAnnotation {
+                page,
+                rect,
+                color: [
+                    color[0].clamp(0.0, 1.0) as f32,
+                    color[1].clamp(0.0, 1.0) as f32,
+                    color[2].clamp(0.0, 1.0) as f32,
+                ],
+                opacity: opacity.clamp(0.0, 1.0) as f32,
+                contents: contents.map(str::to_owned),
+            };
+            create_caret_annotation(document, &spec).map(|_| ())
+        })
+    }
+
+    pub(crate) fn add_text_stamp_impl(
+        &self,
+        page: u32,
+        rect: [f64; 4],
+        name: &str,
+        text: &str,
+        color: [f64; 3],
+        border_width: f64,
+        contents: Option<&str>,
+        incremental: bool,
+    ) -> Result<Vec<u8>, String> {
+        if !border_width.is_finite() || border_width <= 0.0 {
+            return Err("border width must be a positive finite number".to_string());
+        }
+        if !color.iter().all(|value| value.is_finite()) {
+            return Err("color components must be finite numbers".to_string());
+        }
+        self.save_with_annotation_edit(incremental, |document| {
+            let info = self.page_info(page)?;
+            let rect = display_quad_to_user_rect(info, rect, "stamp")?;
+            let spec = TextStampAnnotation {
+                page,
+                rect,
+                name: name.to_string(),
+                text: text.to_string(),
+                color: [
+                    color[0].clamp(0.0, 1.0) as f32,
+                    color[1].clamp(0.0, 1.0) as f32,
+                    color[2].clamp(0.0, 1.0) as f32,
+                ],
+                border_width: border_width as f32,
+                contents: contents.map(str::to_owned),
+            };
+            create_text_stamp_annotation(document, &spec).map(|_| ())
+        })
+    }
+
+    pub(crate) fn edit_annotation_impl(
+        &self,
+        request: &AnnotationEditRequest,
+        incremental: bool,
+    ) -> Result<Vec<u8>, String> {
+        self.save_with_annotation_edit(incremental, |document| {
+            let id = request.id;
+            let subtype = {
+                let dict = document
+                    .get_dictionary(id)
+                    .map_err(|error| format!("annotation {id:?}: {error}"))?;
+                dict.get_deref(b"Subtype", document)
+                    .ok()
+                    .and_then(|value| value.as_name().ok())
+                    .map(|name| String::from_utf8_lossy(name).into_owned())
+                    .unwrap_or_default()
+            };
+            if subtype == "Widget" {
+                return Err("widget annotations are edited through the form path".to_string());
+            }
+            let user_rect = match request.rect {
+                Some(rect) => {
+                    let info = self.page_info(request.page)?;
+                    Some(display_quad_to_user_rect(info, rect, "annotation")?)
+                }
+                None => None,
+            };
+            let colour = request.color.map(|values| {
+                [
+                    values[0].clamp(0.0, 1.0) as f32,
+                    values[1].clamp(0.0, 1.0) as f32,
+                    values[2].clamp(0.0, 1.0) as f32,
+                ]
+            });
+            let opacity = request.opacity.map(|value| value.clamp(0.0, 1.0) as f32);
+            let width = request.width.map(|value| value.clamp(0.0, 100.0) as f32);
+            if subtype == "FreeText" {
+                let style_edit = AnnotEdit {
+                    colour: None,
+                    opacity,
+                    border_width: width,
+                    border_style: request.style.clone(),
+                    flags: request.flags,
+                    contents: None,
+                    rect: None,
+                    regenerate_appearance: false,
+                };
+                if style_edit.opacity.is_some()
+                    || style_edit.border_width.is_some()
+                    || style_edit.border_style.is_some()
+                    || style_edit.flags.is_some()
+                {
+                    update_annotation(document, id, style_edit)
+                        .map_err(|error| error.to_string())?;
+                }
+                let has_appearance_edit = request.contents.is_some()
+                    || user_rect.is_some()
+                    || request.font_size.is_some()
+                    || colour.is_some()
+                    || request.regenerate_appearance;
+                if has_appearance_edit {
+                    update_free_text_annotation(
+                        document,
+                        id,
+                        request.contents.as_deref(),
+                        user_rect,
+                        request.font_size.map(|value| value as f32),
+                        colour,
+                    )?;
+                }
+                return Ok(());
+            }
+            let is_markup = matches!(
+                subtype.as_str(),
+                "Highlight" | "Underline" | "StrikeOut" | "Squiggly"
+            );
+            if let Some(rect) = user_rect {
+                if is_markup {
+                    let quad = [
+                        rect[0], rect[3], rect[2], rect[3], rect[0], rect[1], rect[2], rect[1],
+                    ];
+                    if let Ok(dict) = document.get_dictionary_mut(id) {
+                        dict.set(
+                            "QuadPoints",
+                            torcular_syntax::Object::Array(
+                                quad.iter()
+                                    .map(|value| torcular_syntax::Object::Real(*value))
+                                    .collect(),
+                            ),
+                        );
+                    }
+                }
+            }
+            let appearance_supported = matches!(
+                subtype.as_str(),
+                "Highlight"
+                    | "Underline"
+                    | "StrikeOut"
+                    | "Squiggly"
+                    | "Square"
+                    | "Circle"
+                    | "Ink"
+                    | "Text"
+            );
+            let styled = colour.is_some()
+                || opacity.is_some()
+                || width.is_some()
+                || request.style.is_some()
+                || user_rect.is_some();
+            let edit = AnnotEdit {
+                colour,
+                opacity,
+                border_width: width,
+                border_style: request.style.clone(),
+                flags: request.flags,
+                contents: request.contents.clone(),
+                rect: user_rect,
+                regenerate_appearance: request.regenerate_appearance
+                    || (appearance_supported && styled),
+            };
+            update_annotation(document, id, edit).map_err(|error| error.to_string())
+        })
+    }
+
+    pub(crate) fn current_bytes_impl(&self) -> Result<Vec<u8>, String> {
+        self.with_editable_source(|source| Ok(source.bytes.clone()))
     }
 }

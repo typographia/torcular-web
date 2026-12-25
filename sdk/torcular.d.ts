@@ -276,6 +276,20 @@ export interface FormAssignment {
   value: string;
 }
 
+/** Optional edits to one existing annotation (`edit_annotation`). */
+export interface AnnotationEdit {
+  contents?: string;
+  color?: [number, number, number];
+  opacity?: number;
+  width?: number;
+  style?: string;
+  flags?: number;
+  /** Display-space `[left, top, width, height]`. */
+  rect?: DisplayQuad;
+  fontSize?: number;
+  regenerateAppearance?: boolean;
+}
+
 /** Annotation subtypes `add_markup` can create. */
 export type MarkupSubtype =
   | 'highlight'
@@ -939,6 +953,44 @@ export class TorcularDocument {
     font_size: number,
     incremental: boolean,
   ): Uint8Array;
+  /** Adds a `/FreeText` annotation with an explicit RGB text colour. */
+  add_free_text_styled(
+    page: number,
+    rect: DisplayQuad,
+    text: string,
+    font_size: number,
+    color: [number, number, number],
+    incremental: boolean,
+  ): Uint8Array;
+  /** Adds a `/Caret` annotation; `rect` is display-space and `color` 0..1 RGB. */
+  add_caret(
+    page: number,
+    rect: DisplayQuad,
+    color: [number, number, number],
+    opacity: number,
+    contents: string | null,
+    incremental: boolean,
+  ): Uint8Array;
+  /** Adds a `/Stamp` annotation with a generated bordered text label. */
+  add_text_stamp(
+    page: number,
+    rect: DisplayQuad,
+    name: string,
+    text: string,
+    color: [number, number, number],
+    border_width: number,
+    contents: string | null,
+    incremental: boolean,
+  ): Uint8Array;
+  /** Edits one existing annotation addressed by `[object, generation]`. */
+  edit_annotation(
+    id: [number, number],
+    page: number,
+    edits: AnnotationEdit,
+    incremental: boolean,
+  ): Uint8Array;
+  /** Returns the current edited document bytes without a new mutation. */
+  current_bytes(): Uint8Array;
   /**
    * Runs one `/AA` action through the host provider (or the built-in
    * engine when the `js-qjs` feature is enabled).  Returns the produced
@@ -977,6 +1029,210 @@ export class TorcularDocument {
    */
   set_host_fonts(fonts: HostFont[]): void;
 }
+
+// ---------------------------------------------------------------------------
+// PostScript VM host
+// ---------------------------------------------------------------------------
+
+export class TorcularPsVm {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Encodes a self-contained `PSVC` v21 checkpoint for the unit host.
+     */
+    checkpoint(): Uint8Array;
+    clearBreakpoint(proc: number, pc: number): void;
+    clearBreakpoints(): void;
+    clearContextWatchpoint(name: string): void;
+    clearContext(): void;
+    clearFonts(): void;
+    clearHostWatchpoint(name: string): void;
+    clearHost(): void;
+    clearImages(): void;
+    clearWatchpoints(): void;
+    currentSpan(): any;
+    /**
+     * Registers glyph advances for a numeric font id.  `code_bytes` is an
+     * optional fixed source-code width (1 for simple fonts, 2 for CID/two-
+     * byte fonts); omitting it keeps the historical 1-byte behaviour.
+     */
+    defineFont(id: number, widths: Float32Array | number[], default_width: number, code_bytes?: number | null): void;
+    /**
+     * Registers a DCT/JPX/CCITT/JBIG2 payload or mask coverage for a numeric
+     * image id.
+     */
+    defineImageFiltered(id: number, width: number, height: number, components: number, filter: number, data: Uint8Array | number[]): void;
+    /**
+     * Registers an 8-bit `/ImageMask` coverage stencil for a numeric image id.
+     */
+    defineImageMask(id: number, width: number, height: number, data: Uint8Array | number[]): void;
+    /**
+     * Registers 8-bit packed image samples for a numeric image id.
+     */
+    defineImage(id: number, width: number, height: number, components: number, data: Uint8Array | number[]): void;
+    /**
+     * Source-code shape and writing mode for a registered font:
+     * `{id, codeBytes, vertical, textMap?}`.  `codeBytes` is 1 fixed
+     * one-byte, 2 fixed two-byte big-endian, 3 Shift-JIS mixed one/two-byte
+     * or 4 GBK mixed one/two-byte; `vertical` selects vertical writing;
+     * `textMap` is an optional sparse source-code → text object from
+     * ToUnicode/Encoding overrides.  Returns null when the font id is not
+     * registered.
+     */
+    fontInfo(id: number): any;
+    /**
+     * Reads one glyph advance (text-space units at font size 1).
+     */
+    fontWidth(id: number, code: number): number | undefined;
+    gcSaves(): void;
+    hostCommandCount(): number;
+    /**
+     * Returns the registered image samples for `id`.
+     */
+    imageData(id: number): Uint8Array | undefined;
+    /**
+     * Image geometry and payload for `id`: `{width, height, components,
+     * filter, filterName, imageMask, data, alphaMask}`.  Raw samples are
+     * 8-bit packed by component; mask data is 8-bit coverage (0 transparent,
+     * 255 paints with the current fill colour); DCT/JPX/CCITT/JBIG2 data is
+     * the encoded payload.  `alphaMask` is null or `{kind: "coverage",
+     * width, height, data, matte}` / `{kind: "ranges", bits, components,
+     * ranges, matte}` for raw `/SMask`/`/Matte` and `/Mask` metadata beside
+     * a codec payload.
+     */
+    imageInfo(id: number): any;
+    lastError(): any;
+    /**
+     * Loads a fresh PS program; `mode` is 0 = PostScript, 1 = Type4.
+     */
+    loadSource(source: string, mode: number): void;
+    constructor();
+    /**
+     * Numeric operand values (top to bottom), for debugger UIs.
+     */
+    operands(): Array<any>;
+    /**
+     * Encodes a self-contained `PSPC` v20 page content (program IR + context
+     * + compact VM snapshot).  Unlike `pageSnapshot`, this can be restored
+     * without separately retaining the program IR.
+     */
+    pageContent(): Uint8Array;
+    /**
+     * Encodes minimal `PSPC` v20 page content: page program IR + context
+     * registers only (no VM stacks/dicts/save snapshot).  Use this when the
+     * page PS is self-contained and starts from a fresh VM.
+     */
+    pageProgramContent(): Uint8Array;
+    /**
+     * Encodes a compact `PSPS` v18 page snapshot.  The program IR is kept by
+     * this VM and replaced by its 32-byte digest in the payload, so a page
+     * jump snapshot stays small regardless of program size.
+     */
+    pageSnapshot(): Uint8Array;
+    /**
+     * Serializable tiling-pattern cell for `id` used by the Canvas2D
+     * renderer, or null when the pattern id is not registered.
+     */
+    patternInfo(id: number): any;
+    /**
+     * Reads one page/render context register by name.
+     */
+    readContext(name: string): number;
+    readControl(name: string): number;
+    readDebug(name: string): number;
+    /**
+     * Reads one numeric host/device register by name.
+     */
+    readHost(name: string): number;
+    readOpcodeCount(opcode: number): number;
+    resetDebug(): void;
+    restoreCheckpoint(bytes: Uint8Array | number[]): void;
+    /**
+     * Restores a self-contained `PSPC` v20 page content, replacing the loaded
+     * program and VM state.  Debug counters and breakpoints are reset.
+     */
+    restorePageContent(bytes: Uint8Array | number[]): void;
+    /**
+     * Restores a compact page snapshot against the loaded program (digest
+     * checked).  Debug counters and breakpoints are reset.
+     */
+    restorePageSnapshot(bytes: Uint8Array | number[]): void;
+    runLimited(limit: number): number;
+    /**
+     * Drains pending commands together with the register snapshot captured at
+     * the instruction that emitted them.  This is the render bridge: a plain
+     * `takeHostCommands` stream cannot describe fill/stroke colour or line
+     * state because the VM keeps those in its register banks.
+     *
+     * Each command is `{opcode, name, args, state}` where `state` is the
+     * per-instruction snapshot (CTM, colour, line, dash, text, page).  Runs at
+     * most `limit` instructions (`0` = until completion/boundary/breakpoint)
+     * and returns `{outcome, steps, commands}`; `outcome` is 0 completed,
+     * 1 page boundary, 2 breakpoint, 3 step limit.
+     */
+    runRenderCommands(limit: number): any;
+    /**
+     * 0 = Completed, 1 = PageBoundary, 2 = Breakpoint.
+     */
+    run(): number;
+    samples(): Array<any>;
+    saveFrameCount(): number;
+    setBreakpoint(proc: number, pc: number): void;
+    /**
+     * Stops after an instruction changes one context register.
+     */
+    setContextWatchpoint(name: string): void;
+    /**
+     * Stops after an instruction changes one host/device register.
+     */
+    setHostWatchpoint(name: string): void;
+    /**
+     * Boxed shading geometry and stops for `id` used by the Canvas2D
+     * renderer, or null when the shading id is not registered.
+     */
+    shadingInfo(id: number): any;
+    /**
+     * Serializable soft-mask group for `id` used by the Canvas2D renderer,
+     * or null when the mask id is not registered.
+     */
+    softMaskInfo(id: number): any;
+    /**
+     * Every instruction's source span as `{proc, pc, start, end, line,
+     * column}`.  The debugger uses it to map a clicked source line to IR
+     * locations; a line can cover several instructions.  Empty procedures are
+     * included in the scan (their range is read from the encoded IR table).
+     */
+    sourceMap(): Array<any>;
+    sourceSpan(proc: number, pc: number): any;
+    /**
+     * 0 = Executed, 1 = PageBoundary, 2 = Completed, 3 = watchpoint.
+     */
+    step(): number;
+    /**
+     * Drains pending numeric host commands: `[{opcode, name, args:[...]}]`.
+     */
+    takeHostCommands(): Array<any>;
+    traceCount(): number;
+    trace(): Array<any>;
+    /**
+     * Writes one page/render context register by name.
+     */
+    writeContext(name: string, value: number): void;
+    writeControl(name: string, value: number): void;
+    /**
+     * Writes one numeric host/device register by name.
+     */
+    writeHost(name: string, value: number): void;
+}
+
+// Low-level math exports used by the in-module wasm JIT (wasm→wasm imports).
+export function __torcular_ps_atan2(y: number, x: number): number;
+export function __torcular_ps_cos(x: number): number;
+export function __torcular_ps_exp(x: number): number;
+export function __torcular_ps_ln(x: number): number;
+export function __torcular_ps_log(x: number): number;
+export function __torcular_ps_pow(a: number, b: number): number;
+export function __torcular_ps_sin(x: number): number;
 
 // ---------------------------------------------------------------------------
 // Module-level helpers
