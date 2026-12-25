@@ -82,7 +82,6 @@ const state = {
   psPathPromise: null,
   pageContentRequests: new Map(),
   thumbPreviewData: new Map(),
-  thumbnailPrefetchScheduled: false,
   debug: {
     prefetchPages: PREFETCH_PAGES,
     renderDeadlineMs: 30000,
@@ -301,7 +300,6 @@ function onReady(message) {
   state.currentPage = 1;
   state.rotations = new Map();
   state.thumbPreviewData = new Map();
-  state.thumbnailPrefetchScheduled = false;
   updatePageDisplay();
   state.rendered.clear();
   state.pending.clear();
@@ -509,7 +507,6 @@ function buildPages() {
   state.pageObservers = { pageObserver, thumbObserver };
   attachForms();
   updatePageDisplay();
-  prefetchAllThumbnails();
   setStatus(`${state.pages} page(s) at ${Math.round(state.zoom * 100)}%`);
 }
 
@@ -1283,35 +1280,6 @@ function showPagePreview(page) {
     .catch(() => {});
 }
 
-function prefetchAllThumbnails() {
-  if (state.thumbnailPrefetchScheduled || state.pages === 0) return;
-  state.thumbnailPrefetchScheduled = true;
-  const docId = state.docId;
-  let next = 1;
-  const schedule = (callback, timeout) =>
-    typeof requestIdleCallback === 'function'
-      ? requestIdleCallback(callback, { timeout })
-      : setTimeout(callback, Math.min(timeout, 120));
-  const pump = () => {
-    if (state.docId !== docId || next > state.pages) return;
-    // Thumbnails are background work.  A page jump or text layer build must
-    // never wait behind the sidebar scan, so pause while any page render is
-    // pending and resume only when the worker is idle.
-    if (state.pending.size > 0 || state.waiters.size > 0) {
-      setTimeout(pump, 120);
-      return;
-    }
-    const batch = [];
-    while (next <= state.pages && batch.length < 8) {
-      batch.push(next);
-      next += 1;
-    }
-    requestThumbnails(batch);
-    if (next <= state.pages) schedule(pump, 1500);
-  };
-  schedule(pump, 1500);
-}
-
 function drawThumbnail(entry, page, width, height, data) {
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
   state.thumbPreviewData.set(page, { width, height, data: bytes });
@@ -1378,10 +1346,6 @@ function requestThumbnails(pages) {
       renderMissing(missing);
     })
     .catch(() => renderMissing(selected));
-}
-
-function requestThumbnail(page) {
-  requestThumbnails([page]);
 }
 
 function onThumbnail(message) {
