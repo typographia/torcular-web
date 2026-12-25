@@ -192,6 +192,54 @@ test('renderer draws textMap-mapped ShowText glyphs', async () => {
   assertMatrixClose(texts[0][9], multiplyMatrix(base, [1, 0, 0, 1, 10, 20]));
 });
 
+test('renderer loads embedded font programs through FontFace', async () => {
+  const previousFontFace = globalThis.FontFace;
+  const previousDocument = globalThis.document;
+  const added = [];
+  class FakeFontFace {
+    constructor(family, data) {
+      this.family = family;
+      this.data = data;
+    }
+    async load() {
+      return this;
+    }
+  }
+  globalThis.FontFace = FakeFontFace;
+  globalThis.document = {
+    fonts: {
+      add: (face) => added.push(face),
+    },
+  };
+  try {
+    const { canvas, calls } = createFakeCanvas(100, 200);
+    const vm = {
+      fontInfo: () => ({
+        id: 1,
+        codeBytes: 1,
+        vertical: false,
+        textMap: { 65: '\u03A9' },
+        fontData: new Uint8Array([1, 2, 3]),
+        fontFormat: 'truetype',
+      }),
+    };
+    const renderer = createPsPageRenderer({ canvas, vm, dpi: 72 });
+    const state = baseState({ text: [1, 12, 0, 0, 0, 100, 0, 1, 0, 0, 1, 10, 20] });
+    renderer.begin();
+    await renderer.apply([{ opcode: 12, args: [1, 1, 0, 0, 1, 10, 20, 0x41], state }]);
+    assert.equal(added.length, 1);
+    assert.equal(added[0].family, 'torcular-font-1');
+    const texts = calls.filter((call) => call[0] === 'fillText');
+    assert.deepEqual(texts.map((call) => call[1]), ['\u03A9']);
+    assert.equal(texts[0][4], '12px torcular-font-1');
+  } finally {
+    if (previousFontFace === undefined) delete globalThis.FontFace;
+    else globalThis.FontFace = previousFontFace;
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+  }
+});
+
 test('renderer decodes ShowText per cached font metadata', async () => {
   const infoCalls = [];
   const infos = new Map([

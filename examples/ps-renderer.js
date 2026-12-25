@@ -33,8 +33,10 @@
 //     Vertical fonts arrive with the VM's vertical-axis advances and the
 //     per-glyph vertical-origin displacement already carried in the ShowText
 //     matrix, so the renderer paints the upright fallback glyph at that
-//     origin.  Embedded font programs, vertical glyph variants and shaping
-//     are not resolved; the glyph face is the host's choice.
+//     origin.  Embedded font programs exposed by `fontInfo(id).fontData`
+//     register through `FontFace` when the host provides `document.fonts`;
+//     otherwise the glyph face is the host's choice.  Shaping is left to
+//     Canvas2D after decoding through `textMap`.
 //     `fontResolver(fontId)` can supply a CSS family (or
 //     `{family, weight, style}`).
 //   - ExtGState soft masks render alpha/luminosity mask groups into cached
@@ -1075,6 +1077,8 @@ export function createPsPageRenderer({
             vertical: Boolean(raw.vertical),
             textMap:
               raw.textMap && typeof raw.textMap === 'object' ? raw.textMap : null,
+            fontData: raw.fontData ?? null,
+            fontFormat: raw.fontFormat ?? null,
           };
         }
       }
@@ -1083,6 +1087,39 @@ export function createPsPageRenderer({
     }
     fontInfos.set(fontId, info);
     return info;
+  };
+
+  const embeddedFontFamilies = new Map();
+  const embeddedFontPromises = new Map();
+
+  const resolveFontFamily = async (fontId) => {
+    if (embeddedFontFamilies.has(fontId)) return embeddedFontFamilies.get(fontId);
+    if (embeddedFontPromises.has(fontId)) return embeddedFontPromises.get(fontId);
+    const info = fontInfoFor(fontId);
+    if (
+      !info ||
+      !info.fontData ||
+      typeof FontFace !== 'function' ||
+      typeof document === 'undefined' ||
+      !document.fonts ||
+      typeof document.fonts.add !== 'function'
+    ) {
+      return null;
+    }
+    const family = `torcular-font-${fontId}`;
+    const promise = (async () => {
+      try {
+        const face = new FontFace(family, info.fontData);
+        await face.load();
+        document.fonts.add(face);
+        embeddedFontFamilies.set(fontId, family);
+        return family;
+      } catch {
+        return null;
+      }
+    })();
+    embeddedFontPromises.set(fontId, promise);
+    return promise;
   };
 
   const shadingSpecFor = (id) => {
@@ -1467,7 +1504,7 @@ export function createPsPageRenderer({
     target.clip(evenodd ? 'evenodd' : 'nonzero');
   };
 
-  const drawText = (command) => {
+  const drawText = async (command) => {
     const args = command.args || [];
     const state = command.state || {};
     const text = state.text || [];
@@ -1501,7 +1538,8 @@ export function createPsPageRenderer({
     matrix = multiplyMatrix(matrix, textMatrix);
     if (rise) matrix = multiplyMatrix(matrix, translateMatrix(0, rise));
     target.save();
-    target.font = `${size}px ${familyFor(fontId)}`;
+    const family = (await resolveFontFamily(fontId)) || familyFor(fontId);
+    target.font = `${size}px ${family}`;
     setTransform(target, matrix);
     target.textBaseline = 'alphabetic';
     target.globalCompositeOperation = blendModeName(state.blendMode);
@@ -2001,9 +2039,10 @@ export function createPsPageRenderer({
             renderMode === 1 || renderMode === 2 || renderMode === 5 || renderMode === 6;
           const clips =
             renderMode === 4 || renderMode === 5 || renderMode === 6 || renderMode === 7;
+          const family = (await resolveFontFamily(fontId)) || familyFor(fontId);
           await withTileMask(async () => {
             paintCtx.save();
-            paintCtx.font = `${size}px ${familyFor(fontId)}`;
+            paintCtx.font = `${size}px ${family}`;
             setTransform(paintCtx, matrix);
             paintCtx.textBaseline = 'alphabetic';
             paintCtx.globalCompositeOperation = blendModeName(state.blendMode);
@@ -2670,9 +2709,10 @@ export function createPsPageRenderer({
             renderMode === 1 || renderMode === 2 || renderMode === 5 || renderMode === 6;
           const clips =
             renderMode === 4 || renderMode === 5 || renderMode === 6 || renderMode === 7;
+          const family = (await resolveFontFamily(fontId)) || familyFor(fontId);
           await withLocalMask(async () => {
             activeCtx.save();
-            activeCtx.font = `${size}px ${familyFor(fontId)}`;
+            activeCtx.font = `${size}px ${family}`;
             setTransform(activeCtx, matrix);
             activeCtx.textBaseline = 'alphabetic';
             activeCtx.globalCompositeOperation = blendModeName(state.blendMode);
@@ -2925,8 +2965,8 @@ export function createPsPageRenderer({
           break;
         case 12:
         case 37:
-          await withSoftMask(() => {
-            drawText(command);
+          await withSoftMask(async () => {
+            await drawText(command);
           });
           break;
         case 13:
