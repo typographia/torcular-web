@@ -26,15 +26,15 @@
 //
 // Known gaps:
 //   - Text is decoded per font metadata from `vm.fontInfo(fontId)` (cached per
-//     font id): shape 1 keeps WinAnsi/CP1252 simple-font bytes, shape 2 decodes
-//     fixed two-byte big-endian codes as UTF-16BE, and shapes 3/4 decode
-//     Shift-JIS/GBK mixed one/two-byte codes through TextDecoder.  Vertical
-//     fonts arrive with the VM's vertical-axis advances and the per-glyph
-//     vertical-origin displacement already carried in the ShowText matrix, so
-//     the renderer paints the upright fallback glyph at that origin.  ToUnicode/
-//     CID mappings are not available from the VM, so shape 2 uses its raw
-//     UTF-16BE identity, and embedded font programs, vertical glyph variants
-//     and shaping are not resolved; the glyph face is the host's choice.
+//     font id): a sparse `textMap` carries ToUnicode/Encoding overrides when
+//     present, otherwise shape 1 keeps WinAnsi/CP1252 simple-font bytes, shape
+//     2 decodes fixed two-byte big-endian codes as UTF-16BE, and shapes 3/4
+//     decode Shift-JIS/GBK mixed one/two-byte codes through TextDecoder.
+//     Vertical fonts arrive with the VM's vertical-axis advances and the
+//     per-glyph vertical-origin displacement already carried in the ShowText
+//     matrix, so the renderer paints the upright fallback glyph at that
+//     origin.  Embedded font programs, vertical glyph variants and shaping
+//     are not resolved; the glyph face is the host's choice.
 //     `fontResolver(fontId)` can supply a CSS family (or
 //     `{family, weight, style}`).
 //   - ExtGState soft masks render alpha/luminosity mask groups into cached
@@ -783,6 +783,14 @@ export function decodeFontText(code, fontInfo = null) {
   if (!Number.isFinite(numeric)) return '';
   const shape = fontCodeShape(fontInfo);
   const exact = numeric >= 0 ? Math.trunc(numeric) : (Math.trunc(numeric) >>> 0);
+  const textMap = fontInfo?.textMap;
+  if (textMap && typeof textMap === 'object') {
+    const key = String(exact);
+    if (Object.prototype.hasOwnProperty.call(textMap, key)) {
+      const mapped = textMap[key];
+      if (typeof mapped === 'string') return mapped;
+    }
+  }
   if (exact > 0xffff) return decodeWideFontCode(exact, shape);
   const value = exact & 0xffff;
   if (shape === 1) return decodeTextCode(value);
@@ -1065,6 +1073,8 @@ export function createPsPageRenderer({
           info = {
             codeBytes: fontCodeShape(raw),
             vertical: Boolean(raw.vertical),
+            textMap:
+              raw.textMap && typeof raw.textMap === 'object' ? raw.textMap : null,
           };
         }
       }

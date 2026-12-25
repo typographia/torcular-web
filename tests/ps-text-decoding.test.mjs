@@ -149,6 +149,49 @@ test('font code shapes decode CP1252, two-byte, Shift-JIS and GBK codes', () => 
   assert.equal(fontCodeShape(null), 1);
 });
 
+test('font textMap overrides decode shape and empty mappings', () => {
+  assert.equal(
+    decodeFontText(0x41, { codeBytes: 1, textMap: { 65: 'B' } }),
+    'B',
+  );
+  assert.equal(
+    decodeFontText(0x0041, { codeBytes: 2, textMap: { 65: '\u03A9' } }),
+    '\u03A9',
+  );
+  assert.equal(
+    decodeFontText(0x10041, { codeBytes: 2, textMap: { 65601: '\u03A9' } }),
+    '\u03A9',
+  );
+  assert.equal(
+    decodeFontText(0x41, { codeBytes: 1, textMap: { 65: '' } }),
+    '',
+  );
+  assert.equal(
+    decodeFontText(0x41, { codeBytes: 1, textMap: { 66: 'X' } }),
+    'A',
+  );
+});
+
+test('renderer draws textMap-mapped ShowText glyphs', async () => {
+  const { canvas, calls } = createFakeCanvas(100, 200);
+  const vm = {
+    fontInfo: () => ({
+      id: 1,
+      codeBytes: 1,
+      vertical: false,
+      textMap: { 65: '\u03A9' },
+    }),
+  };
+  const renderer = createPsPageRenderer({ canvas, vm, dpi: 72 });
+  const base = baseMatrix({ width: 100, height: 200, dpi: 72 });
+  const state = baseState({ text: [1, 12, 0, 0, 0, 100, 0, 1, 0, 0, 1, 10, 20] });
+  renderer.begin();
+  await renderer.apply([{ opcode: 12, args: [1, 1, 0, 0, 1, 10, 20, 0x41], state }]);
+  const texts = calls.filter((call) => call[0] === 'fillText');
+  assert.deepEqual(texts.map((call) => call[1]), ['\u03A9']);
+  assertMatrixClose(texts[0][9], multiplyMatrix(base, [1, 0, 0, 1, 10, 20]));
+});
+
 test('renderer decodes ShowText per cached font metadata', async () => {
   const infoCalls = [];
   const infos = new Map([

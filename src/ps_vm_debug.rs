@@ -853,7 +853,7 @@ impl TorcularPsVm {
         span_js(self.vm.source_span(proc, pc))
     }
 
-    /// Encodes a self-contained `PSVC` v16 checkpoint for the unit host.
+    /// Encodes a self-contained `PSVC` v17 checkpoint for the unit host.
     pub fn checkpoint(&self) -> Result<Vec<u8>, JsValue> {
         self.vm.checkpoint().encode().map_err(error_js)
     }
@@ -1043,10 +1043,12 @@ impl TorcularPsVm {
     }
 
     /// Source-code shape and writing mode for a registered font:
-    /// `{id, codeBytes, vertical}`.  `codeBytes` is 1 fixed one-byte, 2 fixed
-    /// two-byte big-endian, 3 Shift-JIS mixed one/two-byte or 4 GBK mixed
-    /// one/two-byte; `vertical` selects vertical writing.  Returns null when
-    /// the font id is not registered.
+    /// `{id, codeBytes, vertical, textMap?}`.  `codeBytes` is 1 fixed
+    /// one-byte, 2 fixed two-byte big-endian, 3 Shift-JIS mixed one/two-byte
+    /// or 4 GBK mixed one/two-byte; `vertical` selects vertical writing;
+    /// `textMap` is an optional sparse source-code → text object from
+    /// ToUnicode/Encoding overrides.  Returns null when the font id is not
+    /// registered.
     #[wasm_bindgen(js_name = fontInfo)]
     pub fn font_info(&self, id: u32) -> JsValue {
         let Some(metrics) = self.vm.font_metrics(id) else {
@@ -1064,6 +1066,17 @@ impl TorcularPsVm {
             "vertical",
             JsValue::from_bool(metrics.is_vertical()),
         );
+        if !metrics.text_map.is_empty() {
+            let text_map = js_sys::Object::new();
+            for (code, text) in &metrics.text_map {
+                let _ = js_sys::Reflect::set(
+                    &text_map,
+                    &JsValue::from_str(&code.to_string()),
+                    &JsValue::from_str(text),
+                );
+            }
+            set_property(&object, "textMap", text_map.into());
+        }
         object.into()
     }
 
@@ -1269,7 +1282,7 @@ impl TorcularPsVm {
         soft_mask_js(id, mask)
     }
 
-    /// Encodes a compact `PSPS` v13 page snapshot.  The program IR is kept by
+    /// Encodes a compact `PSPS` v14 page snapshot.  The program IR is kept by
     /// this VM and replaced by its 32-byte digest in the payload, so a page
     /// jump snapshot stays small regardless of program size.
     #[wasm_bindgen(js_name = pageSnapshot)]
@@ -1294,7 +1307,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes a self-contained `PSPC` v15 page content (program IR + context
+    /// Encodes a self-contained `PSPC` v16 page content (program IR + context
     /// + compact VM snapshot).  Unlike `pageSnapshot`, this can be restored
     /// without separately retaining the program IR.
     #[wasm_bindgen(js_name = pageContent)]
@@ -1304,7 +1317,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes minimal `PSPC` v15 page content: page program IR + context
+    /// Encodes minimal `PSPC` v16 page content: page program IR + context
     /// registers only (no VM stacks/dicts/save snapshot).  Use this when the
     /// page PS is self-contained and starts from a fresh VM.
     #[wasm_bindgen(js_name = pageProgramContent)]
@@ -1314,7 +1327,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Restores a self-contained `PSPC` v15 page content, replacing the loaded
+    /// Restores a self-contained `PSPC` v16 page content, replacing the loaded
     /// program and VM state.  Debug counters and breakpoints are reset.
     #[wasm_bindgen(js_name = restorePageContent)]
     pub fn restore_page_content(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
