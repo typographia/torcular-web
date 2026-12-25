@@ -2086,6 +2086,13 @@ function debugRegisters() {
     'page_cache.released': state.counters.pageCacheReleased,
     'preview.shown': state.counters.previewShown,
     'preview.last_ms': state.counters.previewLastMs,
+    'render.last_visible_ms': state.lastJumpProfile?.renderMs ?? 0,
+    'render.last_text_ms': state.lastJumpProfile?.textMs ?? 0,
+    'render.last_display_build_ms':
+      state.lastJumpProfile?.profile?.lastDisplayBuildMs ?? 0,
+    'render.last_raster_ms': state.lastJumpProfile?.profile?.lastRasterMs ?? 0,
+    'render.last_copy_ms': state.lastJumpProfile?.profile?.lastCopyMs ?? 0,
+    'render.last_queue_ms': state.lastJumpProfile?.timing?.queueWaitMs ?? 0,
     'ps.jump.count': state.counters.psJumpCount,
     'ps.jump.cache_hits': state.counters.psJumpCacheHits,
     'ps.jump.cache_misses': state.counters.psJumpCacheMisses,
