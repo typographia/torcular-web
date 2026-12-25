@@ -1128,6 +1128,7 @@ export function createPsPageRenderer({
   let saveDepth = 0;
   const pendingTextClips = [];
   let pendingTextRun = null;
+  let wideTextMatrixOverride = null;
 
   const familyFor = (fontId) => {
     if (typeof fontResolver === 'function') {
@@ -1804,7 +1805,7 @@ export function createPsPageRenderer({
       return Number.isFinite(value) ? value : fallback;
     };
     const textMatrix = wide
-      ? [
+      ? wideTextMatrixOverride || [
           textMatrixValue(7, 1),
           textMatrixValue(8, 0),
           textMatrixValue(9, 0),
@@ -2015,6 +2016,7 @@ export function createPsPageRenderer({
     let localFillPattern = null;
     let localStrokePattern = null;
     let localSoftMask = null;
+    let localWideTextMatrix = null;
     const localShadingStack = [];
     const localTextClips = [];
     const withTileMask = async (paint) => {
@@ -2313,6 +2315,9 @@ export function createPsPageRenderer({
         case 41:
           localSoftMask = null;
           break;
+        case 15:
+          localWideTextMatrix = (command.args || []).slice(0, 6);
+          break;
         case 12:
         case 37: {
           if (!state) break;
@@ -2333,7 +2338,7 @@ export function createPsPageRenderer({
             return Number.isFinite(value) ? value : fallback;
           };
           const textMatrix = wide
-            ? [
+            ? localWideTextMatrix || [
                 textMatrixValue(7, 1),
                 textMatrixValue(8, 0),
                 textMatrixValue(9, 0),
@@ -2685,6 +2690,7 @@ export function createPsPageRenderer({
     let localFillPattern = null;
     let localStrokePattern = null;
     let localSoftMask = null;
+    let localWideTextMatrix = null;
     const localShadingStack = [];
     const withLocalMask = async (paint) => {
       const selection = localSoftMask;
@@ -2983,6 +2989,9 @@ export function createPsPageRenderer({
         case 41:
           localSoftMask = null;
           break;
+        case 15:
+          localWideTextMatrix = (command.args || []).slice(0, 6);
+          break;
         case 12:
         case 37: {
           if (!state) break;
@@ -3003,7 +3012,7 @@ export function createPsPageRenderer({
             return Number.isFinite(value) ? value : fallback;
           };
           const textMatrix = wide
-            ? [
+            ? localWideTextMatrix || [
                 textMatrixValue(7, 1),
                 textMatrixValue(8, 0),
                 textMatrixValue(9, 0),
@@ -3276,6 +3285,9 @@ export function createPsPageRenderer({
         case 9:
           clipPath(command, false);
           break;
+        case 15:
+          wideTextMatrixOverride = (command.args || []).slice(0, 6);
+          break;
         case 12:
         case 37:
           await withSoftMask(async () => {
@@ -3454,8 +3466,9 @@ export function createPsPageRenderer({
           // Opcodes 22..33 are the colour/line/text-state command bridge;
           // every host command already carries the register snapshot in
           // force at emission, so they are deliberately ignored here.
-          // BeginText/EndText/SetFont/SetTextMatrix/SetPageDevice/ShowPage/
-          // Concat and unknown opcodes are no-ops as well.
+          // BeginText/EndText/SetFont/SetPageDevice/ShowPage/Concat and
+          // unknown opcodes are no-ops; SetTextMatrix is handled above for
+          // wide-glyph origin snapshots.
           break;
       }
     }
@@ -3463,6 +3476,7 @@ export function createPsPageRenderer({
   };
 
   const begin = () => {
+    wideTextMatrixOverride = null;
     while (saveDepth > 0) {
       target.restore();
       saveDepth -= 1;

@@ -554,6 +554,29 @@ test('renderer draws ShowTextWide with exact code and text-matrix snapshot', asy
   );
 });
 
+test('renderer uses SetTextMatrix snapshots for each wide glyph', async () => {
+  const { canvas, calls } = createFakeCanvas(100, 200);
+  const vm = {
+    fontInfo: () => ({ id: 1, codeBytes: 4, vertical: false }),
+  };
+  const renderer = createPsPageRenderer({ canvas, vm, dpi: 72 });
+  const base = baseMatrix({ width: 100, height: 200, dpi: 72 });
+  const state = baseState({
+    text: [1, 12, 0, 0, 0, 100, 0, 9, 9, 9, 9, 999, 999],
+  });
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 15, args: [1, 0, 0, 1, 30, 40, 0, 0], state },
+    { opcode: 37, args: [1, 0x0102, 0x0304, 0, 0, 0, 0, 0], state },
+    { opcode: 15, args: [1, 0, 0, 1, 60, 70, 0, 0], state },
+    { opcode: 37, args: [1, 0x0102, 0x0305, 0, 0, 0, 0, 0], state },
+  ]);
+  const texts = calls.filter((call) => call[0] === 'fillText');
+  assert.equal(texts.length, 2);
+  assertMatrixClose(texts[0][9], multiplyMatrix(base, [1, 0, 0, 1, 30, 40]));
+  assertMatrixClose(texts[1][9], multiplyMatrix(base, [1, 0, 0, 1, 60, 70]));
+});
+
 test('normal ShowText keeps using its argument matrix', async () => {
   const { canvas, calls } = createFakeCanvas(100, 200);
   const vm = { fontInfo: () => ({ id: 1, codeBytes: 1, vertical: false }) };
