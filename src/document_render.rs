@@ -152,6 +152,42 @@ impl TorcularDocument {
         self.renders
     }
 
+    /// Timing breakdown for the most recent raster calls and their
+    /// cumulative totals since the last reset.  The worker includes this in
+    /// its `done` message so a host can find slow display-list builds,
+    /// rasterisation and pixel copies without a native profiler.
+    #[wasm_bindgen(js_name = renderProfile)]
+    pub fn render_profile(&self) -> JsValue {
+        let profile = self.render_profile;
+        let object = js_sys::Object::new();
+        for (name, value) in [
+            ("calls", profile.calls as f64),
+            ("displayMs", profile.display_ms),
+            ("displayBuildMs", profile.display_build_ms),
+            ("rasterMs", profile.raster_ms),
+            ("copyMs", profile.copy_ms),
+            ("totalMs", profile.total_ms),
+            ("pixels", profile.pixels as f64),
+            ("bytes", profile.bytes as f64),
+            ("lastDisplayMs", profile.last_display_ms),
+            ("lastDisplayBuildMs", profile.last_display_build_ms),
+            ("lastRasterMs", profile.last_raster_ms),
+            ("lastCopyMs", profile.last_copy_ms),
+            ("lastTotalMs", profile.last_total_ms),
+            ("lastPixels", profile.last_pixels as f64),
+            ("lastBytes", profile.last_bytes as f64),
+        ] {
+            set_property(&object, name, &JsValue::from_f64(value));
+        }
+        object.into()
+    }
+
+    /// Clears the `renderProfile` counters.
+    #[wasm_bindgen(js_name = resetRenderProfile)]
+    pub fn reset_render_profile(&mut self) {
+        self.render_profile.reset();
+    }
+
     /// Builds and caches a page's display list without rasterising it.
     ///
     /// Returns the list's estimated byte size.  A viewer can call this once to
@@ -279,6 +315,7 @@ impl TorcularDocument {
         if width > MAX_TILE || height > MAX_TILE {
             return Err(format!("region size must be at most {MAX_TILE} pixels"));
         }
+        let profile_start = Instant::now();
         let info = self.page_info(page)?.clone();
         let viewport = Viewport::from_page_box(&info.page_box, dpi);
         let page_width = viewport.pixel_width();
@@ -290,10 +327,25 @@ impl TorcularDocument {
                 "region ({x},{y},{width},{height}) outside the {page_width}x{page_height} page"
             ));
         }
+        let display_start = Instant::now();
         let (display, _) = self.display_for_page(&info)?;
+        let display_ms = display_start.elapsed().as_secs_f64() * 1000.0;
+        let raster_start = Instant::now();
         let pixmap =
             render_tile(&display, &viewport, x, y, width, height).map_err(|error| error.message)?;
-        Ok(opaque_rgba_owned(pixmap))
+        let raster_ms = raster_start.elapsed().as_secs_f64() * 1000.0;
+        let copy_start = Instant::now();
+        let pixels = opaque_rgba_owned(pixmap);
+        let copy_ms = copy_start.elapsed().as_secs_f64() * 1000.0;
+        self.record_render_profile(
+            profile_start,
+            display_ms,
+            raster_ms,
+            copy_ms,
+            u64::from(width) * u64::from(height),
+            pixels.len(),
+        );
+        Ok(pixels)
     }
 
     /// Raster size of a page at `dpi`; shared by the wasm surface and tests.
@@ -436,6 +488,21 @@ impl TorcularDocument {
         Ok((display, bytes))
     }
 
+    fn record_render_profile(
+        &mut self,
+        start: Instant,
+        display_ms: f64,
+        raster_ms: f64,
+        copy_ms: f64,
+        pixels: u64,
+        bytes: usize,
+    ) {
+        let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+        self.render_profile.record(
+            display_ms, raster_ms, copy_ms, total_ms, pixels, bytes,
+        );
+    }
+
     /// Rasterises one tile; shared by the wasm surface and tests.
     pub(crate) fn render_tile_impl(
         &mut self,
@@ -454,6 +521,7 @@ impl TorcularDocument {
         if tile > MAX_TILE {
             return Err(format!("tile size must be at most {MAX_TILE} pixels"));
         }
+        let profile_start = Instant::now();
         let info = self.page_info(page)?.clone();
         let viewport = Viewport::from_page_box(&info.page_box, dpi);
         let width = viewport.pixel_width();
@@ -464,7 +532,9 @@ impl TorcularDocument {
             return Err(format!("tile ({tx},{ty}) outside the {cols}x{rows} grid"));
         }
 
+        let display_start = Instant::now();
         let (display, _) = self.display_for_page(&info)?;
+        let display_ms = display_start.elapsed().as_secs_f64() * 1000.0;
 
         let x0 = tx * tile;
         let y0 = ty * tile;
@@ -484,18 +554,35 @@ impl TorcularDocument {
             // for the tiled path, where re-walking the page per tile is the
             // expensive part.
             if full_tile {
+                let raster_start = Instant::now();
                 let pixmap = render(&display, &viewport).map_err(|error| error.message)?;
-                return Ok(opaque_rgba_owned(pixmap));
+                let raster_ms = raster_start.elapsed().as_secs_f64() * 1000.0;
+                let copy_start = Instant::now();
+                let pixels = opaque_rgba_owned(pixmap);
+                let copy_ms = copy_start.elapsed().as_secs_f64() * 1000.0;
+                self.record_render_profile(
+                    profile_start,
+                    display_ms,
+                    raster_ms,
+                    copy_ms,
+                    u64::from(width) * u64::from(height),
+                    pixels.len(),
+                );
+                return Ok(pixels);
             }
             let fresh = !matches!(
                 &self.raster,
                 Some(raster) if raster.page == info.index && raster.dpi == dpi
             );
+            let mut raster_ms = 0.0;
+            let copy_start = Instant::now();
             if fresh {
                 // Release the stale page-sized raster before allocating the
                 // new one instead of holding both during the render.
                 self.raster = None;
+                let raster_start = Instant::now();
                 let pixmap = render(&display, &viewport).map_err(|error| error.message)?;
+                raster_ms = raster_start.elapsed().as_secs_f64() * 1000.0;
                 self.raster = Some(RasterCache {
                     page: info.index,
                     dpi,
@@ -510,12 +597,34 @@ impl TorcularDocument {
                 out[dst..dst + tw as usize * 4]
                     .copy_from_slice(&raster.rgba[src..src + tw as usize * 4]);
             }
+            let copy_ms = copy_start.elapsed().as_secs_f64() * 1000.0;
+            self.record_render_profile(
+                profile_start,
+                display_ms,
+                raster_ms,
+                copy_ms,
+                u64::from(tw) * u64::from(th),
+                out.len(),
+            );
             return Ok(out);
         }
 
+        let raster_start = Instant::now();
         let pixmap =
             render_tile(&display, &viewport, x0, y0, tw, th).map_err(|error| error.message)?;
-        Ok(opaque_rgba_owned(pixmap))
+        let raster_ms = raster_start.elapsed().as_secs_f64() * 1000.0;
+        let copy_start = Instant::now();
+        let pixels = opaque_rgba_owned(pixmap);
+        let copy_ms = copy_start.elapsed().as_secs_f64() * 1000.0;
+        self.record_render_profile(
+            profile_start,
+            display_ms,
+            raster_ms,
+            copy_ms,
+            u64::from(tw) * u64::from(th),
+            pixels.len(),
+        );
+        Ok(pixels)
     }
 
     /// Whether the last render kept a full-page raster (test hook).

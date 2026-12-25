@@ -12,6 +12,7 @@ impl TorcularDocument {
     }
 
     pub(crate) fn page_display_list(&mut self, info: &PageInfo) -> Result<DisplayList, String> {
+        let build_start = Instant::now();
         let search = self.fonts.clone();
         if let Some(lazy) = &self.lazy {
             let page_document = lazy.page_document(&self.document, info)?;
@@ -24,12 +25,15 @@ impl TorcularDocument {
                 &mut self.font_cache,
                 &mut self.image_cache,
             );
+            interpreter.set_paint_glyphs(false);
             interpreter
                 .run_page(&page_document, info.object_id)
                 .map_err(|error| error.message)?;
             let _ = interpreter.run_annotations(&page_document, info.object_id, &search);
-            let (_layout, display_list) = interpreter.finish_page();
-            return Ok(display_list);
+            let display = interpreter.finish_display_list();
+            self.render_profile
+                .record_display_build(build_start.elapsed().as_secs_f64() * 1000.0);
+            return Ok(display);
         }
         let mut interpreter = Interpreter::for_page_with_search_and_caches(
             &self.document,
@@ -40,13 +44,16 @@ impl TorcularDocument {
             &mut self.font_cache,
             &mut self.image_cache,
         );
+        interpreter.set_paint_glyphs(false);
         interpreter
             .run_page(&self.document, info.object_id)
             .map_err(|error| error.message)?;
         // Annotation appearances are page ink; a failure is not fatal for the
         // page content itself.
         let _ = interpreter.run_annotations(&self.document, info.object_id, &search);
-        let (_layout, display_list) = interpreter.finish_page();
-        Ok(display_list)
+        let display = interpreter.finish_display_list();
+        self.render_profile
+            .record_display_build(build_start.elapsed().as_secs_f64() * 1000.0);
+        Ok(display)
     }
 }

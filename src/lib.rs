@@ -74,6 +74,8 @@ pub struct TorcularDocument {
     pub(crate) versions: Vec<u32>,
     /// Number of page display lists built (not tile blits).
     pub(crate) renders: u32,
+    /// Render timing counters exposed to the worker through `renderProfile`.
+    pub(crate) render_profile: RenderProfile,
     /// Cached page text lines (search index); JS evicts via `forgetPage`
     /// and `clearCache("text")`.
     pub(crate) text_cache: std::cell::RefCell<TextCache>,

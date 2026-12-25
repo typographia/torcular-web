@@ -2,6 +2,64 @@
 
 use super::*;
 
+
+/// Aggregate timing for the raster path, exposed to hosts as `renderProfile`.
+/// Times are milliseconds; `last*` describes the most recent call while the
+/// cumulative fields include every call since the last reset.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RenderProfile {
+    pub(crate) calls: u64,
+    pub(crate) display_ms: f64,
+    pub(crate) display_build_ms: f64,
+    pub(crate) raster_ms: f64,
+    pub(crate) copy_ms: f64,
+    pub(crate) total_ms: f64,
+    pub(crate) pixels: u64,
+    pub(crate) bytes: u64,
+    pub(crate) last_display_ms: f64,
+    pub(crate) last_display_build_ms: f64,
+    pub(crate) last_raster_ms: f64,
+    pub(crate) last_copy_ms: f64,
+    pub(crate) last_total_ms: f64,
+    pub(crate) last_pixels: u64,
+    pub(crate) last_bytes: u64,
+}
+
+impl RenderProfile {
+    pub(crate) fn record(
+        &mut self,
+        display_ms: f64,
+        raster_ms: f64,
+        copy_ms: f64,
+        total_ms: f64,
+        pixels: u64,
+        bytes: usize,
+    ) {
+        self.calls = self.calls.saturating_add(1);
+        self.display_ms += display_ms;
+        self.raster_ms += raster_ms;
+        self.copy_ms += copy_ms;
+        self.total_ms += total_ms;
+        self.pixels = self.pixels.saturating_add(pixels);
+        self.bytes = self.bytes.saturating_add(bytes as u64);
+        self.last_display_ms = display_ms;
+        self.last_raster_ms = raster_ms;
+        self.last_copy_ms = copy_ms;
+        self.last_total_ms = total_ms;
+        self.last_pixels = pixels;
+        self.last_bytes = bytes as u64;
+    }
+
+    pub(crate) fn record_display_build(&mut self, build_ms: f64) {
+        self.display_build_ms += build_ms;
+        self.last_display_build_ms = build_ms;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// The parsed display list of one page, reused by every tile/zoom render.
 pub(crate) struct DisplayCache {
     pub(crate) page: u32,

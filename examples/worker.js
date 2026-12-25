@@ -544,7 +544,7 @@ function webgpuPass(surface, clear, x, y, width, height) {
 function webgpuTile(surface, x, y, width, height, pixels) {
   surface.device.queue.writeTexture(
     { texture: surface.texture },
-    new Uint8Array(pixels),
+    pixels,
     { bytesPerRow: width * 4, rowsPerImage: height },
     { x, y, width, height },
   );
@@ -625,10 +625,18 @@ function gpuResourceStats() {
 async function copyGpuCanvasToPage(gpuCanvas, pageCanvas, width, height) {
   const context = pageCanvas.getContext('2d');
   if (!context) throw new Error('page canvas has no 2d context');
-  const bitmap = await createImageBitmap(gpuCanvas);
   context.clearRect(0, 0, width, height);
-  context.drawImage(bitmap, 0, 0);
-  bitmap.close?.();
+  // Draw the GPU canvas directly: createImageBitmap + drawImage allocated a
+  // second full-page bitmap and an extra GPU readback for every page.  Keep
+  // the bitmap path as a fallback for a driver that rejects a WebGL canvas as
+  // a 2D draw source.
+  try {
+    context.drawImage(gpuCanvas, 0, 0, width, height);
+  } catch (error) {
+    const bitmap = await createImageBitmap(gpuCanvas);
+    context.drawImage(bitmap, 0, 0);
+    bitmap.close?.();
+  }
 }
 
 /// Renderer selection: `webgpu` -> `webgl` -> `canvas2d`, so a host asks for
@@ -860,6 +868,14 @@ async function renderTiles(id, document, message) {
   }
   releaseGpuSurface(gpu);
   workerCounters.renderDone += 1;
+  const profile = typeof document.renderProfile === 'function' ? document.renderProfile() : null;
+  const finishedAt = performance.now();
+  const startedAt = Number.isFinite(message.startedAt)
+    ? message.startedAt
+    : Number.isFinite(message.queuedAt)
+      ? message.queuedAt
+      : finishedAt;
+  const queuedAt = Number.isFinite(message.queuedAt) ? message.queuedAt : startedAt;
   self.postMessage({
     type: 'done',
     id,
@@ -868,6 +884,12 @@ async function renderTiles(id, document, message) {
     width,
     height,
     renderer: surface ? surface.kind : 'canvas2d',
+    profile,
+    timing: {
+      queueWaitMs: startedAt - queuedAt,
+      renderMs: finishedAt - startedAt,
+      totalMs: finishedAt - queuedAt,
+    },
   });
 }
 
@@ -1098,7 +1120,9 @@ self.onmessage = async (event) => {
         const token = (renderTokens.get(key) || 0) + 1;
         renderTokens.set(key, token);
         const priority = Number.isFinite(message.priority) ? message.priority : 5;
+        message.queuedAt = performance.now();
         await queueCpu(() => {
+          message.startedAt = performance.now();
           if (renderTokens.get(key) !== token) {
             workerCounters.renderSuperseded += 1;
             return undefined;
@@ -1123,7 +1147,7 @@ self.onmessage = async (event) => {
             height,
             items: document.page_text_items(message.page),
           });
-        }, 15);
+        }, Number.isFinite(message.priority) ? message.priority : 15);
         break;
       }
       case 'sizes': {
@@ -1473,6 +1497,12 @@ self.onmessage = async (event) => {
             canvases.delete(key);
           }
         }
+        break;
+      }
+      case 'profile-reset': {
+        const document = documents.get(message.id);
+        document?.resetRenderProfile?.();
+        self.postMessage({ type: 'profile-reset', id: message.id });
         break;
       }
       case 'stats': {

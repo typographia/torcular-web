@@ -117,6 +117,7 @@ const state = {
     psTotalLastMs: 0,
   },
   renderGeneration: 0,
+  lastJumpProfile: null,
   waiters: new Map(),
   formFields: [],
   signatures: [],
@@ -533,6 +534,14 @@ function scrollToPage(page, { smooth = false } = {}) {
   showPagePreview(target);
   entry.pageEl.scrollIntoView({ block: 'start', behavior: smooth ? 'smooth' : 'auto' });
   if (!entry.rendered) {
+    state.lastJumpProfile = {
+      page: target,
+      startedAt: performance.now(),
+      renderedAt: null,
+      textAt: null,
+      timing: null,
+      profile: null,
+    };
     ensureRendered(target, generation, { priority: 0, force: true });
   }
   prefetchFollowing(target);
@@ -890,8 +899,9 @@ function ensureRenderedWorker(page, generation, { priority = 5, force = false, s
     state.worker.postMessage(render);
   }
   if (!alreadyPending && !skipLayers) {
-    post({ type: 'text', id: state.docId, page });
-    post({ type: 'links', id: state.docId, page });
+    const layerPriority = page === state.currentPage ? 1 : 15;
+    post({ type: 'text', id: state.docId, page, priority: layerPriority });
+    post({ type: 'links', id: state.docId, page, priority: layerPriority });
   }
   armWatchdog();
 }
@@ -924,6 +934,13 @@ function onPageDone(message) {
   entry.pageEl.classList.remove('loading', 'has-preview');
   entry.preview.hidden = true;
   state.counters.renderDone += 1;
+  if (state.lastJumpProfile?.page === message.page && state.lastJumpProfile.renderedAt === null) {
+    state.lastJumpProfile.renderedAt = performance.now();
+    state.lastJumpProfile.renderMs =
+      state.lastJumpProfile.renderedAt - state.lastJumpProfile.startedAt;
+    state.lastJumpProfile.timing = message.timing || null;
+    state.lastJumpProfile.profile = message.profile || null;
+  }
   if (state.debug.traceRender) {
     console.debug('torcular render done', message.page, message.width, message.height);
   }
@@ -1111,6 +1128,11 @@ function onPageText(message) {
   if (!entry || (!entry.rendered && !state.pending.has(message.page))) return;
   entry.pointWidth = message.width;
   entry.pointHeight = message.height;
+  if (state.lastJumpProfile?.page === message.page) {
+    state.lastJumpProfile.textAt = performance.now();
+    state.lastJumpProfile.textMs =
+      state.lastJumpProfile.textAt - state.lastJumpProfile.startedAt;
+  }
   buildTextLayer(entry.textLayer, entry.canvas, message.items, message.width, message.height);
 }
 
@@ -1224,11 +1246,12 @@ function paintPagePreview(entry, thumb) {
   entry.preview.height = thumb.height;
   const context = entry.preview.getContext('2d');
   if (!context) return false;
-  context.putImageData(
-    new ImageData(new Uint8ClampedArray(thumb.data), thumb.width, thumb.height),
-    0,
-    0,
-  );
+  const bytes = thumb.data instanceof Uint8Array ? thumb.data : new Uint8Array(thumb.data);
+  const pixels =
+    bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? new Uint8ClampedArray(bytes.buffer)
+      : new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  context.putImageData(new ImageData(pixels, thumb.width, thumb.height), 0, 0);
   entry.preview.hidden = false;
   entry.pageEl.classList.add('has-preview');
   return true;
@@ -1265,29 +1288,40 @@ function prefetchAllThumbnails() {
   state.thumbnailPrefetchScheduled = true;
   const docId = state.docId;
   let next = 1;
+  const schedule = (callback, timeout) =>
+    typeof requestIdleCallback === 'function'
+      ? requestIdleCallback(callback, { timeout })
+      : setTimeout(callback, Math.min(timeout, 120));
   const pump = () => {
     if (state.docId !== docId || next > state.pages) return;
+    // Thumbnails are background work.  A page jump or text layer build must
+    // never wait behind the sidebar scan, so pause while any page render is
+    // pending and resume only when the worker is idle.
+    if (state.pending.size > 0 || state.waiters.size > 0) {
+      setTimeout(pump, 120);
+      return;
+    }
     const batch = [];
     while (next <= state.pages && batch.length < 8) {
       batch.push(next);
       next += 1;
     }
     requestThumbnails(batch);
-    if (next <= state.pages) setTimeout(pump, 30);
+    if (next <= state.pages) schedule(pump, 1500);
   };
-  setTimeout(pump, 0);
+  schedule(pump, 1500);
 }
 
 function drawThumbnail(entry, page, width, height, data) {
-  state.thumbPreviewData.set(page, {
-    width,
-    height,
-    data: new Uint8Array(data),
-  });
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  state.thumbPreviewData.set(page, { width, height, data: bytes });
   entry.canvas.width = width;
   entry.canvas.height = height;
   const context = entry.canvas.getContext('2d');
-  const pixels = new Uint8ClampedArray(data);
+  const pixels =
+    bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? new Uint8ClampedArray(bytes.buffer)
+      : new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   context.putImageData(new ImageData(pixels, width, height), 0, 0);
   entry.drawn = true;
   entry.thumb.dataset.drawn = '1';
@@ -2232,6 +2266,12 @@ window.torcularViewer = {
   resources: () => window.torcularStats(),
   pageRenderMode: () => state.pageRenderMode,
   psMetrics: () => psMetricsSnapshot(),
+  // Last click-to-raster/text profile: `renderMs` is until the page bitmap is
+  // visible, `textMs` until the selectable text layer is built, while
+  // `timing` (worker queue/render) and `profile` (display/raster/copy) split
+  // the cost when the page was not already cached.
+  renderProfile: () => (state.lastJumpProfile ? { ...state.lastJumpProfile } : null),
+  resetRenderProfile: () => post({ type: 'profile-reset', id: state.docId }),
   goToPage: (page) => scrollToPage(page),
   setZoomPercent: (percent) => setZoom(Number(percent) / 100),
   thumbnailCache: {

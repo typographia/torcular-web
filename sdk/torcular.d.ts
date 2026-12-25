@@ -535,6 +535,24 @@ export class PdfLoader {
  * A parsed document held across calls so workers can render tiles without
  * re-parsing the file and without re-rasterising an unchanged page.
  */
+export interface RenderProfile {
+  calls: number;
+  displayMs: number;
+  displayBuildMs: number;
+  rasterMs: number;
+  copyMs: number;
+  totalMs: number;
+  pixels: number;
+  bytes: number;
+  lastDisplayMs: number;
+  lastDisplayBuildMs: number;
+  lastRasterMs: number;
+  lastCopyMs: number;
+  lastTotalMs: number;
+  lastPixels: number;
+  lastBytes: number;
+}
+
 export class TorcularDocument {
   /** Canonical manifest: file hash, per-page content hashes, root hash. */
   manifest(): Manifest;
@@ -722,6 +740,15 @@ export class TorcularDocument {
   renderPageRotated(page: number, dpi: number, rotation: number): RenderedPage;
   /** Number of page display lists built (not tile blits). */
   render_count(): number;
+  /**
+   * Timing breakdown for page/tile/region raster calls: cumulative and last
+   * display-list build, raster, pixel-copy and total milliseconds, plus the
+   * number of pixels/bytes returned.  Reset it before a page jump to measure
+   * that jump in isolation.
+   */
+  renderProfile(): RenderProfile;
+  /** Clears the `renderProfile` counters. */
+  resetRenderProfile(): void;
   /**
    * Small page preview for a thumbnail sidebar: `{width, height, data}`.
    * `max_width` is clamped to 16..=1024 device pixels; the page keeps its

@@ -314,6 +314,7 @@ impl TorcularDocument {
             }),
             versions: vec![0; count],
             renders: 0,
+            render_profile: RenderProfile::default(),
             text_cache: std::cell::RefCell::new(TextCache::new()),
             text_items_cache: std::cell::RefCell::new(Vec::new()),
             js_provider: None,
