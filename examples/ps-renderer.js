@@ -51,8 +51,9 @@
 //     cell tiles through the path clip on the `/XStep`/`/YStep` grid with
 //     colored or uncolored tint, alpha and blend state.  Blend modes are
 //     mapped from the numeric `state.blendMode` register to Canvas
-//     compositing; text clip modes (4..7) use a conservative glyph box because
-//     Canvas2D has no glyph-outline path API.
+//     compositing; text clip modes (4..7) use the host glyph-metric bounds
+//     when available and fall back to the em box because Canvas2D has no
+//     glyph-outline path API.
 //   - Raw, DCT/JPX images and `/ImageMask` stencils decode here; mask
 //     coverage is tinted with the current fill colour and painted through the
 //     normal CTM/clip/blend path.  CCITT/JBIG2 payloads need a host
@@ -1550,15 +1551,44 @@ export function createPsPageRenderer({
     return bitmap;
   };
 
-  // Text clip modes accumulate conservative glyph boxes and apply one union
-  // path at EndText.  Canvas2D has no glyph outline path, so this is a box
+  const glyphClipBox = (glyph, family, size) => {
+    const fallback = { left: 0, top: -size, right: size, bottom: size };
+    if (typeof target.measureText !== 'function') return fallback;
+    try {
+      target.save();
+      target.font = `${size}px ${family}`;
+      const metrics = target.measureText(glyph);
+      target.restore();
+      if (!metrics) return fallback;
+      const left = Number(metrics.actualBoundingBoxLeft);
+      const right = Number(metrics.actualBoundingBoxRight);
+      const ascent = Number(metrics.actualBoundingBoxAscent);
+      const descent = Number(metrics.actualBoundingBoxDescent);
+      if (
+        [left, right, ascent, descent].every(Number.isFinite) &&
+        left + right > 0 &&
+        ascent + descent > 0
+      ) {
+        return { left: -left, top: -ascent, right, bottom: descent };
+      }
+    } catch {
+      // fall through to the em-box approximation
+    }
+    return fallback;
+  };
+
+  // Text clip modes accumulate glyph boxes (Canvas text metrics when the
+  // host reports them, otherwise the em box) and apply one union path at
+  // EndText.  Canvas2D has no glyph outline path, so this is a box
   // approximation, not a faithful glyph clip.
   const flushTextClips = () => {
     if (pendingTextClips.length === 0) return;
     target.beginPath();
     for (const clip of pendingTextClips) {
       setTransform(target, clip.matrix);
-      target.rect(0, -clip.size, clip.size, clip.size);
+      const box =
+        clip.box || { left: 0, top: -clip.size, right: clip.size, bottom: clip.size };
+      target.rect(box.left, box.top, box.right - box.left, box.bottom - box.top);
     }
     target.clip('nonzero');
     setTransform(target, IDENTITY);
@@ -1671,7 +1701,13 @@ export function createPsPageRenderer({
       target.lineWidth = state.lineWidth > 0 ? state.lineWidth : 1;
       target.strokeText(glyph, 0, 0);
     }
-    if (clips) pendingTextClips.push({ matrix: matrix.slice(), size });
+    if (clips) {
+      pendingTextClips.push({
+        matrix: matrix.slice(),
+        size,
+        box: glyphClipBox(glyph, family, size),
+      });
+    }
     target.restore();
   };
 

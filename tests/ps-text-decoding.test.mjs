@@ -435,6 +435,32 @@ test('vertical font metadata keeps the VM-provided glyph origin unshifted', asyn
   assert.equal(texts[0][5], 'alphabetic');
 });
 
+test('text clip boxes use host glyph metrics when available', async () => {
+  const { canvas, calls, ctx } = createFakeCanvas(100, 200);
+  ctx.measureText = () => ({
+    width: 10,
+    actualBoundingBoxLeft: 1,
+    actualBoundingBoxRight: 7,
+    actualBoundingBoxAscent: 9,
+    actualBoundingBoxDescent: 2,
+  });
+  const vm = {
+    fontInfo: () => ({ id: 1, codeBytes: 1, vertical: false }),
+  };
+  const renderer = createPsPageRenderer({ canvas, vm, dpi: 72 });
+  const state = baseState({ text: [1, 12, 4, 0, 0, 100, 0] });
+  renderer.begin();
+  await renderer.apply([
+    { opcode: 10, args: [], state },
+    { opcode: 12, args: [1, 1, 0, 0, 1, 10, 20, 0x41], state },
+    { opcode: 11, args: [], state },
+  ]);
+  assert.equal(calls.filter((call) => call[0] === 'clip').length, 1);
+  const rects = calls.filter((call) => call[0] === 'rect');
+  assert.equal(rects.length, 1);
+  assert.deepEqual(rects[0].slice(1, 5), [-1, -9, 8, 11]);
+});
+
 test('wide codes decode exactly above 0xffff and 0xffffff', () => {
   assert.equal(decodeFontText(0x1f600, { codeBytes: 1 }), '\u{1F600}');
   assert.equal(decodeFontText(0x1f600, { codeBytes: 2 }), '\u{1F600}');
