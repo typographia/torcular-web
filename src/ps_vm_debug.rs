@@ -1410,6 +1410,82 @@ impl TorcularPsVm {
         self.program = Some(std::sync::Arc::clone(content.program()));
         Ok(())
     }
+
+    /// Registers or replaces one sandboxed virtual file in the VM file table.
+    #[wasm_bindgen(js_name = defineFile)]
+    pub fn define_file(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        readable: bool,
+        writable: bool,
+    ) -> Result<(), JsValue> {
+        self.vm
+            .define_file(name, data, readable, writable)
+            .map_err(error_js)
+    }
+
+    /// Returns the current bytes of a sandboxed virtual file.
+    #[wasm_bindgen(js_name = fileContents)]
+    pub fn file_contents(&self, name: &str) -> Option<Vec<u8>> {
+        self.vm.file_contents(name).map(|bytes| bytes.to_vec())
+    }
+
+    #[wasm_bindgen(js_name = fileExists)]
+    pub fn file_exists(&self, name: &str) -> bool {
+        self.vm.file_exists(name)
+    }
+
+    #[wasm_bindgen(js_name = fileNames)]
+    pub fn file_names(&self) -> js_sys::Array {
+        self.vm
+            .file_names()
+            .into_iter()
+            .map(JsValue::from_str)
+            .collect::<js_sys::Array>()
+    }
+
+    #[wasm_bindgen(js_name = removeFile)]
+    pub fn remove_file(&mut self, name: &str) -> bool {
+        self.vm.remove_file(name)
+    }
+
+    /// Reads a byte range from a sandboxed virtual file without opening a
+    /// PostScript handle.
+    #[wasm_bindgen(js_name = readFileAt)]
+    pub fn read_file_at(&self, name: &str, offset: f64, max_len: u32) -> Result<Vec<u8>, JsValue> {
+        let offset = js_file_offset(offset)?;
+        self.vm
+            .read_file_at(name, offset, max_len as usize)
+            .map_err(error_js)
+    }
+
+    /// Writes bytes into a writable sandboxed virtual file at an explicit
+    /// offset.
+    #[wasm_bindgen(js_name = writeFileAt)]
+    pub fn write_file_at(&mut self, name: &str, offset: f64, data: &[u8]) -> Result<(), JsValue> {
+        let offset = js_file_offset(offset)?;
+        self.vm.write_file_at(name, offset, data).map_err(error_js)
+    }
+
+    /// Exports the complete VM file table as standalone `PSFT` v1 bytes.
+    #[wasm_bindgen(js_name = exportFileTable)]
+    pub fn export_file_table(&self) -> Result<Vec<u8>, JsValue> {
+        self.vm.export_file_table().map_err(error_js)
+    }
+
+    /// Imports and validates a standalone `PSFT` v1 file table.
+    #[wasm_bindgen(js_name = importFileTable)]
+    pub fn import_file_table(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        self.vm.import_file_table(bytes).map_err(error_js)
+    }
+}
+
+fn js_file_offset(offset: f64) -> Result<u64, JsValue> {
+    if !offset.is_finite() || offset < 0.0 || offset.fract() != 0.0 || offset > u64::MAX as f64 {
+        return Err(error_js("file offset must be a non-negative integer"));
+    }
+    Ok(offset as u64)
 }
 
 #[cfg(test)]

@@ -92,6 +92,10 @@ pub struct TorcularDocument {
     pub(crate) js_provider: Option<HostJsProvider>,
     #[cfg(feature = "js-qjs")]
     pub(crate) qjs: Option<js::qjs::QjsProvider>,
+    /// Accepted field-action values not yet written to disk.  `form_fields`,
+    /// XFDF export and `save_with_form_values` merge them so a validated
+    /// rewrite survives to the next save.
+    pub(crate) pending_form_values: std::collections::BTreeMap<String, String>,
 }
 
 /// Annotation data in display space, before JS marshalling.

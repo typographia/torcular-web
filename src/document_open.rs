@@ -321,6 +321,7 @@ impl TorcularDocument {
             js_provider: None,
             #[cfg(feature = "js-qjs")]
             qjs: None,
+            pending_form_values: std::collections::BTreeMap::new(),
         })
     }
 }

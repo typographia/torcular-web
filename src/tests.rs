@@ -2319,3 +2319,358 @@ fn xfdf_remains_fields_only_and_ignores_annots() {
         .iter()
         .any(|annotation| annotation.contents.as_deref() == Some("ignored annotation")));
 }
+
+/// Two text fields with `/AA` validate/format actions on the second field.
+fn action_form_pdf() -> Vec<u8> {
+    let mut document = LopdfDocument::new();
+    let pages_id = document.new_object_id();
+    let page_id = document.new_object_id();
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let dr_id = document.add_object(dictionary! {
+        "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
+    });
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"0 0 400 300 re S".to_vec()));
+    let validate = document.add_object(dictionary! {
+        "S" => "JavaScript",
+        "JS" => Object::String(b"event.value = event.value + '!';".to_vec().into(), StringFormat::Literal),
+    });
+    let format = document.add_object(dictionary! {
+        "S" => "JavaScript",
+        "JS" => Object::String(b"event.value = '[' + event.value + ']';".to_vec().into(), StringFormat::Literal),
+    });
+    let mut field_ids = Vec::new();
+    for (index, (name, value, actions)) in [
+        ("first", "alpha", None),
+        (
+            "second",
+            "beta",
+            Some(dictionary! {
+                "V" => Object::Reference(validate),
+                "F" => Object::Reference(format),
+            }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut dict = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::String(name.as_bytes().to_vec().into(), StringFormat::Literal),
+            "V" => Object::String(value.as_bytes().to_vec().into(), StringFormat::Literal),
+            "Rect" => vec![
+                Object::Integer(50),
+                Object::Integer(200 - 40 * index as i64),
+                Object::Integer(250),
+                Object::Integer(230 - 40 * index as i64),
+            ],
+            "P" => Object::Reference(page_id),
+        };
+        if let Some(actions) = actions {
+            dict.set("AA", Object::Dictionary(actions));
+        }
+        let field_id = document.add_object(dict);
+        field_ids.push(Object::Reference(field_id));
+    }
+    let acroform_id = document.add_object(dictionary! {
+        "Fields" => field_ids.clone(),
+        "DA" => Object::String(b"/Helv 10 Tf 0 g".to_vec().into(), StringFormat::Literal),
+        "DR" => Object::Reference(dr_id),
+    });
+    document.objects.insert(
+        page_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "Contents" => Object::Reference(content_id),
+            "Annots" => field_ids,
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
+            },
+        }),
+    );
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+        "AcroForm" => Object::Reference(acroform_id),
+    });
+    document.trailer.set("Root", catalog_id);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn accepted_validate_value_and_field_writes_reach_form_state_and_save() {
+    let bytes = action_form_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::Validate);
+        assert!(request.code.contains("kind: \"text\""));
+        Ok(js::JsValue::String(
+            "TJS1:{\"rc\":true,\"value\":\"beta!\",\"updates\":[{\"name\":\"first\",\"value\":\"changed\"}],\"alerts\":[\"checked\"]}"
+                .to_string(),
+        ))
+    });
+    let result = editing
+        .run_field_action_with_provider("second", "validate", &mut provider)
+        .unwrap();
+    assert!(result.accepted);
+    assert_eq!(result.value_string().as_deref(), Some("beta!"));
+    assert_eq!(result.update_string("first").as_deref(), Some("changed"));
+    assert_eq!(result.alerts, ["checked"]);
+
+    let fields = editing.collected_form_fields();
+    let first = fields.iter().find(|field| field.name == "first").unwrap();
+    let second = fields.iter().find(|field| field.name == "second").unwrap();
+    assert_eq!(first.value.as_deref(), Some("changed"));
+    assert_eq!(second.value.as_deref(), Some("beta!"));
+    let xml = editing.export_xfdf().unwrap();
+    assert!(xml.contains("<value>changed</value>"), "{xml}");
+    assert!(xml.contains("<value>beta!</value>"), "{xml}");
+
+    let saved = editing.save_with_values_impl(&[], false, false).unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let fields = torcular_content::document_form_fields(&reloaded.document);
+    assert_eq!(
+        fields
+            .iter()
+            .find(|field| field.name == "first")
+            .and_then(|field| field.value.as_deref()),
+        Some("changed")
+    );
+    assert_eq!(
+        fields
+            .iter()
+            .find(|field| field.name == "second")
+            .and_then(|field| field.value.as_deref()),
+        Some("beta!")
+    );
+}
+
+#[test]
+fn rejected_validate_leaves_pending_form_state_untouched() {
+    let bytes = action_form_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|_request: &js::JsRequest<'_>| {
+        Ok(js::JsValue::String(
+            "TJS1:{\"rc\":false,\"value\":\"bad\",\"updates\":[{\"name\":\"first\",\"value\":\"nope\"}],\"alerts\":[\"rejected\"]}"
+                .to_string(),
+        ))
+    });
+    let result = editing
+        .run_field_action_with_provider("second", "validate", &mut provider)
+        .unwrap();
+    assert!(!result.accepted);
+    let fields = editing.collected_form_fields();
+    assert_eq!(
+        fields
+            .iter()
+            .find(|field| field.name == "first")
+            .and_then(|field| field.value.as_deref()),
+        Some("alpha")
+    );
+    assert_eq!(
+        fields
+            .iter()
+            .find(|field| field.name == "second")
+            .and_then(|field| field.value.as_deref()),
+        Some("beta")
+    );
+}
+
+#[test]
+fn format_action_does_not_overwrite_the_stored_value() {
+    let bytes = action_form_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::Format);
+        Ok(js::JsValue::String(
+            "TJS1:{\"rc\":true,\"value\":\"[beta]\",\"updates\":[],\"alerts\":[]}".to_string(),
+        ))
+    });
+    let result = editing
+        .run_field_action_with_provider("second", "format", &mut provider)
+        .unwrap();
+    assert_eq!(result.value_string().as_deref(), Some("[beta]"));
+    let fields = editing.collected_form_fields();
+    assert_eq!(
+        fields
+            .iter()
+            .find(|field| field.name == "second")
+            .and_then(|field| field.value.as_deref()),
+        Some("beta")
+    );
+}
+
+#[test]
+fn explicit_assignment_overrides_pending_validate_value_on_save() {
+    let bytes = action_form_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|_request: &js::JsRequest<'_>| {
+        Ok(js::JsValue::String(
+            "TJS1:{\"rc\":true,\"value\":\"beta!\",\"updates\":[],\"alerts\":[]}".to_string(),
+        ))
+    });
+    editing
+        .run_field_action_with_provider("second", "validate", &mut provider)
+        .unwrap();
+    let saved = editing
+        .save_with_values_impl(
+            &[FieldValue {
+                name: "second".to_string(),
+                value: "manual".to_string(),
+            }],
+            false,
+            false,
+        )
+        .unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let fields = torcular_content::document_form_fields(&reloaded.document);
+    assert_eq!(
+        fields
+            .iter()
+            .find(|field| field.name == "second")
+            .and_then(|field| field.value.as_deref()),
+        Some("manual")
+    );
+}
+
+#[cfg(feature = "xfa")]
+fn xfa_script_pdf(template: &str) -> Vec<u8> {
+    let mut document = LopdfDocument::new();
+    let pages_id = document.new_object_id();
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => Object::Reference(pages_id),
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => Object::Reference(content_id),
+        "Resources" => dictionary! {},
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let template_stream =
+        document.add_object(Stream::new(dictionary! {}, template.as_bytes().to_vec()));
+    let acroform_id = document.add_object(dictionary! {
+        "Fields" => Vec::<Object>::new(),
+        "XFA" => Object::Array(vec![
+            Object::string_literal(b"template".to_vec()),
+            Object::Reference(template_stream),
+        ]),
+    });
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+        "NeedsRendering" => true,
+        "AcroForm" => Object::Reference(acroform_id),
+    });
+    document.trailer.set("Root", catalog_id);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[cfg(all(feature = "xfa", feature = "js-qjs"))]
+#[test]
+fn xfa_load_scripts_execute_in_quickjs_and_render_updated_values() {
+    const TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="0" y="0" w="400pt" h="400pt"/>
+            <medium short="400pt" long="400pt"/>
+          </pageArea>
+        </pageSet>
+        <subform name="body" x="0" y="0" w="400pt" h="400pt">
+          <field name="A" x="10pt" y="10pt" w="200pt" h="20pt">
+            <ui><textEdit/></ui>
+            <font typeface="Helvetica"/>
+            <value><text>old</text></value>
+            <event activity="initialize">
+              <script contentType="application/x-javascript">A.rawValue = "new";</script>
+            </event>
+          </field>
+          <field name="B" x="10pt" y="40pt" w="200pt" h="20pt">
+            <ui><textEdit/></ui>
+            <font typeface="Helvetica"/>
+            <value><text>2</text></value>
+          </field>
+          <field name="C" x="10pt" y="70pt" w="200pt" h="20pt">
+            <ui><textEdit/></ui>
+            <font typeface="Helvetica"/>
+            <value><text>old C</text></value>
+            <calculate>
+              <script contentType="application/x-javascript">C.rawValue = xfa.form.form1.body.A.rawValue + B.rawValue;</script>
+            </calculate>
+          </field>
+          <field name="D" x="10pt" y="100pt" w="200pt" h="20pt">
+            <ui><textEdit/></ui>
+            <font typeface="Helvetica"/>
+            <value><text>old D</text></value>
+            <calculate>
+              <script contentType="application/x-javascript">A.rawValue + "!";</script>
+            </calculate>
+          </field>
+        </subform>
+      </subform>
+    </template>"#;
+    let bytes = xfa_script_pdf(TEMPLATE);
+    let mut document = TorcularDocument::open(&bytes).unwrap();
+    let mut provider = js::qjs::QjsProvider::new().unwrap();
+    let outcome = document
+        .run_xfa_load_scripts_with_provider(&mut provider)
+        .unwrap();
+    assert_eq!(outcome.value_for("A"), Some("new"));
+    assert_eq!(outcome.value_for("C"), Some("new2"));
+    assert_eq!(outcome.value_for("D"), Some("new!"));
+    assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+    assert!(outcome
+        .executed
+        .iter()
+        .all(|run| run.activity == "initialize" || run.activity == "calculate"));
+
+    let page_info = document.page_info(1).unwrap().clone();
+    let render = torcular_content::xfa_page::layout_xfa_page_with_updates(
+        &document.document,
+        page_info.object_id,
+        1,
+        &page_info.page_box,
+        &FontSearch::bundled(),
+        true,
+        &outcome.updates,
+    )
+    .expect("layout")
+    .expect("xfa page");
+    let texts: String = render
+        .layout
+        .text_items()
+        .iter()
+        .map(|item| item.text.clone())
+        .collect();
+    assert!(texts.contains("new2"), "{texts}");
+    assert!(texts.contains("new!"), "{texts}");
+    assert!(!texts.contains("old C"), "{texts}");
+}

@@ -735,7 +735,13 @@ impl TorcularDocument {
                 .ok()
         });
         let document = lazy_document.as_ref().unwrap_or(&self.document);
-        document_form_fields(document)
+        let mut fields = document_form_fields(document);
+        for field in &mut fields {
+            if let Some(value) = self.pending_form_values.get(&field.name) {
+                field.value = Some(value.clone());
+            }
+        }
+        fields
     }
 
     /// Runs `edit` with the full source `PdfFile` a writer needs, rejecting
@@ -780,8 +786,19 @@ impl TorcularDocument {
         flatten: bool,
         incremental: bool,
     ) -> Result<Vec<u8>, String> {
+        let explicit: HashSet<&str> = values.iter().map(|value| value.name.as_str()).collect();
+        let mut merged: Vec<FieldValue> = self
+            .pending_form_values
+            .iter()
+            .filter(|(name, _)| !explicit.contains(name.as_str()))
+            .map(|(name, value)| FieldValue {
+                name: name.clone(),
+                value: value.clone(),
+            })
+            .collect();
+        merged.extend(values.iter().cloned());
         self.with_editable_source(|source| {
-            write_with_filled_form(source, values, flatten, incremental)
+            write_with_filled_form(source, &merged, flatten, incremental)
                 .map_err(|error| error.to_string())
         })
     }

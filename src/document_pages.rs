@@ -105,6 +105,7 @@ impl TorcularDocument {
             js_provider: None,
             #[cfg(feature = "js-qjs")]
             qjs: None,
+            pending_form_values: std::collections::BTreeMap::new(),
         })
     }
 
@@ -204,7 +205,10 @@ impl TorcularDocument {
     /// engine when the `js-qjs` feature is enabled).
     ///
     /// Returns the produced field value for `calculate`/`format`, and the
-    /// `event.rc` decision as a boolean for `validate`/`keystroke`.
+    /// `event.rc` decision as a boolean for `validate`/`keystroke`.  An
+    /// accepted `validate` rewritten value (and any field-object writes) is
+    /// also kept in the handle's pending form state, so `form_fields()`,
+    /// `export_xfdf()` and `save_with_form_values()` see it.
     pub fn run_field_action(&mut self, field_name: &str, action: &str) -> Result<JsValue, JsValue> {
         let result = self
             .run_field_action_impl(field_name, action, None)
@@ -214,6 +218,29 @@ impl TorcularDocument {
         } else {
             Ok(JsValue::from_bool(result.accepted))
         }
+    }
+
+    /// Runs one field action and returns the full result as
+    /// `{accepted, rc, value, updates: [{name, value}], alerts}`.
+    pub fn run_field_action_result(
+        &mut self,
+        field_name: &str,
+        action: &str,
+    ) -> Result<JsValue, JsValue> {
+        let result = self
+            .run_field_action_impl(field_name, action, None)
+            .map_err(js_error)?;
+        Ok(action_result_to_js(&result))
+    }
+
+    /// Validates a field and returns `{accepted, rc, value, updates, alerts}`.
+    /// When accepted, `value` is the rewritten value that was also queued for
+    /// the next save.
+    pub fn run_field_validate(&mut self, field_name: &str) -> Result<JsValue, JsValue> {
+        let result = self
+            .run_field_action_impl(field_name, "validate", None)
+            .map_err(js_error)?;
+        Ok(action_result_to_js(&result))
     }
 
     /// Runs a keystroke action with the edit the user is making.  Returns
@@ -296,12 +323,12 @@ impl TorcularDocument {
         Ok(object)
     }
 
-    pub(crate) fn run_field_action_impl(
-        &mut self,
+    fn field_action_context(
+        &self,
         field_name: &str,
         action: &str,
         keystroke: Option<(&str, i64, i64)>,
-    ) -> Result<js::ActionResult, String> {
+    ) -> Result<(js::ActionKind, js::FieldEvent, String, Vec<js::FieldEntry>), String> {
         let kind = match action {
             "calculate" => js::ActionKind::Calculate,
             "format" => js::ActionKind::Format,
@@ -324,8 +351,10 @@ impl TorcularDocument {
             js::ActionKind::Format => field.actions.format.as_deref(),
             js::ActionKind::Validate => field.actions.validate.as_deref(),
             js::ActionKind::Keystroke => field.actions.keystroke.as_deref(),
+            js::ActionKind::Xfa => None,
         }
-        .ok_or_else(|| format!("field {field_name:?} has no {} action", kind.as_str()))?;
+        .ok_or_else(|| format!("field {field_name:?} has no {} action", kind.as_str()))?
+        .to_string();
 
         let mut event = js::FieldEvent::new(
             field.name.clone(),
@@ -337,6 +366,7 @@ impl TorcularDocument {
         )
         .with_target(field.name.clone())
         .with_page(field.page.map(|page| page.saturating_sub(1)));
+        event.field_type = field_type_name(field).to_string();
         if let Some((change, start, end)) = keystroke {
             event = event.with_change(change).with_selection(start, end);
         }
@@ -351,12 +381,49 @@ impl TorcularDocument {
                         .map(js::JsValue::String)
                         .unwrap_or_else(|| js::JsValue::String(String::new())),
                 )
+                .with_kind(field_kind(candidate))
                 .with_page(candidate.page.map(|page| page.saturating_sub(1)))
+                .with_read_only(candidate.read_only)
+                .with_required(candidate.required)
             })
             .collect::<Vec<_>>();
+        Ok((kind, event, script, entries))
+    }
 
-        if let Some(host) = self.js_provider.as_mut() {
-            js::run_action(host, kind, &event, script, &entries).map_err(|error| error.to_string())
+    fn record_action_result(
+        &mut self,
+        kind: js::ActionKind,
+        field_name: &str,
+        result: &js::ActionResult,
+    ) {
+        if kind == js::ActionKind::Validate && !result.accepted {
+            return;
+        }
+        for update in &result.updates {
+            let value = update.value.as_field_string().unwrap_or_default();
+            self.pending_form_values.insert(update.name.clone(), value);
+        }
+        let commits_value = matches!(kind, js::ActionKind::Calculate)
+            || (kind == js::ActionKind::Validate && result.accepted);
+        if commits_value {
+            if let Some(value) = result.value_string() {
+                self.pending_form_values
+                    .insert(field_name.to_string(), value);
+            }
+        }
+    }
+
+    pub(crate) fn run_field_action_impl(
+        &mut self,
+        field_name: &str,
+        action: &str,
+        keystroke: Option<(&str, i64, i64)>,
+    ) -> Result<js::ActionResult, String> {
+        let (kind, event, script, entries) =
+            self.field_action_context(field_name, action, keystroke)?;
+        let result = if let Some(host) = self.js_provider.as_mut() {
+            js::run_action(host, kind, &event, &script, &entries)
+                .map_err(|error| error.to_string())?
         } else {
             #[cfg(feature = "js-qjs")]
             {
@@ -365,13 +432,86 @@ impl TorcularDocument {
                         Some(js::qjs::QjsProvider::new().map_err(|error| error.to_string())?);
                 }
                 let provider = self.qjs.as_mut().expect("initialised above");
-                js::run_action(provider, kind, &event, script, &entries)
-                    .map_err(|error| error.to_string())
+                js::run_action(provider, kind, &event, &script, &entries)
+                    .map_err(|error| error.to_string())?
             }
             #[cfg(not(feature = "js-qjs"))]
             {
-                Err(js::JsError::Unavailable.to_string())
+                return Err(js::JsError::Unavailable.to_string());
             }
-        }
+        };
+        self.record_action_result(kind, field_name, &result);
+        Ok(result)
     }
+
+    #[cfg(test)]
+    pub(crate) fn run_field_action_with_provider(
+        &mut self,
+        field_name: &str,
+        action: &str,
+        provider: &mut dyn js::JsProvider,
+    ) -> Result<js::ActionResult, String> {
+        let (kind, event, script, entries) = self.field_action_context(field_name, action, None)?;
+        let result = js::run_action(provider, kind, &event, &script, &entries)
+            .map_err(|error| error.to_string())?;
+        self.record_action_result(kind, field_name, &result);
+        Ok(result)
+    }
+}
+
+fn field_type_name(field: &FormField) -> &'static str {
+    match field.field_type {
+        torcular_content::FieldType::Text => "text",
+        torcular_content::FieldType::Button => "button",
+        torcular_content::FieldType::Choice if field.choice_is_combo => "combobox",
+        torcular_content::FieldType::Choice => "listbox",
+        torcular_content::FieldType::Signature => "signature",
+        torcular_content::FieldType::Unknown => "unknown",
+    }
+}
+
+fn field_kind(field: &FormField) -> js::FieldKind {
+    match field.field_type {
+        torcular_content::FieldType::Text => js::FieldKind::Text,
+        torcular_content::FieldType::Button if field.is_push_button() => js::FieldKind::PushButton,
+        torcular_content::FieldType::Button => js::FieldKind::Button,
+        torcular_content::FieldType::Choice if field.choice_is_combo => js::FieldKind::ComboBox,
+        torcular_content::FieldType::Choice => js::FieldKind::ListBox,
+        torcular_content::FieldType::Signature => js::FieldKind::Signature,
+        torcular_content::FieldType::Unknown => js::FieldKind::Unknown,
+    }
+}
+
+fn action_result_to_js(result: &js::ActionResult) -> JsValue {
+    let object = js_sys::Object::new();
+    set_property(&object, "accepted", &JsValue::from_bool(result.accepted));
+    set_property(&object, "rc", &JsValue::from_bool(result.accepted));
+    set_property(
+        &object,
+        "value",
+        &result
+            .value_string()
+            .map_or(JsValue::NULL, |value| JsValue::from_str(&value)),
+    );
+    let updates = js_sys::Array::new();
+    for update in &result.updates {
+        let item = js_sys::Object::new();
+        set_property(&item, "name", &JsValue::from_str(&update.name));
+        set_property(
+            &item,
+            "value",
+            &update
+                .value
+                .as_field_string()
+                .map_or(JsValue::NULL, |value| JsValue::from_str(&value)),
+        );
+        updates.push(&item);
+    }
+    set_property(&object, "updates", &updates);
+    let alerts = js_sys::Array::new();
+    for alert in &result.alerts {
+        alerts.push(&JsValue::from_str(alert));
+    }
+    set_property(&object, "alerts", &alerts);
+    object.into()
 }
