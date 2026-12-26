@@ -1292,6 +1292,18 @@ fn form_field_entry(
     if let Some(name) = submit_name {
         entry = entry.with_submit_name(name);
     }
+    let line_width = mutation
+        .and_then(|mutation| mutation.line_width)
+        .or(field.border_width);
+    if let Some(width) = line_width {
+        entry = entry.with_line_width(width);
+    }
+    let border_style = mutation
+        .and_then(|mutation| mutation.border_style.as_deref())
+        .or(field.border_style.as_deref());
+    if let Some(style) = border_style {
+        entry = entry.with_border_style(style);
+    }
     let annotation_flags = mutation
         .and_then(|mutation| mutation.annotation_flags)
         .or_else(|| crate::js_context::field_annotation_flags(document, field));
@@ -1480,6 +1492,10 @@ fn field_mutations_to_js(mutations: &[js::FieldMutation]) -> js_sys::Array {
                 &JsValue::from_f64(f64::from(flags)),
             );
         }
+        if let Some(line_width) = mutation.line_width {
+            set_property(&item, "line_width", &JsValue::from_f64(f64::from(line_width)));
+        }
+        set_optional_string(&item, "border_style", mutation.border_style.as_deref());
         if let Some(max_len) = mutation.max_len {
             set_property(&item, "max_len", &JsValue::from_f64(max_len as f64));
         }

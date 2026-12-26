@@ -283,6 +283,10 @@ interface FormField {
   userName?: string | null;
   /** Submission mapping name (`/TM`), when present. */
   submitName?: string | null;
+  /** Border width from `/BS /W` or `/Border[2]`, when explicit. */
+  lineWidth?: number | null;
+  /** Canonical border style from `/BS /S`. */
+  borderStyle?: string | null;
   widgets: WidgetInfo[];
 }
 
