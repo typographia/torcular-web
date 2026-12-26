@@ -108,6 +108,7 @@ impl TorcularDocument {
             pending_form_values: std::collections::BTreeMap::new(),
             pending_form_mutations: std::collections::BTreeMap::new(),
             pending_ocg_states: std::collections::BTreeMap::new(),
+            pending_document_info: std::collections::BTreeMap::new(),
         })
     }
 
@@ -776,6 +777,9 @@ impl TorcularDocument {
             self.pending_ocg_states
                 .insert(mutation.name.clone(), mutation.state);
         }
+        for (key, value) in &result.info_edits {
+            self.pending_document_info.insert(key.clone(), value.clone());
+        }
     }
 
     fn run_js_action(
@@ -859,7 +863,7 @@ impl TorcularDocument {
                     .map(|lazy| lazy.reader.borrow().buffer.len() as f64)
             })
             .unwrap_or(0.0);
-        js::DocumentMeta {
+        let mut meta = js::DocumentMeta {
             title: metadata.title.unwrap_or_default(),
             author: metadata.author.unwrap_or_default(),
             subject: metadata.subject.unwrap_or_default(),
@@ -874,7 +878,8 @@ impl TorcularDocument {
             path: String::new(),
             dirty: !self.pending_form_values.is_empty()
                 || !self.pending_form_mutations.is_empty()
-                || !self.pending_ocg_states.is_empty(),
+                || !self.pending_ocg_states.is_empty()
+                || !self.pending_document_info.is_empty(),
             page_labels: torcular_content::document_page_labels(document)
                 .into_iter()
                 .map(|label| label.label)
@@ -894,7 +899,21 @@ impl TorcularDocument {
                 .iter()
                 .map(|info| page_rect_top_bottom(&info.page_box.crop))
                 .collect(),
+        };
+        for (key, value) in &self.pending_document_info {
+            match key.as_str() {
+                "title" => meta.title = value.clone(),
+                "author" => meta.author = value.clone(),
+                "subject" => meta.subject = value.clone(),
+                "keywords" => meta.keywords = value.clone(),
+                "creator" => meta.creator = value.clone(),
+                "producer" => meta.producer = value.clone(),
+                "creationDate" => meta.creation_date = value.clone(),
+                "modDate" => meta.modification_date = value.clone(),
+                _ => {}
+            }
         }
+        meta
     }
 
     fn action_document_meta(&self) -> js::DocumentMeta {

@@ -972,12 +972,19 @@ impl TorcularDocument {
                 state: *state,
             })
             .collect();
+        let info_pairs: Vec<(String, String)> = self
+            .pending_document_info
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let info_edits = crate::convert::info_edits_from_pairs(&info_pairs);
         self.with_editable_source(|source| {
-            write_with_document_state(
+            write_with_document_state_and_info(
                 source,
                 &merged,
                 &mutations,
                 &ocg_states,
+                &info_edits,
                 flatten,
                 incremental,
             )

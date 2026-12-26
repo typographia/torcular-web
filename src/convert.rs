@@ -119,8 +119,10 @@ pub(crate) fn info_edits_from_pairs(pairs: &[(String, String)]) -> InfoEdits {
             "keywords" => edits.keywords = Some(value.clone()),
             "creator" => edits.creator = Some(value.clone()),
             "producer" => edits.producer = Some(value.clone()),
-            "creationDate" => edits.creation_date = Some(value.clone()),
-            "modDate" | "modificationDate" => edits.modification_date = Some(value.clone()),
+            "creationDate" | "creation_date" => edits.creation_date = Some(value.clone()),
+            "modDate" | "modificationDate" | "modification_date" => {
+                edits.modification_date = Some(value.clone());
+            }
             _ => {}
         }
     }
