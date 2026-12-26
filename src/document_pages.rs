@@ -879,6 +879,11 @@ impl TorcularDocument {
                 .into_iter()
                 .map(|label| label.label)
                 .collect(),
+            page_rotations: self
+                .pages
+                .iter()
+                .map(|info| info.page_box.rotate.rem_euclid(360))
+                .collect(),
         }
     }
 
