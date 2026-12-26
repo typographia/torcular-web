@@ -109,6 +109,7 @@ impl TorcularDocument {
             pending_form_mutations: std::collections::BTreeMap::new(),
             pending_ocg_states: std::collections::BTreeMap::new(),
             pending_document_info: std::collections::BTreeMap::new(),
+            pending_page_boxes: Vec::new(),
         })
     }
 
@@ -780,6 +781,8 @@ impl TorcularDocument {
         for (key, value) in &result.info_edits {
             self.pending_document_info.insert(key.clone(), value.clone());
         }
+        self.pending_page_boxes
+            .extend(result.page_box_edits.iter().cloned());
     }
 
     fn run_js_action(
@@ -879,7 +882,8 @@ impl TorcularDocument {
             dirty: !self.pending_form_values.is_empty()
                 || !self.pending_form_mutations.is_empty()
                 || !self.pending_ocg_states.is_empty()
-                || !self.pending_document_info.is_empty(),
+                || !self.pending_document_info.is_empty()
+                || !self.pending_page_boxes.is_empty(),
             page_labels: torcular_content::document_page_labels(document)
                 .into_iter()
                 .map(|label| label.label)
@@ -911,6 +915,25 @@ impl TorcularDocument {
                 "creationDate" => meta.creation_date = value.clone(),
                 "modDate" => meta.modification_date = value.clone(),
                 _ => {}
+            }
+        }
+        for edit in &self.pending_page_boxes {
+            let target = match edit.box_name.as_str() {
+                "Media" | "MediaBox" => &mut meta.page_media_boxes,
+                "Crop" | "CropBox" => &mut meta.page_crop_boxes,
+                _ => continue,
+            };
+            let Some(last) = target.len().checked_sub(1) else {
+                continue;
+            };
+            let start = edit.start as usize;
+            let end = (edit.end as usize).min(last);
+            if start > end || start > last {
+                continue;
+            }
+            let box_top = [edit.rect[0], edit.rect[3], edit.rect[2], edit.rect[1]];
+            for entry in &mut target[start..=end] {
+                *entry = box_top;
             }
         }
         meta

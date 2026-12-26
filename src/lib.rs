@@ -104,6 +104,8 @@ pub struct TorcularDocument {
     pub(crate) pending_ocg_states: std::collections::BTreeMap<String, bool>,
     /// Document `/Info` edits queued by JavaScript `doc.info` setters.
     pub(crate) pending_document_info: std::collections::BTreeMap<String, String>,
+    /// Page box edits queued by JavaScript `doc.setPageBoxes`.
+    pub(crate) pending_page_boxes: Vec<js::PageBoxEdit>,
 }
 
 /// Annotation data in display space, before JS marshalling.
