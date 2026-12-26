@@ -1,7 +1,7 @@
 {
   "name": "torcular-web",
   "version": "0.1.0",
-  "description": "Torcular PDF Engine — typed TypeScript SDK over the wasm-bindgen bindings",
+  "description": "Torcular PDF Engine \u2014 typed TypeScript SDK over the wasm-bindgen bindings",
   "types": "torcular.d.ts",
   "files": [
     "torcular.d.ts",
@@ -9,7 +9,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/coreseekdev/torcular"
+    "url": "git+https://github.com/coreseekdev/torcular.git"
   },
   "license": "MIT OR Apache-2.0"
 }
