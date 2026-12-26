@@ -884,6 +884,16 @@ impl TorcularDocument {
                 .iter()
                 .map(|info| info.page_box.rotate.rem_euclid(360))
                 .collect(),
+            page_media_boxes: self
+                .pages
+                .iter()
+                .map(|info| page_rect_top_bottom(&info.page_box.media))
+                .collect(),
+            page_crop_boxes: self
+                .pages
+                .iter()
+                .map(|info| page_rect_top_bottom(&info.page_box.crop))
+                .collect(),
         }
     }
 
@@ -1347,6 +1357,15 @@ fn form_field_entry(
         }
     }
     entry
+}
+
+fn page_rect_top_bottom(rect: &torcular_layout::Rect) -> [f64; 4] {
+    [
+        rect.left as f64 / 1_000_000.0,
+        rect.top as f64 / 1_000_000.0,
+        rect.right as f64 / 1_000_000.0,
+        rect.bottom as f64 / 1_000_000.0,
+    ]
 }
 
 fn field_type_name(field: &FormField) -> &'static str {
