@@ -1280,6 +1280,18 @@ fn form_field_entry(
             rect.top as f64 / 1_000_000.0,
         ]);
     }
+    let user_name = mutation
+        .and_then(|mutation| mutation.user_name.as_deref())
+        .or(field.user_name.as_deref());
+    if let Some(name) = user_name {
+        entry = entry.with_user_name(name);
+    }
+    let submit_name = mutation
+        .and_then(|mutation| mutation.submit_name.as_deref())
+        .or(field.submit_name.as_deref());
+    if let Some(name) = submit_name {
+        entry = entry.with_submit_name(name);
+    }
     let annotation_flags = mutation
         .and_then(|mutation| mutation.annotation_flags)
         .or_else(|| crate::js_context::field_annotation_flags(document, field));

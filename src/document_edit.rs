@@ -282,6 +282,12 @@ fn apply_field_mutation_to_form_field(field: &mut FormField, mutation: &js::Fiel
             widget.annotation_flags = Some(flags);
         }
     }
+    if let Some(name) = &mutation.user_name {
+        field.user_name = if name.is_empty() { None } else { Some(name.clone()) };
+    }
+    if let Some(name) = &mutation.submit_name {
+        field.submit_name = if name.is_empty() { None } else { Some(name.clone()) };
+    }
     if let Some(max_len) = mutation.max_len {
         field.max_len = if max_len == 0 { None } else { Some(max_len) };
     }
