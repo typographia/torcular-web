@@ -3126,6 +3126,8 @@ fn pending_annotation_edits_overlay_and_save_through_set_props() {
         flags: Some(4),
         author: Some("Tester".to_string()),
         name: Some("renamed".to_string()),
+        subject: Some("Subject".to_string()),
+        opacity: Some(0.5),
         border_width: Some(2.0),
         border_style: Some("dashed".to_string()),
     });
@@ -3134,6 +3136,8 @@ fn pending_annotation_edits_overlay_and_save_through_set_props() {
     assert_eq!(visible[0].color, Some([1.0, 0.0, 0.0]));
     assert_eq!(visible[0].flags, 4);
     assert_eq!(visible[0].author.as_deref(), Some("Tester"));
+    assert_eq!(visible[0].subject.as_deref(), Some("Subject"));
+    assert_eq!(visible[0].opacity, Some(0.5));
     assert_eq!(visible[0].name.as_deref(), Some("renamed"));
     assert_eq!(visible[0].border_width, Some(2.0));
     assert_eq!(visible[0].border_style.as_deref(), Some("dashed"));
@@ -3148,6 +3152,8 @@ fn pending_annotation_edits_overlay_and_save_through_set_props() {
     assert_eq!(annotation.color, Some([1.0, 0.0, 0.0]));
     assert_eq!(annotation.flags, 4);
     assert_eq!(annotation.author.as_deref(), Some("Tester"));
+    assert_eq!(annotation.subject.as_deref(), Some("Subject"));
+    assert_eq!(annotation.opacity, Some(0.5));
     assert_eq!(annotation.name.as_deref(), Some("renamed"));
     assert_eq!(annotation.border_width, Some(2.0));
     assert_eq!(annotation.border_style.as_deref(), Some("dashed"));

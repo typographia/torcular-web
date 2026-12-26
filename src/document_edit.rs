@@ -1141,6 +1141,8 @@ impl TorcularDocument {
                         contents: edit.contents.clone(),
                         author: edit.author.clone(),
                         name: edit.name.clone(),
+                        subject: edit.subject.clone(),
+                        opacity: edit.opacity,
                         border_width: edit.border_width,
                         border_style: edit.border_style.clone(),
                         colour: edit.color.map(|color| {
@@ -1499,6 +1501,7 @@ impl TorcularDocument {
                 contents: request.contents.clone(),
                 author: None,
                 name: None,
+                subject: None,
                 rect: user_rect,
                 strokes: user_strokes,
                 regenerate_appearance: request.regenerate_appearance

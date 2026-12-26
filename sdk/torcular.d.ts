@@ -182,7 +182,9 @@ export interface Annotation {
   quadPoints: number[] | null;
   contents: string | null;
   author: string | null;
+  subject: string | null;
   name: string | null;
+  opacity: number | null;
   flags: number;
   hasAppearance: boolean;
   color: string | null;

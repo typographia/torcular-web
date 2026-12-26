@@ -411,7 +411,15 @@ impl TorcularDocument {
             set_property(&object, "subtype", &JsValue::from_str(&annotation.subtype));
             set_optional_string(&object, "contents", annotation.contents.as_deref());
             set_optional_string(&object, "author", annotation.author.as_deref());
+            set_optional_string(&object, "subject", annotation.subject.as_deref());
             set_optional_string(&object, "name", annotation.name.as_deref());
+            set_property(
+                &object,
+                "opacity",
+                &annotation
+                    .opacity
+                    .map_or(JsValue::NULL, |opacity| JsValue::from_f64(f64::from(opacity))),
+            );
             set_optional_string(&object, "uri", annotation.uri.as_deref());
             set_optional_string(
                 &object,
@@ -503,7 +511,9 @@ impl TorcularDocument {
             let mut user_rect = annotation.rect;
             let mut contents = annotation.contents;
             let mut author = annotation.author;
+            let mut subject = annotation.subject;
             let mut name = annotation.name;
+            let mut opacity = annotation.opacity;
             let mut color = annotation.color;
             let mut flags = annotation.flags;
             let mut border_width = annotation.border_width;
@@ -521,6 +531,12 @@ impl TorcularDocument {
                     }
                     if let Some(next) = &edit.name {
                         name = Some(next.clone());
+                    }
+                    if let Some(next) = &edit.subject {
+                        subject = Some(next.clone());
+                    }
+                    if let Some(next) = edit.opacity {
+                        opacity = Some(next);
                     }
                     if let Some(next) = edit.color {
                         color = Some([next[0] as f32, next[1] as f32, next[2] as f32]);
@@ -559,7 +575,9 @@ impl TorcularDocument {
                 quad_points,
                 contents,
                 author,
+                subject,
                 name,
+                opacity,
                 uri: annotation.uri,
                 border_width,
                 border_style,
