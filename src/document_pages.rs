@@ -1505,6 +1505,16 @@ fn form_field_entry(
             .collect();
         entry = entry.with_widgets(widgets);
     }
+    for (trigger, script) in [
+        ("Keystroke", field.actions.keystroke.as_deref()),
+        ("Format", field.actions.format.as_deref()),
+        ("Validate", field.actions.validate.as_deref()),
+        ("Calculate", field.actions.calculate.as_deref()),
+    ] {
+        if let Some(script) = script {
+            entry = entry.with_action(trigger, script);
+        }
+    }
     if let Some(default_value) = &field.default_value {
         entry = entry.with_default_value(js::JsValue::String(default_value.clone()));
     }
