@@ -428,6 +428,28 @@ impl TorcularDocument {
                 "hasAppearance",
                 &JsValue::from_bool(annotation.has_appearance),
             );
+            set_property(
+                &object,
+                "borderWidth",
+                &annotation
+                    .border_width
+                    .map_or(JsValue::NULL, |width| JsValue::from_f64(f64::from(width))),
+            );
+            set_optional_string(&object, "borderStyle", annotation.border_style.as_deref());
+            let dash = js_sys::Array::new();
+            for entry in &annotation.border_dash {
+                dash.push(&JsValue::from_f64(f64::from(*entry)));
+            }
+            set_property(&object, "borderDash", &dash);
+            match annotation.border_radii {
+                Some([horizontal, vertical]) => {
+                    let radii = js_sys::Array::new();
+                    radii.push(&JsValue::from_f64(f64::from(horizontal)));
+                    radii.push(&JsValue::from_f64(f64::from(vertical)));
+                    set_property(&object, "borderRadii", &radii);
+                }
+                None => set_property(&object, "borderRadii", &JsValue::NULL),
+            }
             match annotation.color {
                 Some([r, g, b]) => {
                     let color = js_sys::Array::new();
@@ -494,6 +516,10 @@ impl TorcularDocument {
                 author: annotation.author,
                 name: annotation.name,
                 uri: annotation.uri,
+                border_width: annotation.border_width,
+                border_style: annotation.border_style,
+                border_dash: annotation.border_dash,
+                border_radii: annotation.border_radii,
                 modification_date: annotation.modification_date,
                 flags: annotation.flags,
                 has_appearance: annotation.has_appearance,

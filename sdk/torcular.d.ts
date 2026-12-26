@@ -187,6 +187,14 @@ export interface Annotation {
   hasAppearance: boolean;
   color: string | null;
   uri: string | null;
+  /** Explicit `/BS /W` or `/Border[2]` border width in points. */
+  borderWidth: number | null;
+  /** Canonical `/BS /S` border style (`solid`, `dashed`, `beveled`, `inset`, `underline`). */
+  borderStyle: string | null;
+  /** Dash pattern from `/BS /D` or `/Border[3]`, in points. */
+  borderDash: number[];
+  /** Horizontal/vertical corner radii from `/Border[0]` and `/Border[1]`. */
+  borderRadii: [number, number] | null;
   modificationDate: string | null;
 }
 

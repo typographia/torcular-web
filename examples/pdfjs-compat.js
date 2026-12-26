@@ -279,14 +279,26 @@ const FIELD_TYPE_BY_NAME = {
   Sig: 'Sig',
 };
 
-function defaultBorderStyle(subtype) {
+function defaultBorderStyle(source) {
+  const defaultWidth =
+    source.subtype === 'Link' || source.subtype === 'Widget' ? 0 : 1;
+  const styleMap = { solid: 0, dashed: 1, beveled: 2, inset: 3, underline: 4 };
+  const style = Object.prototype.hasOwnProperty.call(styleMap, source.borderStyle)
+    ? styleMap[source.borderStyle]
+    : 0;
+  let dashArray = Array.isArray(source.borderDash) && source.borderDash.length > 0
+    ? source.borderDash.slice()
+    : null;
+  if (dashArray === null && style === 1) {
+    dashArray = [3];
+  }
   return {
-    width: subtype === 'Link' || subtype === 'Widget' ? 0 : 1,
-    rawWidth: 1,
-    style: 1,
-    dashArray: [3],
-    horizontalCornerRadius: 0,
-    verticalCornerRadius: 0,
+    width: source.borderWidth ?? defaultWidth,
+    rawWidth: source.borderWidth ?? 1,
+    style,
+    dashArray,
+    horizontalCornerRadius: Array.isArray(source.borderRadii) ? source.borderRadii[0] : 0,
+    verticalCornerRadius: Array.isArray(source.borderRadii) ? source.borderRadii[1] : 0,
   };
 }
 
@@ -734,7 +746,7 @@ export class PDFPageProxy {
           rect,
           annotationFlags: source.flags,
           flags: source.flags,
-          borderStyle: defaultBorderStyle(source.subtype),
+          borderStyle: defaultBorderStyle(source),
           color,
           backgroundColor: null,
           borderColor:

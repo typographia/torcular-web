@@ -1418,6 +1418,8 @@ fn annotation_helpers_add_highlight_ink_and_free_text_in_display_space() {
     assert!((rect.1 - 60.0).abs() < 1e-3, "{rect:?}");
     assert!((rect.2 - 100.0).abs() < 1e-3, "{rect:?}");
     assert!((rect.3 - 60.0).abs() < 1e-3, "{rect:?}");
+    assert_eq!(ink.border_width, Some(2.0));
+    assert_eq!(ink.border_style.as_deref(), Some("solid"));
 
     let saved = editing
         .add_free_text_impl(1, [72.0, 80.0, 200.0, 40.0], "hello", 12.0, false)
