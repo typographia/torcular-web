@@ -3111,6 +3111,37 @@ fn add_field_mutation_synthesizes_pending_field_and_saves() {
 }
 
 #[test]
+fn pending_annotation_edits_overlay_and_save_through_set_props() {
+    let bytes = include_bytes!("../tests/fixtures/annotation_highlight.pdf").to_vec();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let original = torcular_content::document_annotations(&editing.document);
+    let annotation = original.first().expect("highlight annotation");
+    let id = annotation.id.expect("indirect annotation");
+    editing.pending_annotation_edits.push(js::AnnotationEdit {
+        page: annotation.page.saturating_sub(1),
+        id: Some(id),
+        rect: None,
+        contents: Some("Updated note".to_string()),
+        color: Some([1.0, 0.0, 0.0]),
+        flags: Some(4),
+    });
+    let visible = editing.annotations_impl(None);
+    assert_eq!(visible[0].contents.as_deref(), Some("Updated note"));
+    assert_eq!(visible[0].color, Some([1.0, 0.0, 0.0]));
+    assert_eq!(visible[0].flags, 4);
+    let saved = editing.save_with_values_impl(&[], false, false).unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let annotation = reloaded
+        .annotations_impl(None)
+        .into_iter()
+        .find(|candidate| candidate.id == Some(id))
+        .expect("saved annotation");
+    assert_eq!(annotation.contents.as_deref(), Some("Updated note"));
+    assert_eq!(annotation.color, Some([1.0, 0.0, 0.0]));
+    assert_eq!(annotation.flags, 4);
+}
+
+#[test]
 fn script_context_includes_annotations_for_get_annots() {
     let bytes = include_bytes!("../tests/fixtures/annotation_highlight.pdf").to_vec();
     let document = TorcularDocument::open(&bytes).unwrap();

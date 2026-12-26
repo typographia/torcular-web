@@ -500,7 +500,36 @@ impl TorcularDocument {
             let Some(info) = self.pages.iter().find(|info| info.index == annotation.page) else {
                 continue;
             };
-            let rect = annotation.rect.map(|rect| display_rect(info, rect));
+            let mut user_rect = annotation.rect;
+            let mut contents = annotation.contents;
+            let mut color = annotation.color;
+            let mut flags = annotation.flags;
+            if annotation.id.is_some() {
+                for edit in &self.pending_annotation_edits {
+                    if edit.id != annotation.id {
+                        continue;
+                    }
+                    if let Some(next) = &edit.contents {
+                        contents = Some(next.clone());
+                    }
+                    if let Some(next) = edit.color {
+                        color = Some([next[0] as f32, next[1] as f32, next[2] as f32]);
+                    }
+                    if let Some(next) = edit.flags {
+                        flags = next;
+                    }
+                    if let Some(next) = edit.rect {
+                        let to_micro = |value: f64| (value * 1_000_000.0).round() as i64;
+                        user_rect = Some(torcular_layout::Rect {
+                            left: to_micro(next[0]),
+                            bottom: to_micro(next[1]),
+                            right: to_micro(next[2]),
+                            top: to_micro(next[3]),
+                        });
+                    }
+                }
+            }
+            let rect = user_rect.map(|rect| display_rect(info, rect));
             let quad_points = annotation
                 .quad_points
                 .iter()
@@ -512,7 +541,7 @@ impl TorcularDocument {
                 subtype: annotation.subtype,
                 rect,
                 quad_points,
-                contents: annotation.contents,
+                contents,
                 author: annotation.author,
                 name: annotation.name,
                 uri: annotation.uri,
@@ -521,9 +550,9 @@ impl TorcularDocument {
                 border_dash: annotation.border_dash,
                 border_radii: annotation.border_radii,
                 modification_date: annotation.modification_date,
-                flags: annotation.flags,
+                flags,
                 has_appearance: annotation.has_appearance,
-                color: annotation.color,
+                color,
             });
         }
         out

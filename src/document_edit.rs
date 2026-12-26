@@ -1086,7 +1086,8 @@ impl TorcularDocument {
         let info_edits = crate::convert::info_edits_from_pairs(&info_pairs);
         let page_boxes = self.pending_page_boxes.clone();
         let page_edits = self.pending_page_edits.clone();
-        self.with_editable_source(|source| {
+        let annotation_edits = self.pending_annotation_edits.clone();
+        let bytes = self.with_editable_source(|source| {
             write_with_document_state_and_info(
                 source,
                 &merged,
@@ -1099,7 +1100,61 @@ impl TorcularDocument {
                 incremental,
             )
             .map_err(|error| error.to_string())
+        })?;
+        if annotation_edits.is_empty() {
+            return Ok(bytes);
+        }
+        let input = torcular_syntax::PdfFile::from_bytes(bytes);
+        torcular_write::annotation::write_with_edit(&input, incremental, |document| {
+            for edit in &annotation_edits {
+                let Some(id) = edit.id else {
+                    continue;
+                };
+                let subtype = document
+                    .get_dictionary(id)
+                    .ok()
+                    .and_then(|dict| dict.get_deref(b"Subtype", document).ok())
+                    .and_then(|value| value.as_name().ok())
+                    .map(|name| String::from_utf8_lossy(name).into_owned())
+                    .unwrap_or_default();
+                if subtype == "Widget" {
+                    continue;
+                }
+                let regenerate_appearance = matches!(
+                    subtype.as_str(),
+                    "Highlight"
+                        | "Underline"
+                        | "StrikeOut"
+                        | "Squiggly"
+                        | "Square"
+                        | "Circle"
+                        | "Ink"
+                        | "Caret"
+                        | "Stamp"
+                        | "Text"
+                        | "FreeText"
+                );
+                torcular_write::annot_model::update_annotation(
+                    document,
+                    id,
+                    torcular_write::annot_model::AnnotEdit {
+                        contents: edit.contents.clone(),
+                        colour: edit.color.map(|color| {
+                            [color[0] as f32, color[1] as f32, color[2] as f32]
+                        }),
+                        flags: edit.flags,
+                        rect: edit.rect.map(|rect| {
+                            [rect[0] as f32, rect[1] as f32, rect[2] as f32, rect[3] as f32]
+                        }),
+                        regenerate_appearance,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|error| format!("annotation edit {id:?}: {error}"))?;
+            }
+            Ok(())
         })
+        .map_err(|error| error.to_string())
     }
 
     /// Shared "edit the document and save" path for annotation authoring: the

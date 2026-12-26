@@ -335,6 +335,7 @@ impl TorcularDocument {
                 .into_iter()
                 .map(|annotation| js::AnnotInfo {
                     page: annotation.page.saturating_sub(1),
+                    id: annotation.id,
                     subtype: annotation.subtype,
                     rect: annotation.rect.map(|rect| {
                         [

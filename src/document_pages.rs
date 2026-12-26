@@ -111,6 +111,7 @@ impl TorcularDocument {
             pending_document_info: std::collections::BTreeMap::new(),
             pending_page_boxes: Vec::new(),
             pending_page_edits: Vec::new(),
+            pending_annotation_edits: Vec::new(),
         })
     }
 
@@ -790,6 +791,8 @@ impl TorcularDocument {
             .extend(result.page_box_edits.iter().cloned());
         self.pending_page_edits
             .extend(result.page_edits.iter().cloned());
+        self.pending_annotation_edits
+            .extend(result.annotation_edits.iter().cloned());
     }
 
     fn run_js_action(
@@ -891,7 +894,8 @@ impl TorcularDocument {
                 || !self.pending_ocg_states.is_empty()
                 || !self.pending_document_info.is_empty()
                 || !self.pending_page_boxes.is_empty()
-                || !self.pending_page_edits.is_empty(),
+                || !self.pending_page_edits.is_empty()
+                || !self.pending_annotation_edits.is_empty(),
             page_labels: torcular_content::document_page_labels(document)
                 .into_iter()
                 .map(|label| label.label)

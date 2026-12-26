@@ -327,6 +327,7 @@ impl TorcularDocument {
             pending_document_info: std::collections::BTreeMap::new(),
             pending_page_boxes: Vec::new(),
             pending_page_edits: Vec::new(),
+            pending_annotation_edits: Vec::new(),
         })
     }
 }
