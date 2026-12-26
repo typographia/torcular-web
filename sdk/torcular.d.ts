@@ -271,6 +271,10 @@ interface FormField {
   actions: Record<string, string[]> | null;
   /** User-space points rectangle (`left/bottom/right/top`). */
   rect: Rect | null;
+  /** Alternate user-facing name (`/TU`), when present. */
+  userName?: string | null;
+  /** Submission mapping name (`/TM`), when present. */
+  submitName?: string | null;
   widgets: WidgetInfo[];
 }
 

@@ -532,7 +532,8 @@ impl TorcularDocument {
 
     /// AcroForm fields as plain objects: `{name, fieldType, value,
     /// defaultValue, options, optionLabels, selectedIndices, readOnly,
-    /// required, flags, maxLen, alignment, actions, rect}`.  `rect` is in
+    /// required, flags, maxLen, alignment, actions, rect, userName,
+    /// submitName}`.  `rect` is in
     /// PDF user-space points (`left/bottom/right/top`); a viewer maps it to
     /// display space for the widget's page.  See `save_with_form_values`,
     /// `export_xfdf` and `import_xfdf` for writing values back.
@@ -566,6 +567,19 @@ impl TorcularDocument {
             set_property(&object, "readOnly", &JsValue::from_bool(field.read_only));
             set_property(&object, "required", &JsValue::from_bool(field.required));
             set_property(&object, "flags", &JsValue::from_f64(f64::from(field.flags)));
+            let pending = self.pending_form_mutations.get(&field.name);
+            let user_name = pending.and_then(|mutation| mutation.user_name.as_deref());
+            let submit_name = pending.and_then(|mutation| mutation.submit_name.as_deref());
+            set_optional_string(
+                &object,
+                "userName",
+                user_name.or(field.user_name.as_deref()),
+            );
+            set_optional_string(
+                &object,
+                "submitName",
+                submit_name.or(field.submit_name.as_deref()),
+            );
             set_property(
                 &object,
                 "maxLen",
