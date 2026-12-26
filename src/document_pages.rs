@@ -106,6 +106,7 @@ impl TorcularDocument {
             #[cfg(feature = "js-qjs")]
             qjs: None,
             pending_form_values: std::collections::BTreeMap::new(),
+            pending_form_mutations: std::collections::BTreeMap::new(),
         })
     }
 
@@ -356,7 +357,7 @@ impl TorcularDocument {
 
     fn calculation_plan(&self) -> (Vec<FormField>, Vec<String>, js::DocumentMeta, u32) {
         self.with_action_document(|document| {
-            let fields = document_form_fields(document);
+            let fields = self.apply_pending_form_fields(document);
             let info = torcular_content::forms::document_form_info(document);
             let mut order = Vec::new();
             for id in &info.calculation_order {
@@ -438,10 +439,15 @@ impl TorcularDocument {
         selection_changed: bool,
         provider: &mut dyn js::JsProvider,
     ) -> Result<Vec<FieldCalculation>, String> {
-        let (fields, order, meta, page_count) = self.calculation_plan();
+        let (initial_fields, order, meta, page_count) = self.calculation_plan();
         let mut outcomes = Vec::new();
         for name in order {
-            let Some(field) = fields.iter().find(|field| field.name == name).cloned() else {
+            let fields_now = if outcomes.is_empty() {
+                initial_fields.clone()
+            } else {
+                self.current_form_fields()
+            };
+            let Some(field) = fields_now.iter().find(|field| field.name == name).cloned() else {
                 continue;
             };
             let is_text = field.field_type == torcular_content::FieldType::Text;
@@ -457,12 +463,13 @@ impl TorcularDocument {
                 continue;
             };
             let saved_pending = self.pending_form_values.get(&field.name).cloned();
+            let saved_mutation = self.pending_form_mutations.get(&field.name).cloned();
             let base_value = saved_pending
                 .clone()
                 .or_else(|| field.value.clone())
                 .unwrap_or_default();
             let event = self.field_calculation_event(&field, &base_value, page_count, &meta);
-            let entries = field_entries(&fields, &self.pending_form_values);
+            let entries = field_entries(&fields_now, &self.pending_form_values);
             let calculated = js::run_action(
                 provider,
                 js::ActionKind::Calculate,
@@ -498,7 +505,8 @@ impl TorcularDocument {
             if let Some(validate_script) = field.actions.validate.clone() {
                 let validate_event =
                     self.field_calculation_event(&field, &value, page_count, &meta);
-                let validate_entries = field_entries(&fields, &self.pending_form_values);
+                let validation_fields = self.current_form_fields();
+                let validate_entries = field_entries(&validation_fields, &self.pending_form_values);
                 let validation = js::run_action(
                     provider,
                     js::ActionKind::Validate,
@@ -517,6 +525,15 @@ impl TorcularDocument {
                         }
                         None => {
                             self.pending_form_values.remove(&field.name);
+                        }
+                    }
+                    match &saved_mutation {
+                        Some(previous) => {
+                            self.pending_form_mutations
+                                .insert(field.name.clone(), previous.clone());
+                        }
+                        None => {
+                            self.pending_form_mutations.remove(&field.name);
                         }
                     }
                     outcomes.push(FieldCalculation {
@@ -540,7 +557,8 @@ impl TorcularDocument {
             let mut formatted = None;
             if let Some(format_script) = field.actions.format.clone() {
                 let format_event = self.field_calculation_event(&field, &value, page_count, &meta);
-                let format_entries = field_entries(&fields, &self.pending_form_values);
+                let format_fields = self.current_form_fields();
+                let format_entries = field_entries(&format_fields, &self.pending_form_values);
                 let format = js::run_action(
                     provider,
                     js::ActionKind::Format,
@@ -651,7 +669,7 @@ impl TorcularDocument {
                 .ok()
         });
         let form_document = lazy_form.as_ref().unwrap_or(&self.document);
-        let fields = document_form_fields(form_document);
+        let fields = self.apply_pending_form_fields(form_document);
         let field = fields
             .iter()
             .find(|field| field.name == field_name)
@@ -706,9 +724,11 @@ impl TorcularDocument {
         {
             return;
         }
+        let mut updated_names = Vec::new();
         for update in &result.updates {
             let value = update.value.as_field_string().unwrap_or_default();
             self.pending_form_values.insert(update.name.clone(), value);
+            updated_names.push(update.name.clone());
         }
         let commits_value = matches!(kind, js::ActionKind::Calculate)
             || (kind == js::ActionKind::Validate && result.accepted);
@@ -716,6 +736,25 @@ impl TorcularDocument {
             if let Some(value) = result.value_string() {
                 self.pending_form_values
                     .insert(field_name.to_string(), value);
+                updated_names.push(field_name.to_string());
+            }
+        }
+        for mutation in &result.mutations {
+            if let Some(existing) = self.pending_form_mutations.get_mut(&mutation.name) {
+                existing.merge(mutation);
+            } else {
+                self.pending_form_mutations
+                    .insert(mutation.name.clone(), mutation.clone());
+            }
+            if !updated_names.iter().any(|name| name == &mutation.name) {
+                if let Some(derived) = self.derived_value_for_mutation(mutation) {
+                    if derived.is_empty() {
+                        self.pending_form_values.remove(&mutation.name);
+                    } else {
+                        self.pending_form_values
+                            .insert(mutation.name.clone(), derived);
+                    }
+                }
             }
         }
     }
@@ -814,7 +853,7 @@ impl TorcularDocument {
             file_size,
             url: String::new(),
             path: String::new(),
-            dirty: !self.pending_form_values.is_empty(),
+            dirty: !self.pending_form_values.is_empty() || !self.pending_form_mutations.is_empty(),
         }
     }
 
@@ -824,7 +863,7 @@ impl TorcularDocument {
 
     fn action_entries(&self) -> Vec<js::FieldEntry> {
         self.with_action_document(|document| {
-            let fields = document_form_fields(document);
+            let fields = self.apply_pending_form_fields(document);
             field_entries(&fields, &self.pending_form_values)
         })
     }
@@ -1239,6 +1278,134 @@ fn field_kind(field: &FormField) -> js::FieldKind {
     }
 }
 
+fn js_string_array(values: &[String]) -> js_sys::Array {
+    let array = js_sys::Array::new();
+    for value in values {
+        array.push(&JsValue::from_str(value));
+    }
+    array
+}
+
+fn js_color_array(values: &[f64]) -> js_sys::Array {
+    let array = js_sys::Array::new();
+    for value in values {
+        array.push(&JsValue::from_f64(*value));
+    }
+    array
+}
+
+fn js_mutation_faces(faces: &[js::FaceText]) -> js_sys::Array {
+    let array = js_sys::Array::new();
+    for face in faces {
+        let item = js_sys::Object::new();
+        set_property(&item, "face", &JsValue::from_f64(f64::from(face.face)));
+        set_property(&item, "value", &JsValue::from_str(&face.value));
+        array.push(&item);
+    }
+    array
+}
+
+fn field_mutations_to_js(mutations: &[js::FieldMutation]) -> js_sys::Array {
+    let array = js_sys::Array::new();
+    for mutation in mutations {
+        let item = js_sys::Object::new();
+        set_property(&item, "name", &JsValue::from_str(&mutation.name));
+        if let Some(flags) = mutation.flags {
+            set_property(&item, "flags", &JsValue::from_f64(f64::from(flags)));
+        }
+        if let Some(max_len) = mutation.max_len {
+            set_property(&item, "max_len", &JsValue::from_f64(max_len as f64));
+        }
+        if let Some(alignment) = mutation.alignment {
+            set_property(&item, "alignment", &JsValue::from_f64(alignment as f64));
+        }
+        set_optional_string(&item, "default_value", mutation.default_value.as_deref());
+        set_optional_string(
+            &item,
+            "default_appearance",
+            mutation.default_appearance.as_deref(),
+        );
+        set_optional_string(&item, "text_font", mutation.text_font.as_deref());
+        if let Some(size) = mutation.text_size {
+            set_property(&item, "text_size", &JsValue::from_f64(size));
+        }
+        if let Some(color) = &mutation.text_color {
+            set_property(&item, "text_color", &js_color_array(color));
+        }
+        if let Some(color) = &mutation.fill_color {
+            set_property(&item, "fill_color", &js_color_array(color));
+        }
+        if let Some(color) = &mutation.stroke_color {
+            set_property(&item, "stroke_color", &js_color_array(color));
+        }
+        if let Some(color) = &mutation.border_color {
+            set_property(&item, "border_color", &js_color_array(color));
+        }
+        if let Some(rich_value) = &mutation.rich_value {
+            set_property(&item, "rich_value", &js_string_array(rich_value));
+        }
+        if mutation.clear_rich_text {
+            set_property(&item, "clear_rich_text", &JsValue::from_bool(true));
+        }
+        if let Some(items) = &mutation.items {
+            let list = js_sys::Array::new();
+            for choice in items {
+                let entry = js_sys::Object::new();
+                set_property(&entry, "export", &JsValue::from_str(&choice.export));
+                set_property(&entry, "display", &JsValue::from_str(&choice.display));
+                list.push(&entry);
+            }
+            set_property(&item, "items", &list);
+        }
+        if let Some(indices) = &mutation.selected_indices {
+            let list = js_sys::Array::new();
+            for index in indices {
+                list.push(&JsValue::from_f64(*index as f64));
+            }
+            set_property(&item, "selected_indices", &list);
+        }
+        if let Some(exports) = &mutation.export_values {
+            set_property(&item, "export_values", &js_string_array(exports));
+        }
+        if !mutation.captions.is_empty() {
+            set_property(&item, "captions", &js_mutation_faces(&mutation.captions));
+        }
+        if !mutation.icons.is_empty() {
+            set_property(&item, "icons", &js_mutation_faces(&mutation.icons));
+        }
+        if !mutation.widgets.is_empty() {
+            let widgets = js_sys::Array::new();
+            for widget in &mutation.widgets {
+                let entry = js_sys::Object::new();
+                set_property(&entry, "index", &JsValue::from_f64(widget.index as f64));
+                set_optional_string(&entry, "caption", widget.caption.as_deref());
+                if let Some(face) = widget.caption_face {
+                    set_property(&entry, "caption_face", &JsValue::from_f64(f64::from(face)));
+                }
+                set_optional_string(&entry, "icon", widget.icon.as_deref());
+                if let Some(face) = widget.icon_face {
+                    set_property(&entry, "icon_face", &JsValue::from_f64(f64::from(face)));
+                }
+                if let Some(color) = &widget.color {
+                    set_property(&entry, "color", &js_color_array(color));
+                }
+                if let Some(background) = &widget.background {
+                    set_property(&entry, "background", &js_color_array(background));
+                }
+                if let Some(border) = &widget.border_color {
+                    set_property(&entry, "border_color", &js_color_array(border));
+                }
+                set_optional_string(&entry, "current_state", widget.current_state.as_deref());
+                set_optional_string(&entry, "export_value", widget.export_value.as_deref());
+                widgets.push(&entry);
+            }
+            set_property(&item, "widgets", &widgets);
+        }
+        array.push(&item);
+    }
+    array
+}
+
 fn action_result_to_js(result: &js::ActionResult) -> JsValue {
     let object = js_sys::Object::new();
     set_property(&object, "accepted", &JsValue::from_bool(result.accepted));
@@ -1297,6 +1464,11 @@ fn action_result_to_js(result: &js::ActionResult) -> JsValue {
         &object,
         "calculateNow",
         &JsValue::from_bool(result.calculate_now),
+    );
+    set_property(
+        &object,
+        "mutations",
+        &field_mutations_to_js(&result.mutations),
     );
     object.into()
 }

@@ -38,7 +38,8 @@ use torcular_write::annotation::{
     create_ink_annotation, create_text_stamp_annotation, update_free_text_annotation_with_style,
     CaretAnnotation, FreeTextAnnotation, HighlightAnnotation, InkAnnotation, TextStampAnnotation,
 };
-use torcular_write::formfill::{write_with_filled_form, FieldValue};
+use torcular_write::form_mutate::write_with_form_state;
+use torcular_write::formfill::FieldValue;
 use torcular_write::metadata::InfoEdits;
 use torcular_write::redact::{RedactionPlan, RedactionRegion, RedactionReport};
 use torcular_write::sign::{sign as sign_document, SignOptions, SigningKey};
@@ -96,6 +97,9 @@ pub struct TorcularDocument {
     /// XFDF export and `save_with_form_values` merge them so a validated
     /// rewrite survives to the next save.
     pub(crate) pending_form_values: std::collections::BTreeMap<String, String>,
+    /// Field/widget property mutations queued by JavaScript actions but not
+    /// yet written to disk.
+    pub(crate) pending_form_mutations: std::collections::BTreeMap<String, js::FieldMutation>,
 }
 
 /// Annotation data in display space, before JS marshalling.

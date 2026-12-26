@@ -2720,7 +2720,7 @@ fn js_actions_pdf() -> Vec<u8> {
     let rich_keystroke = action(&mut document, "event.value = \"k:\" + event.change;");
     let print_action = action(
         &mut document,
-        "var check = this.getField(\"check\"); check.value = \"Yes\"; var rich = this.getField(\"rich\"); rich.richText = false; rich.richValue = [\"<b>dp</b>\"]; this.getField(\"first\").value = \"printed\"; app.launchURL(\"https://example.test/print\"); doc.calculateNow();",
+        "var check = this.getField(\"check\"); check.value = \"Yes\"; check.buttonSetCaption(\"Press\", 0); var checkWidget = check.getWidget(0); checkWidget.caption = \"Go\"; checkWidget.background = [\"G\", 0.75]; var rich = this.getField(\"rich\"); rich.richText = false; rich.richValue = [\"<b>dp</b>\"]; rich.charLimit = 15; rich.alignment = 2; var choice = this.getField(\"choice\"); choice.setItems([[\"Ex\", \"x\"], [\"Why\", \"y\"]]); choice.currentValueIndices = 1; this.getField(\"first\").value = \"printed\"; app.launchURL(\"https://example.test/print\"); doc.calculateNow();",
     );
 
     let first = document.add_object(dictionary! {
@@ -3532,21 +3532,54 @@ fn quickjs_web_actions_execute_effects_widgets_rich_text_and_surface_errors() {
     };
     assert_eq!(value_of("check"), "Yes");
     assert_eq!(value_of("first"), "printed");
-    assert_eq!(value_of("rich"), "plain");
+    assert_eq!(value_of("rich"), "dp");
+    assert_eq!(value_of("choice"), "y");
+    let rich = fields.iter().find(|field| field.name == "rich").unwrap();
+    assert_eq!(rich.rich_text.as_deref(), Some("<b>dp</b>"));
+    assert_eq!(rich.max_len, Some(15));
+    assert_eq!(rich.alignment, Some(2));
+    let choice = fields.iter().find(|field| field.name == "choice").unwrap();
+    assert_eq!(choice.options, ["x", "y"]);
+    assert_eq!(choice.option_labels, ["Ex", "Why"]);
+    assert_eq!(choice.selected_indices, vec![1]);
 
     let result = editing
         .run_field_action_with_provider("rich", "validate", &mut provider)
         .unwrap();
     assert!(result.accepted);
-    assert_eq!(result.value_string().as_deref(), Some("plain!"));
+    assert_eq!(result.value_string().as_deref(), Some("dp!"));
     assert_eq!(
         editing
             .collected_form_fields()
             .iter()
             .find(|field| field.name == "rich")
             .and_then(|field| field.value.as_deref()),
-        Some("plain!")
+        Some("dp!")
     );
+
+    let saved = editing.save_with_values_impl(&[], false, true).unwrap();
+    assert!(saved.starts_with(&bytes));
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let fields = torcular_content::document_form_fields(&reloaded.document);
+    let rich = fields.iter().find(|field| field.name == "rich").unwrap();
+    assert_eq!(rich.value.as_deref(), Some("dp!"));
+    assert_eq!(rich.rich_text.as_deref(), Some("<b>dp</b>"));
+    assert_eq!(rich.max_len, Some(15));
+    assert_eq!(rich.alignment, Some(2));
+    assert_eq!(rich.flags & (1 << 25), 0);
+    let choice = fields.iter().find(|field| field.name == "choice").unwrap();
+    assert_eq!(choice.options, ["x", "y"]);
+    assert_eq!(choice.option_labels, ["Ex", "Why"]);
+    assert_eq!(choice.selected_indices, vec![1]);
+    assert_eq!(choice.value.as_deref(), Some("y"));
+    let check = fields.iter().find(|field| field.name == "check").unwrap();
+    assert_eq!(check.value.as_deref(), Some("Yes"));
+    let check_id = check.object_id.unwrap();
+    let check_dict = reloaded.document.get_dictionary(check_id).unwrap();
+    let mk = check_dict.get(b"MK").unwrap().as_dict().unwrap();
+    assert_eq!(mk.get(b"CA").unwrap().as_str().unwrap(), b"Go".as_slice());
+    let background = mk.get(b"BG").unwrap().as_array().unwrap();
+    assert_eq!(background[0].as_float().unwrap(), 0.75);
 
     let looping = single_validate_form_pdf("while (true) {}");
     let mut slow = TorcularDocument::open_for_editing(&looping).unwrap();
@@ -3566,6 +3599,215 @@ fn quickjs_web_actions_execute_effects_widgets_rich_text_and_surface_errors() {
         .run_field_action_with_provider("slow", "validate", &mut provider)
         .unwrap_err();
     assert!(error.contains("boom"), "{error}");
+}
+
+#[test]
+fn action_property_mutations_queue_apply_to_xfdf_and_save() {
+    let bytes = js_actions_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::Validate);
+        Ok(js::JsValue::String(
+            r#"TJS1:{"rc":true,"value":"new","updates":[],"alerts":[],"mutations":[
+                {"name":"rich","rich_value":["<b>new</b>"]},
+                {"name":"choice","items":[{"export":"x","display":"Ex"},{"export":"y","display":"Why"}],"selected_indices":[1]},
+                {"name":"check","export_values":["On"],"flags":0,"captions":[{"face":0,"value":"Press"}],"widgets":[{"index":0,"caption":"Go","color":[1,0,0],"background":[0.9,0.9,0.9]}]}
+            ]}"#
+            .to_string(),
+        ))
+    });
+    let result = editing
+        .run_field_action_with_provider("rich", "validate", &mut provider)
+        .unwrap();
+    assert!(result.accepted);
+    let fields = editing.collected_form_fields();
+    let rich = fields.iter().find(|field| field.name == "rich").unwrap();
+    assert_eq!(rich.value.as_deref(), Some("new"));
+    assert_eq!(rich.rich_text.as_deref(), Some("<b>new</b>"));
+    let choice = fields.iter().find(|field| field.name == "choice").unwrap();
+    assert_eq!(choice.options, ["x", "y"]);
+    assert_eq!(choice.option_labels, ["Ex", "Why"]);
+    assert_eq!(choice.selected_indices, vec![1]);
+    assert_eq!(choice.value.as_deref(), Some("y"));
+    let check = fields.iter().find(|field| field.name == "check").unwrap();
+    assert_eq!(check.options, ["On"]);
+    let xml = editing.export_xfdf().unwrap();
+    assert!(xml.contains("<value>new</value>"), "{xml}");
+    assert!(xml.contains("<value>y</value>"), "{xml}");
+
+    let saved = editing.save_with_values_impl(&[], false, true).unwrap();
+    assert!(saved.starts_with(&bytes));
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let fields = torcular_content::document_form_fields(&reloaded.document);
+    let rich = fields.iter().find(|field| field.name == "rich").unwrap();
+    assert_eq!(rich.value.as_deref(), Some("new"));
+    assert_eq!(rich.rich_text.as_deref(), Some("<b>new</b>"));
+    let choice = fields.iter().find(|field| field.name == "choice").unwrap();
+    assert_eq!(choice.options, ["x", "y"]);
+    assert_eq!(choice.option_labels, ["Ex", "Why"]);
+    assert_eq!(choice.selected_indices, vec![1]);
+    assert_eq!(choice.value.as_deref(), Some("y"));
+    let check = fields.iter().find(|field| field.name == "check").unwrap();
+    assert_eq!(check.options, ["On"]);
+    let check_id = check.object_id.unwrap();
+    let check_dict = reloaded.document.get_dictionary(check_id).unwrap();
+    let mk = check_dict.get(b"MK").unwrap().as_dict().unwrap();
+    assert_eq!(mk.get(b"CA").unwrap().as_str().unwrap(), b"Go".as_slice());
+    assert!(mk.get(b"C").is_ok());
+    assert!(mk.get(b"BG").is_ok());
+}
+
+#[test]
+fn rejected_validate_discards_property_mutations() {
+    let bytes = js_actions_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|_request: &js::JsRequest<'_>| {
+        Ok(js::JsValue::String(
+            r#"TJS1:{"rc":false,"value":"bad","updates":[{"name":"first","value":"nope"}],"alerts":["rejected"],"mutations":[
+                {"name":"rich","rich_value":["<b>bad</b>"],"flags":1},
+                {"name":"choice","items":[{"export":"z","display":"Zed"}],"selected_indices":[0]}
+            ]}"#
+            .to_string(),
+        ))
+    });
+    let result = editing
+        .run_field_action_with_provider("rich", "validate", &mut provider)
+        .unwrap();
+    assert!(!result.accepted);
+    assert!(editing.pending_form_values.is_empty());
+    assert!(editing.pending_form_mutations.is_empty());
+    let fields = editing.collected_form_fields();
+    let rich = fields.iter().find(|field| field.name == "rich").unwrap();
+    assert_eq!(rich.value.as_deref(), Some("plain"));
+    assert_eq!(rich.rich_text.as_deref(), Some("<p>plain</p>"));
+    assert_eq!(rich.flags & 1, 0);
+    let choice = fields.iter().find(|field| field.name == "choice").unwrap();
+    assert_eq!(choice.options, ["a", "b"]);
+    assert_eq!(choice.selected_indices, vec![1]);
+}
+
+#[test]
+fn page_action_property_mutations_queue_and_persist() {
+    let bytes = js_actions_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::PageOpen);
+        Ok(js::JsValue::String(
+            r#"TJS1:{"rc":true,"value":null,"updates":[],"alerts":[],"mutations":[
+                {"name":"choice","items":[{"export":"x","display":"Ex"},{"export":"y","display":"Why"}],"selected_indices":[0]}
+            ]}"#
+            .to_string(),
+        ))
+    });
+    editing
+        .run_page_action_with_provider(1, "PageOpen", &mut provider)
+        .unwrap();
+    let fields = editing.collected_form_fields();
+    let choice = fields.iter().find(|field| field.name == "choice").unwrap();
+    assert_eq!(choice.options, ["x", "y"]);
+    assert_eq!(choice.option_labels, ["Ex", "Why"]);
+    assert_eq!(choice.selected_indices, vec![0]);
+    assert_eq!(choice.value.as_deref(), Some("x"));
+    assert!(editing.export_xfdf().unwrap().contains("<value>x</value>"));
+
+    let saved = editing.save_with_values_impl(&[], false, false).unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let fields = torcular_content::document_form_fields(&reloaded.document);
+    let choice = fields.iter().find(|field| field.name == "choice").unwrap();
+    assert_eq!(choice.options, ["x", "y"]);
+    assert_eq!(choice.option_labels, ["Ex", "Why"]);
+    assert_eq!(choice.selected_indices, vec![0]);
+    assert_eq!(choice.value.as_deref(), Some("x"));
+}
+
+#[test]
+fn multi_select_choice_mutation_persists_multiple_values() {
+    let bytes = js_actions_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|_request: &js::JsRequest<'_>| {
+        Ok(js::JsValue::String(
+            r#"TJS1:{"rc":true,"value":null,"updates":[],"alerts":[],"mutations":[
+                {"name":"choice","flags":2097152,"items":[{"export":"x","display":"Ex"},{"export":"y","display":"Why"},{"export":"z","display":"Zed"}],"selected_indices":[0,2]}
+            ]}"#
+            .to_string(),
+        ))
+    });
+    editing
+        .run_document_action_with_provider("DidPrint", &mut provider)
+        .unwrap();
+    let fields = editing.collected_form_fields();
+    let choice = fields.iter().find(|field| field.name == "choice").unwrap();
+    assert!(choice.choice_is_multi);
+    assert_eq!(choice.selected_indices, vec![0, 2]);
+    assert_eq!(choice.value.as_deref(), Some("x, z"));
+    assert!(editing.export_xfdf().unwrap().contains("<value>x</value>"));
+    assert!(editing.export_xfdf().unwrap().contains("<value>z</value>"));
+
+    let saved = editing.save_with_values_impl(&[], false, false).unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let fields = torcular_content::document_form_fields(&reloaded.document);
+    let choice = fields.iter().find(|field| field.name == "choice").unwrap();
+    assert!(choice.choice_is_multi);
+    assert_eq!(choice.selected_indices, vec![0, 2]);
+    assert_eq!(choice.value.as_deref(), Some("x, z"));
+}
+
+#[test]
+fn rejected_validate_rolls_back_target_field_mutations_in_calculation_chain() {
+    let bytes = calculation_chain_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        let envelope = |value: &str, mutations: &str| {
+            Ok(js::JsValue::String(format!(
+                "TJS1:{{\"rc\":true,\"value\":\"{value}\",\"updates\":[],\"alerts\":[],\"mutations\":[{mutations}]}}"
+            )))
+        };
+        match (request.action, request.field_name) {
+            (js::ActionKind::Calculate, "sum") => envelope("6", r#"{"name":"sum","max_len":12}"#),
+            (js::ActionKind::Calculate, "double") => envelope(
+                "12",
+                r#"{"name":"double","rich_value":["<b>x</b>"]}"#,
+            ),
+            (js::ActionKind::Validate, "double") => envelope("12.0", ""),
+            (js::ActionKind::Format, "double") => envelope("[12.0]", ""),
+            (js::ActionKind::Calculate, "reject") => envelope(
+                "bad",
+                r#"{"name":"reject","rich_value":["<b>bad</b>"],"flags":1}"#,
+            ),
+            (js::ActionKind::Validate, "reject") => Ok(js::JsValue::String(
+                r#"TJS1:{"rc":false,"value":"bad","updates":[],"alerts":[],"mutations":[{"name":"reject","max_len":99}]}"#
+                    .to_string(),
+            )),
+            other => panic!("unexpected action {other:?}"),
+        }
+    });
+    let outcomes = editing
+        .run_calculation_chain_with_provider("", false, &mut provider)
+        .unwrap();
+    assert_eq!(outcomes.len(), 3);
+    assert!(!outcomes[2].accepted);
+    assert!(!editing.pending_form_mutations.contains_key("reject"));
+    let fields = editing.collected_form_fields();
+    let sum = fields.iter().find(|field| field.name == "sum").unwrap();
+    assert_eq!(sum.max_len, Some(12));
+    let double = fields.iter().find(|field| field.name == "double").unwrap();
+    assert_eq!(double.value.as_deref(), Some("12.0"));
+    assert_eq!(double.rich_text.as_deref(), Some("<b>x</b>"));
+    let reject = fields.iter().find(|field| field.name == "reject").unwrap();
+    assert_eq!(reject.value.as_deref(), Some("keep"));
+    assert_eq!(reject.rich_text, None);
+    assert_eq!(reject.flags & 1, 0);
+    assert_eq!(reject.max_len, None);
+
+    let saved = editing.save_with_values_impl(&[], false, false).unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let fields = torcular_content::document_form_fields(&reloaded.document);
+    let double = fields.iter().find(|field| field.name == "double").unwrap();
+    assert_eq!(double.value.as_deref(), Some("12.0"));
+    assert_eq!(double.rich_text.as_deref(), Some("<b>x</b>"));
+    let reject = fields.iter().find(|field| field.name == "reject").unwrap();
+    assert_eq!(reject.value.as_deref(), Some("keep"));
+    assert_eq!(reject.rich_text, None);
 }
 
 #[test]

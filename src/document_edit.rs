@@ -222,6 +222,93 @@ fn display_quad_to_user_rect(
     ])
 }
 
+fn apply_field_mutation_to_form_field(field: &mut FormField, mutation: &js::FieldMutation) {
+    if let Some(items) = &mutation.items {
+        field.options = items.iter().map(|item| item.export.clone()).collect();
+        field.option_labels = items.iter().map(|item| item.display.clone()).collect();
+    }
+    if let Some(exports) = &mutation.export_values {
+        match field.field_type {
+            torcular_content::FieldType::Button => {
+                field.options = exports.clone();
+                field.option_labels = exports.clone();
+            }
+            torcular_content::FieldType::Choice => {
+                let labels = if field.option_labels.len() == exports.len() {
+                    field.option_labels.clone()
+                } else {
+                    exports.clone()
+                };
+                field.options = exports.clone();
+                field.option_labels = labels;
+            }
+            _ => {}
+        }
+    }
+    if let Some(selected) = &mutation.selected_indices {
+        let option_count = field.options.len().max(field.option_labels.len());
+        field.selected_indices = selected
+            .iter()
+            .copied()
+            .filter(|index| *index < option_count)
+            .collect();
+        if field.field_type == torcular_content::FieldType::Choice {
+            if field.selected_indices.is_empty() {
+                field.value = None;
+            } else {
+                let values: Vec<String> = field
+                    .selected_indices
+                    .iter()
+                    .filter_map(|index| field.options.get(*index).cloned())
+                    .collect();
+                if !values.is_empty() {
+                    field.value = Some(values.join(", "));
+                }
+            }
+        }
+    }
+    if let Some(flags) = mutation.flags {
+        field.flags = flags;
+        field.read_only = flags & 1 != 0;
+        field.required = flags & 2 != 0;
+        if field.field_type == torcular_content::FieldType::Choice {
+            field.choice_is_combo = flags & (1 << 17) != 0;
+            field.choice_is_multi = flags & (1 << 21) != 0;
+        }
+    }
+    if let Some(max_len) = mutation.max_len {
+        field.max_len = if max_len == 0 { None } else { Some(max_len) };
+    }
+    if let Some(alignment) = mutation.alignment {
+        field.alignment = Some(alignment.clamp(0, 2));
+    }
+    if let Some(default_value) = &mutation.default_value {
+        field.default_value = Some(default_value.clone());
+    }
+    if mutation.rich_value.is_some() || mutation.clear_rich_text {
+        let markup = mutation.rich_markup().unwrap_or_default();
+        if markup.is_empty() {
+            field.rich_text = None;
+            if mutation.rich_value.is_some() {
+                field.value = None;
+            }
+        } else {
+            field.rich_text = Some(markup.clone());
+            field.value = Some(torcular_content::forms::rich_text_plain(&markup));
+        }
+    }
+    for widget_mutation in &mutation.widgets {
+        if let Some(widget) = field.widgets.get_mut(widget_mutation.index) {
+            if let Some(export) = &widget_mutation.export_value {
+                widget.on_state = Some(export.clone());
+            }
+            if let Some(state) = &widget_mutation.current_state {
+                widget.current_state = Some(state.clone());
+            }
+        }
+    }
+}
+
 #[wasm_bindgen]
 impl TorcularDocument {
     /// Writes the document with the given `{name, value}` assignments, new
@@ -735,13 +822,53 @@ impl TorcularDocument {
                 .ok()
         });
         let document = lazy_document.as_ref().unwrap_or(&self.document);
+        self.apply_pending_form_fields(document)
+    }
+
+    /// Applies queued field-widget property mutations and accepted values to
+    /// a parsed field list, in that order (an explicit value wins).
+    pub(crate) fn apply_pending_form_fields(&self, document: &Document) -> Vec<FormField> {
         let mut fields = document_form_fields(document);
         for field in &mut fields {
+            if let Some(mutation) = self.pending_form_mutations.get(&field.name) {
+                apply_field_mutation_to_form_field(field, mutation);
+            }
             if let Some(value) = self.pending_form_values.get(&field.name) {
                 field.value = Some(value.clone());
             }
         }
         fields
+    }
+
+    pub(crate) fn current_form_fields(&self) -> Vec<FormField> {
+        self.with_action_document(|document| self.apply_pending_form_fields(document))
+    }
+
+    /// The field value implied by a property mutation (rich markup or choice
+    /// selection), used to keep pending values and XFDF exports coherent.
+    pub(crate) fn derived_value_for_mutation(
+        &self,
+        mutation: &js::FieldMutation,
+    ) -> Option<String> {
+        if mutation.rich_value.is_some() || mutation.clear_rich_text {
+            let markup = mutation.rich_markup().unwrap_or_default();
+            return Some(torcular_content::forms::rich_text_plain(&markup));
+        }
+        let indices = mutation.selected_indices.as_ref()?;
+        let options: Vec<String> = if let Some(items) = &mutation.items {
+            items.iter().map(|item| item.export.clone()).collect()
+        } else {
+            self.current_form_fields()
+                .into_iter()
+                .find(|field| field.name == mutation.name)
+                .map(|field| field.options)
+                .unwrap_or_default()
+        };
+        let values: Vec<String> = indices
+            .iter()
+            .filter_map(|index| options.get(*index).cloned())
+            .collect();
+        Some(values.join(", "))
     }
 
     /// Runs `edit` with the full source `PdfFile` a writer needs, rejecting
@@ -797,8 +924,10 @@ impl TorcularDocument {
             })
             .collect();
         merged.extend(values.iter().cloned());
+        let mutations: Vec<js::FieldMutation> =
+            self.pending_form_mutations.values().cloned().collect();
         self.with_editable_source(|source| {
-            write_with_filled_form(source, &merged, flatten, incremental)
+            write_with_form_state(source, &merged, &mutations, flatten, incremental)
                 .map_err(|error| error.to_string())
         })
     }
