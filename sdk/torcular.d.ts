@@ -497,6 +497,34 @@ export interface FieldActionResult {
   rc: boolean;
 }
 
+/** Page `/AA /O` and `/AA /C` JavaScript sources. */
+export interface PageActionScripts {
+  open: string | null;
+  close: string | null;
+}
+
+/** Catalog `/OpenAction`, catalog `/AA` and page `/AA` JavaScript sources. */
+export interface DocumentActionScripts {
+  open: string | null;
+  events: Record<string, string>;
+  pages: Record<string, PageActionScripts>;
+}
+
+/** One field write produced by a JavaScript action. */
+export interface ActionFieldUpdate {
+  name: string;
+  value: string;
+}
+
+/** Full JavaScript action outcome (`runFieldActionResult` and friends). */
+export interface ActionRunResult {
+  accepted: boolean;
+  rc: boolean;
+  value: string | null;
+  updates: ActionFieldUpdate[];
+  alerts: string[];
+}
+
 // ---------------------------------------------------------------------------
 // Classes
 // ---------------------------------------------------------------------------
@@ -1014,12 +1042,44 @@ export class TorcularDocument {
   /** Returns the current edited document bytes without a new mutation. */
   current_bytes(): Uint8Array;
   /**
+   * JavaScript actions exposed by the catalog and pages as
+   * `{open, events, pages}`; merely listing actions never executes them.
+   */
+  documentActions(): DocumentActionScripts;
+  /** `actionScripts` alias for `documentActions`. */
+  action_scripts(): DocumentActionScripts;
+  /**
+   * Explicitly runs a catalog `/AA` document event (`WillClose`, `WillSave`,
+   * `DidSave`, `WillPrint`, `DidPrint`, `open`/`OpenAction` or raw keys).
+   */
+  runDocumentAction(event: string): ActionRunResult;
+  /** `runDocumentEvent` alias for `runDocumentAction`. */
+  run_document_event(event: string): ActionRunResult;
+  /** Explicitly runs a catalog `/OpenAction` JavaScript when present. */
+  runOpenAction(): ActionRunResult;
+  /** Explicitly runs a 1-based page `/AA` `open`/`PageOpen` or `close`/`PageClose` action. */
+  runPageAction(page: number, action: string): ActionRunResult;
+  /** Convenience wrapper for the page-open `/AA /O` action. */
+  run_page_open_action(page: number): ActionRunResult;
+  /** Convenience wrapper for the page-close `/AA /C` action. */
+  run_page_close_action(page: number): ActionRunResult;
+  /**
    * Runs one `/AA` action through the host provider (or the built-in
    * engine when the `js-qjs` feature is enabled).  Returns the produced
    * field value for `calculate`/`format` and the `event.rc` decision for
    * `validate`/`keystroke`.
    */
   run_field_action(field_name: string, action: string): FieldActionResult;
+  /**
+   * Runs one field action and returns the full `{accepted, rc, value,
+   * updates, alerts}` result, including field-object writes.
+   */
+  run_field_action_result(field_name: string, action: string): ActionRunResult;
+  /**
+   * Validates a field and returns the full result; accepted rewritten
+   * values and field updates are queued for the next save.
+   */
+  run_field_validate(field_name: string): ActionRunResult;
   /**
    * Runs a keystroke action with the edit the user is making.  Returns
    * whether the keystroke is accepted (`event.rc`).
@@ -1073,8 +1133,9 @@ export class TorcularPsVm {
     clearImages(): void;
     clearWatchpoints(): void;
     currentSpan(): any;
-    /**
-     * Registers glyph advances for a numeric font id.  `code_bytes` is an
+    /** Registers or replaces a sandboxed virtual file in the VM file table. */
+    defineFile(name: string, data: Uint8Array | number[], readable: boolean, writable: boolean): void;
+    /** Registers glyph advances for a numeric font id.  `code_bytes` is an
      * optional fixed source-code width (1 for simple fonts, 2 for CID/two-
      * byte fonts); omitting it keeps the historical 1-byte behaviour.
      */
@@ -1092,6 +1153,20 @@ export class TorcularPsVm {
      * Registers 8-bit packed image samples for a numeric image id.
      */
     defineImage(id: number, width: number, height: number, components: number, data: Uint8Array | number[]): void;
+    /** Exports the complete VM file table as standalone `PSFT` v1 bytes. */
+    exportFileTable(): Uint8Array;
+    /** Returns the current bytes of a sandboxed virtual file. */
+    fileContents(name: string): Uint8Array | undefined;
+    fileExists(name: string): boolean;
+    fileNames(): string[];
+    /** Imports and validates a standalone `PSFT` v1 file table. */
+    importFileTable(bytes: Uint8Array | number[]): void;
+    /** Reads a byte range from a sandboxed virtual file without a handle. */
+    readFileAt(name: string, offset: number, max_len: number): Uint8Array;
+    /** Removes a virtual file, returning whether it existed. */
+    removeFile(name: string): boolean;
+    /** Writes bytes into a writable sandboxed virtual file at an offset. */
+    writeFileAt(name: string, offset: number, data: Uint8Array | number[]): void;
     /**
      * Source-code shape and writing mode for a registered font:
      * `{id, codeBytes, vertical, textMap?}`.  `codeBytes` is 1 fixed
