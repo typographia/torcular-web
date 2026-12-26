@@ -3123,6 +3123,7 @@ fn pending_annotation_edits_overlay_and_save_through_set_props() {
         rect: None,
         contents: Some("Updated note".to_string()),
         color: Some([1.0, 0.0, 0.0]),
+        fill_color: Some([0.2, 0.4, 0.6]),
         flags: Some(4),
         author: Some("Tester".to_string()),
         name: Some("renamed".to_string()),
@@ -3134,6 +3135,7 @@ fn pending_annotation_edits_overlay_and_save_through_set_props() {
     let visible = editing.annotations_impl(None);
     assert_eq!(visible[0].contents.as_deref(), Some("Updated note"));
     assert_eq!(visible[0].color, Some([1.0, 0.0, 0.0]));
+    assert_eq!(visible[0].fill_color, Some([0.2, 0.4, 0.6]));
     assert_eq!(visible[0].flags, 4);
     assert_eq!(visible[0].author.as_deref(), Some("Tester"));
     assert_eq!(visible[0].subject.as_deref(), Some("Subject"));
@@ -3150,6 +3152,7 @@ fn pending_annotation_edits_overlay_and_save_through_set_props() {
         .expect("saved annotation");
     assert_eq!(annotation.contents.as_deref(), Some("Updated note"));
     assert_eq!(annotation.color, Some([1.0, 0.0, 0.0]));
+    assert_eq!(annotation.fill_color, Some([0.2, 0.4, 0.6]));
     assert_eq!(annotation.flags, 4);
     assert_eq!(annotation.author.as_deref(), Some("Tester"));
     assert_eq!(annotation.subject.as_deref(), Some("Subject"));

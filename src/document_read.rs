@@ -468,6 +468,16 @@ impl TorcularDocument {
                 }
                 None => set_property(&object, "color", &JsValue::NULL),
             }
+            match annotation.fill_color {
+                Some([r, g, b]) => {
+                    let color = js_sys::Array::new();
+                    color.push(&JsValue::from_f64(f64::from(r)));
+                    color.push(&JsValue::from_f64(f64::from(g)));
+                    color.push(&JsValue::from_f64(f64::from(b)));
+                    set_property(&object, "fillColor", &color);
+                }
+                None => set_property(&object, "fillColor", &JsValue::NULL),
+            }
             match annotation.rect {
                 Some((left, top, width, height)) => {
                     let rect_object = js_sys::Object::new();
@@ -515,6 +525,7 @@ impl TorcularDocument {
             let mut name = annotation.name;
             let mut opacity = annotation.opacity;
             let mut color = annotation.color;
+            let mut fill_color = annotation.fill_color;
             let mut flags = annotation.flags;
             let mut border_width = annotation.border_width;
             let mut border_style = annotation.border_style;
@@ -540,6 +551,9 @@ impl TorcularDocument {
                     }
                     if let Some(next) = edit.color {
                         color = Some([next[0] as f32, next[1] as f32, next[2] as f32]);
+                    }
+                    if let Some(next) = edit.fill_color {
+                        fill_color = Some([next[0] as f32, next[1] as f32, next[2] as f32]);
                     }
                     if let Some(next) = edit.flags {
                         flags = next;
@@ -587,6 +601,7 @@ impl TorcularDocument {
                 flags,
                 has_appearance: annotation.has_appearance,
                 color,
+                fill_color,
             });
         }
         out

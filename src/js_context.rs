@@ -353,6 +353,7 @@ impl TorcularDocument {
                     flags: annotation.flags,
                     has_appearance: annotation.has_appearance,
                     color: annotation.color,
+                    fill_color: annotation.fill_color,
                     uri: annotation.uri,
                     border_width: annotation.border_width,
                     border_style: annotation.border_style,

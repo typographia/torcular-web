@@ -135,6 +135,7 @@ pub(crate) struct AnnotationInfo {
     pub(crate) flags: u32,
     pub(crate) has_appearance: bool,
     pub(crate) color: Option<[f32; 3]>,
+    pub(crate) fill_color: Option<[f32; 3]>,
 }
 
 mod cache;

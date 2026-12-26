@@ -1148,6 +1148,9 @@ impl TorcularDocument {
                         colour: edit.color.map(|color| {
                             [color[0] as f32, color[1] as f32, color[2] as f32]
                         }),
+                        fill_colour: edit.fill_color.map(|color| {
+                            [color[0] as f32, color[1] as f32, color[2] as f32]
+                        }),
                         flags: edit.flags,
                         rect: edit.rect.map(|rect| {
                             [rect[0] as f32, rect[1] as f32, rect[2] as f32, rect[3] as f32]
@@ -1494,6 +1497,7 @@ impl TorcularDocument {
                 || user_strokes.is_some();
             let edit = AnnotEdit {
                 colour,
+                fill_colour: None,
                 opacity,
                 border_width: width,
                 border_style: request.style.clone(),

@@ -188,6 +188,7 @@ export interface Annotation {
   flags: number;
   hasAppearance: boolean;
   color: string | null;
+  fillColor: string | null;
   uri: string | null;
   /** Explicit `/BS /W` or `/Border[2]` border width in points. */
   borderWidth: number | null;
