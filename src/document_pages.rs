@@ -1478,6 +1478,18 @@ fn form_field_entry(
                 if let Some(style) = border_style {
                     item = item.with_border_style(style);
                 }
+                item.caption = widget.caption.clone();
+                item.rollover_caption = widget.rollover_caption.clone();
+                item.down_caption = widget.down_caption.clone();
+                if let Some(widget_mutation) = widget_mutation {
+                    if let Some(caption) = &widget_mutation.caption {
+                        match widget_mutation.caption_face.unwrap_or(0).min(2) {
+                            0 => item.caption = Some(caption.clone()),
+                            1 => item.rollover_caption = Some(caption.clone()),
+                            _ => item.down_caption = Some(caption.clone()),
+                        }
+                    }
+                }
                 item
             })
             .collect();
