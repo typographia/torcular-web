@@ -1304,6 +1304,42 @@ fn form_field_entry(
     if let Some(style) = border_style {
         entry = entry.with_border_style(style);
     }
+    let rgb = |components: &Vec<f64>| -> Option<[f32; 3]> {
+        if components.len() < 3 {
+            return None;
+        }
+        Some([
+            components[0] as f32,
+            components[1] as f32,
+            components[2] as f32,
+        ])
+    };
+    let text_color = mutation
+        .and_then(|mutation| mutation.text_color.as_ref())
+        .and_then(rgb)
+        .or(field.text_color);
+    if let Some(color) = text_color {
+        entry = entry.with_text_color(color);
+    }
+    let fill_color = mutation
+        .and_then(|mutation| mutation.fill_color.as_ref())
+        .and_then(rgb)
+        .or(field.fill_color);
+    if let Some(color) = fill_color {
+        entry = entry.with_fill_color(color);
+    }
+    let border_color = mutation
+        .and_then(|mutation| {
+            mutation
+                .border_color
+                .as_ref()
+                .or(mutation.stroke_color.as_ref())
+        })
+        .and_then(rgb)
+        .or(field.border_color);
+    if let Some(color) = border_color {
+        entry = entry.with_border_color(color);
+    }
     let annotation_flags = mutation
         .and_then(|mutation| mutation.annotation_flags)
         .or_else(|| crate::js_context::field_annotation_flags(document, field));
@@ -1431,7 +1467,7 @@ fn js_string_array(values: &[String]) -> js_sys::Array {
     array
 }
 
-fn js_color_array(values: &[f64]) -> js_sys::Array {
+pub(crate) fn js_color_array(values: &[f64]) -> js_sys::Array {
     let array = js_sys::Array::new();
     for value in values {
         array.push(&JsValue::from_f64(*value));

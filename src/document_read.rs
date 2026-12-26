@@ -559,7 +559,8 @@ impl TorcularDocument {
     /// AcroForm fields as plain objects: `{name, fieldType, value,
     /// defaultValue, options, optionLabels, selectedIndices, readOnly,
     /// required, flags, maxLen, alignment, actions, rect, userName,
-    /// submitName, lineWidth, borderStyle}`.  `rect` is in
+    /// submitName, lineWidth, borderStyle, textColor, fillColor,
+    /// borderColor}`.  `rect` is in
     /// PDF user-space points (`left/bottom/right/top`); a viewer maps it to
     /// display space for the widget's page.  See `save_with_form_values`,
     /// `export_xfdf` and `import_xfdf` for writing values back.
@@ -618,6 +619,26 @@ impl TorcularDocument {
                 .and_then(|mutation| mutation.border_style.as_deref())
                 .or(field.border_style.as_deref());
             set_optional_string(&object, "borderStyle", border_style);
+            let text_color = mutation_color(
+                pending.and_then(|mutation| mutation.text_color.as_ref()),
+                field.text_color,
+            );
+            let fill_color = mutation_color(
+                pending.and_then(|mutation| mutation.fill_color.as_ref()),
+                field.fill_color,
+            );
+            let border_color = mutation_color(
+                pending.and_then(|mutation| {
+                    mutation
+                        .border_color
+                        .as_ref()
+                        .or(mutation.stroke_color.as_ref())
+                }),
+                field.border_color,
+            );
+            set_rgb_property(&object, "textColor", text_color);
+            set_rgb_property(&object, "fillColor", fill_color);
+            set_rgb_property(&object, "borderColor", border_color);
             set_property(
                 &object,
                 "maxLen",
@@ -771,4 +792,30 @@ impl TorcularDocument {
         }
         array
     }
+}
+
+fn set_rgb_property(object: &js_sys::Object, key: &str, color: Option<[f32; 3]>) {
+    match color {
+        Some([r, g, b]) => {
+            let array = js_sys::Array::new();
+            array.push(&JsValue::from_f64(f64::from(r)));
+            array.push(&JsValue::from_f64(f64::from(g)));
+            array.push(&JsValue::from_f64(f64::from(b)));
+            set_property(object, key, &array);
+        }
+        None => set_property(object, key, &JsValue::NULL),
+    }
+}
+
+fn mutation_color(components: Option<&Vec<f64>>, fallback: Option<[f32; 3]>) -> Option<[f32; 3]> {
+    if let Some(components) = components {
+        if components.len() >= 3 {
+            return Some([
+                components[0] as f32,
+                components[1] as f32,
+                components[2] as f32,
+            ]);
+        }
+    }
+    fallback
 }

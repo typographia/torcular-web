@@ -287,6 +287,12 @@ interface FormField {
   lineWidth?: number | null;
   /** Canonical border style from `/BS /S`. */
   borderStyle?: string | null;
+  /** Text colour (`[r, g, b]` in 0..1) from `/DA`. */
+  textColor?: number[] | null;
+  /** Background colour from `/MK /BG`. */
+  fillColor?: number[] | null;
+  /** Border colour from `/MK /BC`. */
+  borderColor?: number[] | null;
   widgets: WidgetInfo[];
 }
 
