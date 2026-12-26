@@ -3082,6 +3082,21 @@ fn field_and_document_actions_receive_page_words_ocgs_and_persist_annotation_fla
     );
 }
 
+#[test]
+fn script_context_includes_annotations_for_get_annots() {
+    let bytes = include_bytes!("../tests/fixtures/annotation_highlight.pdf").to_vec();
+    let document = TorcularDocument::open(&bytes).unwrap();
+    let annotations = document.action_annotations();
+    assert!(!annotations.is_empty());
+    assert!(annotations.iter().any(|annotation| annotation.subtype == "Highlight"));
+    let event = js::FieldEvent::document(js::ActionKind::DocumentEvent, "test");
+    let with_scripts = document.with_script_context(event, "doc.getAnnots(0);");
+    assert!(with_scripts.annotations.is_some());
+    let event = js::FieldEvent::document(js::ActionKind::DocumentEvent, "test");
+    let without_scripts = document.with_script_context(event, "event.value = 1;");
+    assert!(without_scripts.annotations.is_none());
+}
+
 #[cfg(feature = "js-qjs")]
 #[test]
 fn quickjs_web_actions_read_page_words_and_ocgs() {

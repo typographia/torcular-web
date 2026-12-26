@@ -19,6 +19,10 @@ fn script_uses_page_text(script: &str) -> bool {
     script.contains("getPageNumWords") || script.contains("getPageNthWord")
 }
 
+fn script_uses_annotations(script: &str) -> bool {
+    script.contains("getAnnots")
+}
+
 pub(crate) fn field_annotation_flags(document: &Document, field: &FormField) -> Option<u32> {
     let id = field.object_id?;
     let dict = document.get_dictionary(id).ok()?;
@@ -325,17 +329,56 @@ impl TorcularDocument {
         pages
     }
 
+    pub(crate) fn action_annotations(&self) -> Vec<js::AnnotInfo> {
+        self.with_action_document(|document| {
+            document_annotations(document)
+                .into_iter()
+                .map(|annotation| js::AnnotInfo {
+                    page: annotation.page.saturating_sub(1),
+                    subtype: annotation.subtype,
+                    rect: annotation.rect.map(|rect| {
+                        [
+                            rect.left as f64 / 1_000_000.0,
+                            rect.bottom as f64 / 1_000_000.0,
+                            rect.right as f64 / 1_000_000.0,
+                            rect.top as f64 / 1_000_000.0,
+                        ]
+                    }),
+                    contents: annotation.contents,
+                    author: annotation.author,
+                    name: annotation.name,
+                    flags: annotation.flags,
+                    has_appearance: annotation.has_appearance,
+                    color: annotation.color,
+                    uri: annotation.uri,
+                    border_width: annotation.border_width,
+                    border_style: annotation.border_style,
+                    border_dash: annotation.border_dash,
+                    border_radii: annotation.border_radii,
+                    modification_date: annotation.modification_date,
+                    quad_points: annotation
+                        .quad_points
+                        .into_iter()
+                        .map(|[x, y]| [x as f64 / 1_000_000.0, y as f64 / 1_000_000.0])
+                        .collect(),
+                })
+                .collect()
+        })
+    }
+
     pub(crate) fn with_script_context(
         &self,
         event: js::FieldEvent,
         script: &str,
     ) -> js::FieldEvent {
-        let event = event.with_ocgs(self.action_ocgs());
+        let mut event = event.with_ocgs(self.action_ocgs());
         if script_uses_page_text(script) {
-            event.with_page_text(self.action_page_text())
-        } else {
-            event
+            event = event.with_page_text(self.action_page_text());
         }
+        if script_uses_annotations(script) {
+            event = event.with_annotations(self.action_annotations());
+        }
+        event
     }
 }
 
