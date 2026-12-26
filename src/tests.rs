@@ -2762,6 +2762,30 @@ fn js_actions_pdf() -> Vec<u8> {
             "K" => Object::Reference(rich_keystroke),
         },
     });
+    let check_off = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 30.into(), 30.into()],
+        },
+        b"1 g 0 0 30 30 re f".to_vec(),
+    ));
+    let check_yes = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 30.into(), 30.into()],
+        },
+        b"0 g 0 0 30 30 re f".to_vec(),
+    ));
+    let check_rollover = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 30.into(), 30.into()],
+        },
+        b"0 g 0 0 30 30 re S".to_vec(),
+    ));
     let check = document.add_object(dictionary! {
         "Type" => "Annot",
         "Subtype" => "Widget",
@@ -2769,6 +2793,13 @@ fn js_actions_pdf() -> Vec<u8> {
         "T" => pdf_str("check"),
         "V" => "Off",
         "Opt" => Object::Array(vec![pdf_str("Yes")]),
+        "AP" => dictionary! {
+            "N" => dictionary! {
+                "Off" => Object::Reference(check_off),
+                "Yes" => Object::Reference(check_yes),
+            },
+            "R" => Object::Reference(check_rollover),
+        },
         "Rect" => vec![
             Object::Integer(50),
             Object::Integer(100),
@@ -3032,7 +3063,7 @@ fn field_action_context_exposes_rich_choice_button_and_default_metadata() {
             .contains("__fields[\"rich\"].default_appearance = \"/Helv 10 Tf 0 g\";"));
         assert!(request
             .code
-            .contains("__fields[\"check\"].widgets = [{ page: 0, rect: [50, 100, 80, 130], export_value: null }];"));
+            .contains("__fields[\"check\"].widgets = [{ page: 0, rect: [50, 100, 80, 130], export_value: \"Yes\" }];"));
         assert!(request
             .code
             .contains("var __doc_meta = { title: \"Action Doc\", author: \"Tester\""));
@@ -3893,6 +3924,17 @@ fn readonly_validate_form_pdf(script: &str) -> Vec<u8> {
     bytes
 }
 
+fn resolved_object<'a>(document: &'a LopdfDocument, object: &'a Object) -> &'a Object {
+    let mut current = object;
+    for _ in 0..8 {
+        match current {
+            Object::Reference(id) => current = document.get_object(*id).unwrap(),
+            _ => return current,
+        }
+    }
+    panic!("object reference chain is too deep");
+}
+
 fn saved_field_dict<'a>(
     document: &'a LopdfDocument,
     name: &str,
@@ -4033,6 +4075,37 @@ fn widget_geometry_and_rotation_mutations_queue_pending_state_and_save() {
     let check_rect = check_dict.get(b"Rect").unwrap().as_array().unwrap();
     assert_eq!(check_rect[2].as_float().unwrap(), 40.0);
     assert_eq!(check_rect[3].as_float().unwrap(), 30.0);
+    let check_ap = check_dict.get(b"AP").unwrap().as_dict().unwrap();
+    let check_rollover = resolved_object(&reloaded.document, check_ap.get(b"R").unwrap())
+        .as_stream()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&check_rollover.get_plain_content().unwrap()),
+        "0 g 0 0 30 30 re S"
+    );
+    let check_normal = resolved_object(&reloaded.document, check_ap.get(b"N").unwrap())
+        .as_dict()
+        .unwrap();
+    let state_names: Vec<Vec<u8>> = check_normal.iter().map(|(name, _)| name.to_vec()).collect();
+    assert_eq!(
+        state_names,
+        vec![b"Off".to_vec(), b"Yes".to_vec()],
+        "checkbox state names must be preserved"
+    );
+    for (state, old_content) in [
+        (b"Off".as_slice(), "1 g 0 0 30 30 re f"),
+        (b"Yes".as_slice(), "0 g 0 0 30 30 re f"),
+    ] {
+        let stream = resolved_object(&reloaded.document, check_normal.get(state).unwrap())
+            .as_stream()
+            .unwrap();
+        let bbox = stream.dict.get(b"BBox").unwrap().as_array().unwrap();
+        assert_eq!(bbox[2].as_float().unwrap(), 30.0);
+        assert_eq!(bbox[3].as_float().unwrap(), 20.0);
+        let content = String::from_utf8_lossy(&stream.get_plain_content().unwrap()).into_owned();
+        assert!(content.contains("0 -1 1 0 0 20.00 cm"), "{content}");
+        assert!(content.contains(old_content), "{content}");
+    }
 
     let full = editing.save_with_values_impl(&[], false, false).unwrap();
     assert!(!full.starts_with(&bytes));
@@ -4060,7 +4133,8 @@ fn rejected_validate_rolls_back_geometry_rotation_and_icon_mutations() {
         Ok(js::JsValue::String(
             r#"TJS1:{"rc":false,"value":"bad","updates":[],"alerts":["no"],"mutations":[
                 {"name":"rich","widgets":[{"index":0,"rect":[1,2,3,4],"rotation":90}],
-                 "icon_artworks":[{"face":0,"bytes":[255,0,0],"format":"raw-rgb","width":1,"height":1}]}
+                 "icon_artworks":[{"face":0,"bytes":[255,0,0],"format":"raw-rgb","width":1,"height":1}]},
+                {"name":"check","widgets":[{"index":0,"rect":[1,2,11,12],"rotation":90}]}
             ]}"#
                 .to_string(),
         ))
@@ -4075,6 +4149,24 @@ fn rejected_validate_rolls_back_geometry_rotation_and_icon_mutations() {
     let rect = rich.widgets[0].rect.unwrap();
     assert_eq!(rect.left as f64 / 1_000_000.0, 50.0);
     assert_eq!(rect.right as f64 / 1_000_000.0, 250.0);
+    let saved = editing.save_with_values_impl(&[], false, true).unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let check_dict = saved_field_dict(&reloaded.document, "check");
+    let check_rect = check_dict.get(b"Rect").unwrap().as_array().unwrap();
+    assert_eq!(check_rect[0].as_float().unwrap(), 50.0);
+    assert_eq!(check_rect[2].as_float().unwrap(), 80.0);
+    let check_ap = check_dict.get(b"AP").unwrap().as_dict().unwrap();
+    let check_normal = resolved_object(&reloaded.document, check_ap.get(b"N").unwrap())
+        .as_dict()
+        .unwrap();
+    let off = resolved_object(&reloaded.document, check_normal.get(b"Off").unwrap())
+        .as_stream()
+        .unwrap();
+    let bbox = off.dict.get(b"BBox").unwrap().as_array().unwrap();
+    assert_eq!(bbox[2].as_float().unwrap(), 30.0);
+    assert_eq!(bbox[3].as_float().unwrap(), 30.0);
+    let content = String::from_utf8_lossy(&off.get_plain_content().unwrap()).into_owned();
+    assert_eq!(content, "1 g 0 0 30 30 re f");
 }
 
 #[test]
@@ -4174,6 +4266,26 @@ fn icon_artwork_mutation_queues_and_saves_embedded_streams() {
         .unwrap()
         .as_stream()
         .is_ok());
+}
+
+#[cfg(feature = "js-qjs")]
+#[test]
+fn quickjs_button_import_icon_records_an_unsupported_web_effect() {
+    let bytes = single_validate_form_pdf(
+        "this.buttonImportIcon('/icons/logo.png', 1); event.value = event.value;",
+    );
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let result = editing
+        .run_field_action_impl("slow", "validate", None)
+        .unwrap();
+    assert!(result.accepted);
+    let effect = result
+        .effects
+        .iter()
+        .find(|effect| effect.kind == "buttonImportIcon")
+        .expect("buttonImportIcon effect");
+    assert_eq!(effect.target.as_deref(), Some("/icons/logo.png"));
+    assert_eq!(effect.detail.as_deref(), Some("unsupported"));
 }
 
 #[cfg(feature = "js-qjs")]
