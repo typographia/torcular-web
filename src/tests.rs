@@ -2342,6 +2342,10 @@ fn action_form_pdf() -> Vec<u8> {
         "S" => "JavaScript",
         "JS" => Object::String(b"event.value = '[' + event.value + ']';".to_vec().into(), StringFormat::Literal),
     });
+    let keystroke = document.add_object(dictionary! {
+        "S" => "JavaScript",
+        "JS" => Object::String(b"event.rc = false;".to_vec().into(), StringFormat::Literal),
+    });
     let mut field_ids = Vec::new();
     for (index, (name, value, actions)) in [
         ("first", "alpha", None),
@@ -2351,6 +2355,7 @@ fn action_form_pdf() -> Vec<u8> {
             Some(dictionary! {
                 "V" => Object::Reference(validate),
                 "F" => Object::Reference(format),
+                "K" => Object::Reference(keystroke),
             }),
         ),
     ]
@@ -2712,6 +2717,11 @@ fn js_actions_pdf() -> Vec<u8> {
         "this.getField(\"first\").value = \"page-close\";",
     );
     let rich_validate = action(&mut document, "event.value = event.value + '!';");
+    let rich_keystroke = action(&mut document, "event.value = \"k:\" + event.change;");
+    let print_action = action(
+        &mut document,
+        "var check = this.getField(\"check\"); check.value = \"Yes\"; var rich = this.getField(\"rich\"); rich.richText = false; rich.richValue = [\"<b>dp</b>\"]; this.getField(\"first\").value = \"printed\"; app.launchURL(\"https://example.test/print\"); doc.calculateNow();",
+    );
 
     let first = document.add_object(dictionary! {
         "Type" => "Annot",
@@ -2737,6 +2747,9 @@ fn js_actions_pdf() -> Vec<u8> {
         "DV" => pdf_str("plain"),
         "RV" => pdf_str("<p>plain</p>"),
         "Ff" => Object::Integer(33_554_432),
+        "MaxLen" => Object::Integer(12),
+        "Q" => Object::Integer(1),
+        "DA" => pdf_str("/Helv 10 Tf 0 g"),
         "Rect" => vec![
             Object::Integer(50),
             Object::Integer(150),
@@ -2744,7 +2757,10 @@ fn js_actions_pdf() -> Vec<u8> {
             Object::Integer(180),
         ],
         "P" => Object::Reference(page_id),
-        "AA" => dictionary! { "V" => Object::Reference(rich_validate) },
+        "AA" => dictionary! {
+            "V" => Object::Reference(rich_validate),
+            "K" => Object::Reference(rich_keystroke),
+        },
     });
     let check = document.add_object(dictionary! {
         "Type" => "Annot",
@@ -2820,10 +2836,21 @@ fn js_actions_pdf() -> Vec<u8> {
         "Type" => "Catalog",
         "Pages" => Object::Reference(pages_id),
         "OpenAction" => Object::Reference(open_action),
-        "AA" => dictionary! { "WS" => Object::Reference(save_action) },
+        "AA" => dictionary! {
+            "WS" => Object::Reference(save_action),
+            "DP" => Object::Reference(print_action),
+        },
         "AcroForm" => Object::Reference(acroform_id),
     });
+    let info_id = document.add_object(dictionary! {
+        "Title" => pdf_str("Action Doc"),
+        "Author" => pdf_str("Tester"),
+        "Subject" => pdf_str("Subject"),
+        "Creator" => pdf_str("TorcularTest"),
+        "Producer" => pdf_str("Producer"),
+    });
     document.trailer.set("Root", catalog_id);
+    document.trailer.set("Info", info_id);
     let mut bytes = Vec::new();
     document.save_to(&mut bytes).unwrap();
     bytes
@@ -2998,6 +3025,17 @@ fn field_action_context_exposes_rich_choice_button_and_default_metadata() {
         assert!(request
             .code
             .contains("__fields[\"rich\"].has_default = true;"));
+        assert!(request.code.contains("__fields[\"rich\"].max_len = 12;"));
+        assert!(request.code.contains("__fields[\"rich\"].alignment = 1;"));
+        assert!(request
+            .code
+            .contains("__fields[\"rich\"].default_appearance = \"/Helv 10 Tf 0 g\";"));
+        assert!(request
+            .code
+            .contains("__fields[\"check\"].widgets = [{ page: 0, rect: [50, 100, 80, 130], export_value: null }];"));
+        assert!(request
+            .code
+            .contains("var __doc_meta = { title: \"Action Doc\", author: \"Tester\""));
         assert!(request
             .code
             .contains("__fields[\"choice\"].selected_indices = [1];"));
@@ -3022,4 +3060,536 @@ fn field_action_context_exposes_rich_choice_button_and_default_metadata() {
             .and_then(|field| field.value.as_deref()),
         Some("plain!")
     );
+}
+
+/// Four text fields with a `/CO` calculation chain, validate and format
+/// actions: `base -> sum -> double -> reject`.
+fn calculation_chain_pdf() -> Vec<u8> {
+    fn pdf_str(text: &str) -> Object {
+        Object::String(text.as_bytes().to_vec().into(), StringFormat::Literal)
+    }
+    let mut document = LopdfDocument::new();
+    let pages_id = document.new_object_id();
+    let page_id = document.new_object_id();
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"0 0 400 300 re S".to_vec()));
+    let action = |document: &mut LopdfDocument, script: &str| {
+        document.add_object(dictionary! {
+            "S" => "JavaScript",
+            "JS" => pdf_str(script),
+        })
+    };
+    let base_validate = action(&mut document, "event.value = event.value + '';");
+    let sum_calculate = action(
+        &mut document,
+        "event.value = Number(getField(\"base\").value) + 1;",
+    );
+    let double_calculate = action(
+        &mut document,
+        "event.value = Number(getField(\"sum\").value) * 2;",
+    );
+    let double_validate = action(
+        &mut document,
+        "if (/^[0-9]+$/.test(event.value)) { event.value = event.value + '.0'; } else { event.rc = false; }",
+    );
+    let double_format = action(&mut document, "event.value = '[' + event.value + ']';");
+    let reject_calculate = action(&mut document, "event.value = 'bad';");
+    let reject_validate = action(&mut document, "event.rc = false;");
+
+    let mut field_ids = Vec::new();
+    let mut sum_id = None;
+    let mut double_id = None;
+    let mut reject_id = None;
+    for (index, (name, value, actions)) in [
+        (
+            "base",
+            "1",
+            dictionary! { "V" => Object::Reference(base_validate) },
+        ),
+        (
+            "sum",
+            "0",
+            dictionary! { "C" => Object::Reference(sum_calculate) },
+        ),
+        (
+            "double",
+            "0",
+            dictionary! {
+                "C" => Object::Reference(double_calculate),
+                "V" => Object::Reference(double_validate),
+                "F" => Object::Reference(double_format),
+            },
+        ),
+        (
+            "reject",
+            "keep",
+            dictionary! {
+                "C" => Object::Reference(reject_calculate),
+                "V" => Object::Reference(reject_validate),
+            },
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let field_id = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => pdf_str(name),
+            "V" => pdf_str(value),
+            "Rect" => vec![
+                Object::Integer(50),
+                Object::Integer(220 - 40 * index as i64),
+                Object::Integer(250),
+                Object::Integer(240 - 40 * index as i64),
+            ],
+            "P" => Object::Reference(page_id),
+            "AA" => Object::Dictionary(actions),
+        });
+        match name {
+            "sum" => sum_id = Some(field_id),
+            "double" => double_id = Some(field_id),
+            "reject" => reject_id = Some(field_id),
+            _ => {}
+        }
+        field_ids.push(Object::Reference(field_id));
+    }
+    let order: Vec<Object> = [sum_id, double_id, reject_id]
+        .into_iter()
+        .flatten()
+        .map(|id| Object::Reference(id))
+        .collect();
+    let acroform_id = document.add_object(dictionary! {
+        "Fields" => field_ids.clone(),
+        "CO" => Object::Array(order),
+    });
+    document.objects.insert(
+        page_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "Contents" => Object::Reference(content_id),
+            "MediaBox" => vec![0.into(), 0.into(), 400.into(), 300.into()],
+            "Annots" => field_ids,
+        }),
+    );
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+        "AcroForm" => Object::Reference(acroform_id),
+    });
+    document.trailer.set("Root", catalog_id);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+/// One text field whose validate action is `script`.
+fn single_validate_form_pdf(script: &str) -> Vec<u8> {
+    fn pdf_str(text: &str) -> Object {
+        Object::String(text.as_bytes().to_vec().into(), StringFormat::Literal)
+    }
+    let mut document = LopdfDocument::new();
+    let pages_id = document.new_object_id();
+    let page_id = document.new_object_id();
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"0 0 200 200 re S".to_vec()));
+    let validate = document.add_object(dictionary! {
+        "S" => "JavaScript",
+        "JS" => pdf_str(script),
+    });
+    let field_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Tx",
+        "T" => pdf_str("slow"),
+        "V" => pdf_str("value"),
+        "Rect" => vec![0.into(), 0.into(), 100.into(), 20.into()],
+        "P" => Object::Reference(page_id),
+        "AA" => dictionary! { "V" => Object::Reference(validate) },
+    });
+    let fields = vec![Object::Reference(field_id)];
+    let acroform_id = document.add_object(dictionary! {
+        "Fields" => fields.clone(),
+    });
+    document.objects.insert(
+        page_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "Contents" => Object::Reference(content_id),
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            "Annots" => fields,
+        }),
+    );
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+        "AcroForm" => Object::Reference(acroform_id),
+    });
+    document.trailer.set("Root", catalog_id);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn calculation_chain_runs_in_co_order_validate_format_and_pending_state() {
+    let bytes = calculation_chain_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut calls: Vec<(js::ActionKind, String)> = Vec::new();
+    let envelope = |value: &str| {
+        js::JsValue::String(format!(
+            "TJS1:{{\"rc\":true,\"value\":\"{value}\",\"updates\":[],\"alerts\":[]}}"
+        ))
+    };
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        calls.push((request.action, request.field_name.to_string()));
+        match (request.action, request.field_name) {
+            (js::ActionKind::Validate, "base") => Ok(envelope("5")),
+            (js::ActionKind::Calculate, "sum") => {
+                assert!(
+                    request.code.contains("__fields[\"base\"] = { value: \"5\""),
+                    "{}",
+                    request.code
+                );
+                Ok(envelope("6"))
+            }
+            (js::ActionKind::Calculate, "double") => {
+                assert!(
+                    request.code.contains("__fields[\"sum\"] = { value: \"6\""),
+                    "{}",
+                    request.code
+                );
+                Ok(envelope("12"))
+            }
+            (js::ActionKind::Validate, "double") => Ok(envelope("12.0")),
+            (js::ActionKind::Format, "double") => Ok(envelope("[12.0]")),
+            (js::ActionKind::Calculate, "reject") => Ok(envelope("bad")),
+            (js::ActionKind::Validate, "reject") => Ok(js::JsValue::String(
+                "TJS1:{\"rc\":false,\"value\":\"bad\",\"updates\":[],\"alerts\":[]}".to_string(),
+            )),
+            other => panic!("unexpected action {other:?}"),
+        }
+    });
+    let result = editing
+        .run_field_action_with_provider("base", "validate", &mut provider)
+        .unwrap();
+    assert!(result.accepted);
+    assert_eq!(result.value_string().as_deref(), Some("5"));
+    let fields = editing.collected_form_fields();
+    let value_of = |name: &str| {
+        fields
+            .iter()
+            .find(|field| field.name == name)
+            .and_then(|field| field.value.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(value_of("base"), "5");
+    assert_eq!(value_of("sum"), "6");
+    assert_eq!(value_of("double"), "12.0");
+    assert_eq!(value_of("reject"), "keep");
+    assert_eq!(
+        calls,
+        vec![
+            (js::ActionKind::Validate, "base".to_string()),
+            (js::ActionKind::Calculate, "sum".to_string()),
+            (js::ActionKind::Calculate, "double".to_string()),
+            (js::ActionKind::Validate, "double".to_string()),
+            (js::ActionKind::Format, "double".to_string()),
+            (js::ActionKind::Calculate, "reject".to_string()),
+            (js::ActionKind::Validate, "reject".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn calculation_chain_with_provider_reports_validate_rejection_and_format() {
+    let bytes = calculation_chain_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let envelope = |value: &str| {
+        js::JsValue::String(format!(
+            "TJS1:{{\"rc\":true,\"value\":\"{value}\",\"updates\":[],\"alerts\":[]}}"
+        ))
+    };
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        match (request.action, request.field_name) {
+            (js::ActionKind::Calculate, "sum") => Ok(envelope("2")),
+            (js::ActionKind::Calculate, "double") => Ok(envelope("4")),
+            (js::ActionKind::Validate, "double") => Ok(envelope("4.0")),
+            (js::ActionKind::Format, "double") => Ok(envelope("[4.0]")),
+            (js::ActionKind::Calculate, "reject") => Ok(envelope("bad")),
+            (js::ActionKind::Validate, "reject") => Ok(js::JsValue::String(
+                "TJS1:{\"rc\":false,\"value\":\"bad\",\"updates\":[],\"alerts\":[]}".to_string(),
+            )),
+            other => panic!("unexpected action {other:?}"),
+        }
+    });
+    let outcomes = editing
+        .run_calculation_chain_with_provider("", false, &mut provider)
+        .unwrap();
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(outcomes[0].name, "sum");
+    assert!(outcomes[0].accepted);
+    assert_eq!(outcomes[0].value.as_deref(), Some("2"));
+    assert_eq!(outcomes[0].formatted, None);
+    assert_eq!(outcomes[1].name, "double");
+    assert!(outcomes[1].accepted);
+    assert_eq!(outcomes[1].value.as_deref(), Some("4.0"));
+    assert_eq!(outcomes[1].formatted.as_deref(), Some("[4.0]"));
+    assert_eq!(outcomes[2].name, "reject");
+    assert!(!outcomes[2].accepted);
+    assert_eq!(outcomes[2].value.as_deref(), Some("keep"));
+    let fields = editing.collected_form_fields();
+    assert_eq!(
+        fields
+            .iter()
+            .find(|field| field.name == "double")
+            .and_then(|field| field.value.as_deref()),
+        Some("4.0")
+    );
+    assert_eq!(
+        fields
+            .iter()
+            .find(|field| field.name == "reject")
+            .and_then(|field| field.value.as_deref()),
+        Some("keep")
+    );
+}
+
+#[test]
+fn rejected_keystroke_discards_pending_updates_and_value() {
+    let bytes = action_form_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::Keystroke);
+        Ok(js::JsValue::String(
+            "TJS1:{\"rc\":false,\"value\":\"bad\",\"updates\":[{\"name\":\"first\",\"value\":\"nope\"}],\"alerts\":[\"rejected\"]}"
+                .to_string(),
+        ))
+    });
+    let result = editing
+        .run_field_action_with_provider("second", "keystroke", &mut provider)
+        .unwrap();
+    assert!(!result.accepted);
+    let fields = editing.collected_form_fields();
+    assert_eq!(
+        fields
+            .iter()
+            .find(|field| field.name == "first")
+            .and_then(|field| field.value.as_deref()),
+        Some("alpha")
+    );
+    assert_eq!(
+        fields
+            .iter()
+            .find(|field| field.name == "second")
+            .and_then(|field| field.value.as_deref()),
+        Some("beta")
+    );
+}
+
+#[test]
+fn document_actions_include_did_print_and_expose_document_metadata() {
+    let bytes = js_actions_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let actions = editing.document_actions_impl();
+    assert!(actions
+        .events
+        .get("DP")
+        .is_some_and(|script| script.contains("launchURL")));
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::DocumentEvent);
+        assert!(
+            request.code.contains("name: \"DidPrint\""),
+            "{}",
+            request.code
+        );
+        assert!(request.code.contains("type: \"Doc\""), "{}", request.code);
+        assert!(
+            request
+                .code
+                .contains("var __doc_meta = { title: \"Action Doc\", author: \"Tester\", subject: \"Subject\", keywords: \"\", creator: \"TorcularTest\", producer: \"Producer\""),
+            "{}",
+            request.code
+        );
+        assert!(
+            request.code.contains("title: __doc_meta.title"),
+            "{}",
+            request.code
+        );
+        assert!(
+            request.code.contains("rich.richValue = [\"<b>dp</b>\"]"),
+            "{}",
+            request.code
+        );
+        assert!(
+            request.code.contains("doc.calculateNow()"),
+            "{}",
+            request.code
+        );
+        Ok(js::JsValue::String(
+            "TJS1:{\"rc\":true,\"value\":null,\"updates\":[{\"name\":\"first\",\"value\":\"printed\"}],\"alerts\":[],\"effects\":[{\"kind\":\"launchURL\",\"target\":\"https://example.test/print\",\"detail\":null}],\"calculateNow\":true}"
+                .to_string(),
+        ))
+    });
+    let result = editing
+        .run_document_action_with_provider("DidPrint", &mut provider)
+        .unwrap();
+    assert!(result.accepted);
+    assert!(result.calculate_now);
+    assert_eq!(result.effects.len(), 1);
+    assert_eq!(result.effects[0].kind, "launchURL");
+    assert_eq!(
+        result.effects[0].target.as_deref(),
+        Some("https://example.test/print")
+    );
+    let fields = editing.collected_form_fields();
+    assert_eq!(
+        fields
+            .iter()
+            .find(|field| field.name == "first")
+            .and_then(|field| field.value.as_deref()),
+        Some("printed")
+    );
+}
+
+#[test]
+fn rich_text_keystroke_context_includes_rich_change_segments() {
+    let bytes = js_actions_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::Keystroke);
+        assert!(
+            request.code.contains("name: \"Keystroke\""),
+            "{}",
+            request.code
+        );
+        assert!(
+            request.code.contains("richChange: [\"x\"]"),
+            "{}",
+            request.code
+        );
+        assert!(
+            request.code.contains("richChangeEx: [\"x\"]"),
+            "{}",
+            request.code
+        );
+        assert!(
+            request.code.contains("richValue: [\"<p>plain</p>\"]"),
+            "{}",
+            request.code
+        );
+        Ok(js::JsValue::String(
+            "TJS1:{\"rc\":true,\"value\":\"plain\",\"updates\":[],\"alerts\":[]}".to_string(),
+        ))
+    });
+    let result = editing
+        .run_field_keystroke_with_provider("rich", "x", 2, 2, &mut provider)
+        .unwrap();
+    assert!(result.accepted);
+}
+
+#[cfg(feature = "js-qjs")]
+#[test]
+fn quickjs_web_actions_execute_effects_widgets_rich_text_and_surface_errors() {
+    let bytes = js_actions_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::qjs::QjsProvider::new().unwrap();
+    let result = editing
+        .run_document_action_with_provider("DidPrint", &mut provider)
+        .unwrap();
+    assert!(result.accepted);
+    assert!(result.calculate_now);
+    assert_eq!(result.effects.len(), 1);
+    assert_eq!(result.effects[0].kind, "launchURL");
+    assert_eq!(
+        result.effects[0].target.as_deref(),
+        Some("https://example.test/print")
+    );
+    let fields = editing.collected_form_fields();
+    let value_of = |name: &str| {
+        fields
+            .iter()
+            .find(|field| field.name == name)
+            .and_then(|field| field.value.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(value_of("check"), "Yes");
+    assert_eq!(value_of("first"), "printed");
+    assert_eq!(value_of("rich"), "plain");
+
+    let result = editing
+        .run_field_action_with_provider("rich", "validate", &mut provider)
+        .unwrap();
+    assert!(result.accepted);
+    assert_eq!(result.value_string().as_deref(), Some("plain!"));
+    assert_eq!(
+        editing
+            .collected_form_fields()
+            .iter()
+            .find(|field| field.name == "rich")
+            .and_then(|field| field.value.as_deref()),
+        Some("plain!")
+    );
+
+    let looping = single_validate_form_pdf("while (true) {}");
+    let mut slow = TorcularDocument::open_for_editing(&looping).unwrap();
+    let mut limited = js::qjs::QjsProvider::with_limits(js::qjs::QjsLimits {
+        timeout: std::time::Duration::from_millis(30),
+        ..js::qjs::QjsLimits::default()
+    })
+    .unwrap();
+    let error = slow
+        .run_field_action_with_provider("slow", "validate", &mut limited)
+        .unwrap_err();
+    assert!(error.contains("timed out"), "{error}");
+
+    let throwing = single_validate_form_pdf("throw 'boom';");
+    let mut bad = TorcularDocument::open_for_editing(&throwing).unwrap();
+    let error = bad
+        .run_field_action_with_provider("slow", "validate", &mut provider)
+        .unwrap_err();
+    assert!(error.contains("boom"), "{error}");
+}
+
+#[test]
+fn host_provider_errors_map_to_timeout_compile_memory_and_runtime() {
+    assert_eq!(
+        classify_host_js_error(Some("TimeoutError"), "deadline exceeded".to_string()),
+        js::JsError::Timeout
+    );
+    assert_eq!(
+        classify_host_js_error(None, "JavaScript evaluation timed out".to_string()),
+        js::JsError::Timeout
+    );
+    assert_eq!(
+        classify_host_js_error(Some("SyntaxError"), "unexpected token".to_string()),
+        js::JsError::Compile("unexpected token".to_string())
+    );
+    assert_eq!(
+        classify_host_js_error(Some("QuotaExceededError"), "allocation failed".to_string()),
+        js::JsError::MemoryLimit
+    );
+    assert_eq!(
+        classify_host_js_error(Some("Error"), "boom".to_string()),
+        js::JsError::Runtime("boom".to_string())
+    );
+    assert_eq!(js::JsError::Timeout.kind(), "timeout");
+    assert_eq!(js::JsError::MemoryLimit.kind(), "memory_limit");
 }

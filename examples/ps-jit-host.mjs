@@ -36,9 +36,17 @@ const MATH_EXPORTS = {
   pow: '__torcular_ps_pow',
 };
 
-export function createPsJitHost({ memory = null, log = () => {}, maxLogs = 8 } = {}) {
+export function createPsJitHost({
+  memory = null,
+  log = () => {},
+  maxLogs = 8,
+  imageDecode = null,
+  fileOp = null,
+} = {}) {
   const memorySource =
     typeof memory === 'function' ? memory : memory ? () => memory : null;
+  let imageDecodeHook = typeof imageDecode === 'function' ? imageDecode : null;
+  let fileOpHook = typeof fileOp === 'function' ? fileOp : null;
   let attachedMemory = null;
   let attachedExports = null;
   let mathExports = null;
@@ -57,6 +65,8 @@ export function createPsJitHost({ memory = null, log = () => {}, maxLogs = 8 } =
     evalFailures: 0,
     tablePatches: 0,
     mathSource: 'unset',
+    imageHook: false,
+    fileHook: false,
   };
   const note = (message) => {
     if (logged++ < maxLogs) log(`[ps-jit] ${message}`);
@@ -84,6 +94,14 @@ export function createPsJitHost({ memory = null, log = () => {}, maxLogs = 8 } =
       }
     }
     if (stats.mathSource === 'unset') stats.mathSource = wasmMath ? 'wasm' : 'js-fallback';
+    if (imageDecodeHook) {
+      env.__torcular_ps_image_decode = (...args) => imageDecodeHook(...args);
+      stats.imageHook = true;
+    }
+    if (fileOpHook) {
+      env.__torcular_ps_file_op = (...args) => fileOpHook(...args);
+      stats.fileHook = true;
+    }
     return env;
   };
 
@@ -191,6 +209,12 @@ export function createPsJitHost({ memory = null, log = () => {}, maxLogs = 8 } =
     compileBytes,
     eval: evaluate,
     free,
+    setImageDecode(fn) {
+      imageDecodeHook = typeof fn === 'function' ? fn : null;
+    },
+    setFileOp(fn) {
+      fileOpHook = typeof fn === 'function' ? fn : null;
+    },
     imports: {
       ps_jit_compile: (ptr, len, slot) => compile(ptr, len, slot),
       ps_jit_free: (slot) => free(slot),
@@ -203,14 +227,21 @@ export function createPsJitHost({ memory = null, log = () => {}, maxLogs = 8 } =
  * `src/ps_jit.rs`.  `attach(exports)` receives the raw wasm-bindgen exports
  * object (with `memory` and, under `--keep-lld-exports`, the indirect table).
  */
-export function installPsJitHost() {
+export function installPsJitHost(options = {}) {
   if (globalThis.__torcularPsJit) return globalThis.__torcularPsJit;
-  const host = createPsJitHost({ log: (message) => console.warn(message) });
+  const hooks = globalThis.__torcularPsJitHooks || {};
+  const host = createPsJitHost({
+    log: (message) => console.warn(message),
+    imageDecode: options.imageDecode ?? hooks.imageDecode ?? null,
+    fileOp: options.fileOp ?? hooks.fileOp ?? null,
+  });
   const api = {
     attach: (exports) => host.attach(exports),
     compile: (ptr, len, slot) => host.compile(ptr, len, slot),
     free: host.free,
     stats: host.stats,
+    setImageDecode: host.setImageDecode,
+    setFileOp: host.setFileOp,
   };
   globalThis.__torcularPsJit = api;
   return api;

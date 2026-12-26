@@ -516,11 +516,35 @@ export interface ActionFieldUpdate {
   value: string;
 }
 
+/**
+ * One host-visible side effect requested by a script (`app.launchURL`,
+ * `doc.submitForm`, `doc.print`, timers, …).  The engine records it and never
+ * executes it; the embedder decides what to perform.
+ */
+export interface ActionEffect {
+  kind: string;
+  target: string | null;
+  detail: string | null;
+}
+
 /** Full JavaScript action outcome (`runFieldActionResult` and friends). */
 export interface ActionRunResult {
   accepted: boolean;
   rc: boolean;
   value: string | null;
+  updates: ActionFieldUpdate[];
+  alerts: string[];
+  effects: ActionEffect[];
+  /** True when the script called `doc.calculateNow()` or `doc.resetForm()`. */
+  calculateNow: boolean;
+}
+
+/** One calculated field from the document `/CO` chain. */
+export interface CalculationOutcome {
+  name: string;
+  accepted: boolean;
+  value: string | null;
+  formatted: string | null;
   updates: ActionFieldUpdate[];
   alerts: string[];
 }
@@ -1063,6 +1087,12 @@ export class TorcularDocument {
   run_page_open_action(page: number): ActionRunResult;
   /** Convenience wrapper for the page-close `/AA /C` action. */
   run_page_close_action(page: number): ActionRunResult;
+  /**
+   * Runs the document `/CO` calculation chain explicitly (also triggered
+   * after an accepted field validate and by `doc.calculateNow()`), returning
+   * one outcome per calculated field in order.
+   */
+  runCalculateNow(): CalculationOutcome[];
   /**
    * Runs one `/AA` action through the host provider (or the built-in
    * engine when the `js-qjs` feature is enabled).  Returns the produced

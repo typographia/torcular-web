@@ -342,6 +342,236 @@ impl TorcularDocument {
         self.run_page_action(page, "close")
     }
 
+    /// Runs the document's `/CO` calculation chain explicitly (also triggered
+    /// after an accepted field validate and by `doc.calculateNow()`).  Returns
+    /// one `{name, accepted, value, formatted, updates, alerts}` entry per
+    /// calculated field in order.  Merely listing actions never runs scripts.
+    #[wasm_bindgen(js_name = runCalculateNow)]
+    pub fn run_calculate_now(&mut self) -> Result<JsValue, JsValue> {
+        let outcomes = self
+            .run_calculation_chain_impl("", false)
+            .map_err(js_error)?;
+        Ok(calculation_outcomes_to_js(&outcomes))
+    }
+
+    fn calculation_plan(&self) -> (Vec<FormField>, Vec<String>, js::DocumentMeta, u32) {
+        self.with_action_document(|document| {
+            let fields = document_form_fields(document);
+            let info = torcular_content::forms::document_form_info(document);
+            let mut order = Vec::new();
+            for id in &info.calculation_order {
+                if let Some(field) = fields.iter().find(|field| field.object_id == Some(*id)) {
+                    order.push(field.name.clone());
+                }
+            }
+            if order.is_empty() {
+                for field in &fields {
+                    if field.actions.calculate.is_some() {
+                        order.push(field.name.clone());
+                    }
+                }
+            }
+            let meta = self.document_meta(document);
+            (fields, order, meta, self.pages.len() as u32)
+        })
+    }
+
+    fn run_calculation_chain_impl(
+        &mut self,
+        trigger: &str,
+        selection_changed: bool,
+    ) -> Result<Vec<FieldCalculation>, String> {
+        if self.calculation_plan().1.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(host) = self.js_provider.take() {
+            let result = {
+                let mut provider = DocumentHostProvider {
+                    callback: &host.callback,
+                };
+                self.run_calculation_chain_with_provider(trigger, selection_changed, &mut provider)
+            };
+            self.js_provider = Some(host);
+            return result;
+        }
+        #[cfg(feature = "js-qjs")]
+        {
+            if self.qjs.is_none() {
+                self.qjs = Some(js::qjs::QjsProvider::new().map_err(|error| error.to_string())?);
+            }
+            let mut qjs = self.qjs.take().expect("initialised above");
+            let result =
+                self.run_calculation_chain_with_provider(trigger, selection_changed, &mut qjs);
+            self.qjs = Some(qjs);
+            return result;
+        }
+        #[cfg(not(feature = "js-qjs"))]
+        {
+            let _ = (trigger, selection_changed);
+            Err(js::JsError::Unavailable.to_string())
+        }
+    }
+
+    fn field_calculation_event(
+        &self,
+        field: &FormField,
+        value: &str,
+        page_count: u32,
+        meta: &js::DocumentMeta,
+    ) -> js::FieldEvent {
+        let mut event =
+            js::FieldEvent::new(field.name.clone(), js::JsValue::String(value.to_string()))
+                .with_target(field.name.clone())
+                .with_page(field.page.map(|page| page.saturating_sub(1)))
+                .with_page_count(page_count)
+                .with_document(meta.clone());
+        event.field_type = field_type_name(field).to_string();
+        if let Some(markup) = &field.rich_text {
+            event = event.with_rich_value(vec![markup.clone()]);
+        }
+        event
+    }
+
+    pub(crate) fn run_calculation_chain_with_provider(
+        &mut self,
+        trigger: &str,
+        selection_changed: bool,
+        provider: &mut dyn js::JsProvider,
+    ) -> Result<Vec<FieldCalculation>, String> {
+        let (fields, order, meta, page_count) = self.calculation_plan();
+        let mut outcomes = Vec::new();
+        for name in order {
+            let Some(field) = fields.iter().find(|field| field.name == name).cloned() else {
+                continue;
+            };
+            let is_text = field.field_type == torcular_content::FieldType::Text;
+            let is_combo =
+                field.field_type == torcular_content::FieldType::Choice && field.choice_is_combo;
+            let is_list =
+                field.field_type == torcular_content::FieldType::Choice && !field.choice_is_combo;
+            let list_selection = selection_changed && (trigger.is_empty() || trigger == field.name);
+            if !(is_text || is_combo || (is_list && list_selection)) {
+                continue;
+            }
+            let Some(script) = field.actions.calculate.clone() else {
+                continue;
+            };
+            let saved_pending = self.pending_form_values.get(&field.name).cloned();
+            let base_value = saved_pending
+                .clone()
+                .or_else(|| field.value.clone())
+                .unwrap_or_default();
+            let event = self.field_calculation_event(&field, &base_value, page_count, &meta);
+            let entries = field_entries(&fields, &self.pending_form_values);
+            let calculated = js::run_action(
+                provider,
+                js::ActionKind::Calculate,
+                &event,
+                &script,
+                &entries,
+            )
+            .map_err(|error| error.to_string())?;
+            let mut alerts = calculated.alerts.clone();
+            let mut updates = calculated.updates.clone();
+            if !calculated.accepted {
+                outcomes.push(FieldCalculation {
+                    name: field.name.clone(),
+                    accepted: false,
+                    value: self
+                        .pending_form_values
+                        .get(&field.name)
+                        .cloned()
+                        .or_else(|| field.value.clone()),
+                    formatted: None,
+                    updates,
+                    alerts,
+                });
+                continue;
+            }
+            self.record_action_result(js::ActionKind::Calculate, &field.name, &calculated);
+            let mut value = self
+                .pending_form_values
+                .get(&field.name)
+                .cloned()
+                .unwrap_or_else(|| base_value.clone());
+            let mut accepted = true;
+            if let Some(validate_script) = field.actions.validate.clone() {
+                let validate_event =
+                    self.field_calculation_event(&field, &value, page_count, &meta);
+                let validate_entries = field_entries(&fields, &self.pending_form_values);
+                let validation = js::run_action(
+                    provider,
+                    js::ActionKind::Validate,
+                    &validate_event,
+                    &validate_script,
+                    &validate_entries,
+                )
+                .map_err(|error| error.to_string())?;
+                alerts.extend(validation.alerts.clone());
+                if !validation.accepted {
+                    accepted = false;
+                    match &saved_pending {
+                        Some(previous) => {
+                            self.pending_form_values
+                                .insert(field.name.clone(), previous.clone());
+                        }
+                        None => {
+                            self.pending_form_values.remove(&field.name);
+                        }
+                    }
+                    outcomes.push(FieldCalculation {
+                        name: field.name.clone(),
+                        accepted: false,
+                        value: saved_pending.or_else(|| field.value.clone()),
+                        formatted: None,
+                        updates,
+                        alerts,
+                    });
+                    continue;
+                }
+                self.record_action_result(js::ActionKind::Validate, &field.name, &validation);
+                updates.extend(validation.updates.clone());
+                value = self
+                    .pending_form_values
+                    .get(&field.name)
+                    .cloned()
+                    .unwrap_or(value);
+            }
+            let mut formatted = None;
+            if let Some(format_script) = field.actions.format.clone() {
+                let format_event = self.field_calculation_event(&field, &value, page_count, &meta);
+                let format_entries = field_entries(&fields, &self.pending_form_values);
+                let format = js::run_action(
+                    provider,
+                    js::ActionKind::Format,
+                    &format_event,
+                    &format_script,
+                    &format_entries,
+                )
+                .map_err(|error| error.to_string())?;
+                alerts.extend(format.alerts.clone());
+                updates.extend(format.updates.clone());
+                self.record_action_result(js::ActionKind::Format, &field.name, &format);
+                if let Some(display) = format.value_string() {
+                    formatted = Some(display);
+                }
+            }
+            outcomes.push(FieldCalculation {
+                name: field.name.clone(),
+                accepted,
+                value: self
+                    .pending_form_values
+                    .get(&field.name)
+                    .cloned()
+                    .or_else(|| Some(value)),
+                formatted,
+                updates,
+                alerts,
+            });
+        }
+        Ok(outcomes)
+    }
+
     /// Resolves the named field's `/A` `/SubmitForm` action (or the
     /// document-level AcroForm submit action when `field_name` is None)
     /// and builds the submit request payload.
@@ -445,13 +675,19 @@ impl TorcularDocument {
         let mut event = js::FieldEvent::new(field.name.clone(), js::JsValue::String(current_value))
             .with_target(field.name.clone())
             .with_page(field.page.map(|page| page.saturating_sub(1)))
-            .with_page_count(self.pages.len() as u32);
+            .with_page_count(self.pages.len() as u32)
+            .with_document(self.document_meta(form_document));
         event.field_type = field_type_name(field).to_string();
         if let Some(markup) = &field.rich_text {
             event = event.with_rich_value(vec![markup.clone()]);
         }
         if let Some((change, start, end)) = keystroke {
             event = event.with_change(change).with_selection(start, end);
+            if field.rich_text.is_some() {
+                event = event
+                    .with_rich_change(vec![change.to_string()])
+                    .with_rich_change_ex(vec![change.to_string()]);
+            }
         }
         let entries = field_entries(&fields, &self.pending_form_values);
         Ok((kind, event, script, entries))
@@ -463,7 +699,11 @@ impl TorcularDocument {
         field_name: &str,
         result: &js::ActionResult,
     ) {
-        if kind == js::ActionKind::Validate && !result.accepted {
+        if matches!(
+            kind,
+            js::ActionKind::Calculate | js::ActionKind::Validate | js::ActionKind::Keystroke
+        ) && !result.accepted
+        {
             return;
         }
         for update in &result.updates {
@@ -488,7 +728,10 @@ impl TorcularDocument {
         entries: &[js::FieldEntry],
     ) -> Result<js::ActionResult, String> {
         if let Some(host) = self.js_provider.as_mut() {
-            return js::run_action(host, kind, event, script, entries)
+            let mut provider = DocumentHostProvider {
+                callback: &host.callback,
+            };
+            return js::run_action(&mut provider, kind, event, script, entries)
                 .map_err(|error| error.to_string());
         }
         #[cfg(feature = "js-qjs")]
@@ -516,6 +759,10 @@ impl TorcularDocument {
             self.field_action_context(field_name, action, keystroke)?;
         let result = self.run_js_action(kind, &event, &script, &entries)?;
         self.record_action_result(kind, field_name, &result);
+        if (kind == js::ActionKind::Validate && result.accepted) || result.calculate_now {
+            let selection_changed = kind == js::ActionKind::Validate;
+            let _ = self.run_calculation_chain_impl(field_name, selection_changed)?;
+        }
         Ok(result)
     }
 
@@ -531,7 +778,48 @@ impl TorcularDocument {
     }
 
     pub(crate) fn document_actions_impl(&self) -> torcular_content::DocumentActions {
-        self.with_action_document(torcular_content::document_actions)
+        self.with_action_document(|document| {
+            let mut actions = torcular_content::document_actions(document);
+            if !actions.events.contains_key("DP") {
+                if let Some(script) = catalog_event_script(document, b"DP") {
+                    actions.events.insert("DP".to_string(), script);
+                }
+            }
+            actions
+        })
+    }
+
+    fn document_meta(&self, document: &Document) -> js::DocumentMeta {
+        let metadata = document_metadata(document);
+        let file_size = self
+            .source
+            .as_ref()
+            .map(|source| source.bytes.len() as f64)
+            .or_else(|| {
+                self.lazy
+                    .as_ref()
+                    .map(|lazy| lazy.reader.borrow().buffer.len() as f64)
+            })
+            .unwrap_or(0.0);
+        js::DocumentMeta {
+            title: metadata.title.unwrap_or_default(),
+            author: metadata.author.unwrap_or_default(),
+            subject: metadata.subject.unwrap_or_default(),
+            keywords: metadata.keywords.unwrap_or_default(),
+            creator: metadata.creator.unwrap_or_default(),
+            producer: metadata.producer.unwrap_or_default(),
+            creation_date: metadata.creation_date.unwrap_or_default(),
+            modification_date: metadata.modification_date.unwrap_or_default(),
+            file_name: String::new(),
+            file_size,
+            url: String::new(),
+            path: String::new(),
+            dirty: !self.pending_form_values.is_empty(),
+        }
+    }
+
+    fn action_document_meta(&self) -> js::DocumentMeta {
+        self.with_action_document(|document| self.document_meta(document))
     }
 
     fn action_entries(&self) -> Vec<js::FieldEntry> {
@@ -610,9 +898,13 @@ impl TorcularDocument {
         let event = js::FieldEvent::new("", js::JsValue::Null)
             .with_event_name(event_name)
             .with_page(page)
-            .with_page_count(self.pages.len() as u32);
+            .with_page_count(self.pages.len() as u32)
+            .with_document(self.action_document_meta());
         let result = self.run_js_action(kind, &event, script, &entries)?;
         self.record_action_result(kind, "", &result);
+        if result.calculate_now {
+            let _ = self.run_calculation_chain_impl("", false)?;
+        }
         Ok(result)
     }
 
@@ -631,10 +923,14 @@ impl TorcularDocument {
         let entries = self.action_entries();
         let event = js::FieldEvent::new("", js::JsValue::Null)
             .with_event_name(name)
-            .with_page_count(self.pages.len() as u32);
+            .with_page_count(self.pages.len() as u32)
+            .with_document(self.action_document_meta());
         let result = js::run_action(provider, kind, &event, &script, &entries)
             .map_err(|error| error.to_string())?;
         self.record_action_result(kind, "", &result);
+        if result.calculate_now {
+            let _ = self.run_calculation_chain_with_provider("", false, provider)?;
+        }
         Ok(result)
     }
 
@@ -650,10 +946,34 @@ impl TorcularDocument {
         let event = js::FieldEvent::new("", js::JsValue::Null)
             .with_event_name(name)
             .with_page(Some(page_index))
-            .with_page_count(self.pages.len() as u32);
+            .with_page_count(self.pages.len() as u32)
+            .with_document(self.action_document_meta());
         let result = js::run_action(provider, kind, &event, &script, &entries)
             .map_err(|error| error.to_string())?;
         self.record_action_result(kind, "", &result);
+        if result.calculate_now {
+            let _ = self.run_calculation_chain_with_provider("", false, provider)?;
+        }
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_field_keystroke_with_provider(
+        &mut self,
+        field_name: &str,
+        change: &str,
+        selection_start: i64,
+        selection_end: i64,
+        provider: &mut dyn js::JsProvider,
+    ) -> Result<js::ActionResult, String> {
+        let (kind, event, script, entries) = self.field_action_context(
+            field_name,
+            "keystroke",
+            Some((change, selection_start, selection_end)),
+        )?;
+        let result = js::run_action(provider, kind, &event, &script, &entries)
+            .map_err(|error| error.to_string())?;
+        self.record_action_result(kind, field_name, &result);
         Ok(result)
     }
 
@@ -668,8 +988,144 @@ impl TorcularDocument {
         let result = js::run_action(provider, kind, &event, &script, &entries)
             .map_err(|error| error.to_string())?;
         self.record_action_result(kind, field_name, &result);
+        if (kind == js::ActionKind::Validate && result.accepted) || result.calculate_now {
+            let selection_changed = kind == js::ActionKind::Validate;
+            let _ =
+                self.run_calculation_chain_with_provider(field_name, selection_changed, provider)?;
+        }
         Ok(result)
     }
+}
+
+struct DocumentHostProvider<'a> {
+    callback: &'a js_sys::Function,
+}
+
+impl js::JsProvider for DocumentHostProvider<'_> {
+    fn eval(&mut self, request: &js::JsRequest<'_>) -> Result<js::JsValue, js::JsError> {
+        let result = self
+            .callback
+            .call3(
+                &JsValue::NULL,
+                &JsValue::from_str(request.code),
+                &JsValue::from_str(request.action.as_str()),
+                &JsValue::from_str(request.field_name),
+            )
+            .map_err(|thrown| {
+                let (name, message) = thrown_details(&thrown);
+                classify_host_js_error(name.as_deref(), message)
+            })?;
+        if result.is_undefined() {
+            Ok(js::JsValue::Undefined)
+        } else if result.is_null() {
+            Ok(js::JsValue::Null)
+        } else if let Some(value) = result.as_string() {
+            Ok(js::JsValue::String(value))
+        } else if let Some(value) = result.as_bool() {
+            Ok(js::JsValue::Bool(value))
+        } else if let Some(value) = result.as_f64() {
+            Ok(js::JsValue::Number(value))
+        } else {
+            Err(js::JsError::UnsupportedValue("object"))
+        }
+    }
+}
+
+fn thrown_details(thrown: &JsValue) -> (Option<String>, String) {
+    if let Some(text) = thrown.as_string() {
+        return (None, text);
+    }
+    let name = js_sys::Reflect::get(thrown, &JsValue::from_str("name"))
+        .ok()
+        .and_then(|value| value.as_string());
+    let message = js_sys::Reflect::get(thrown, &JsValue::from_str("message"))
+        .ok()
+        .and_then(|value| value.as_string());
+    match (name, message) {
+        (Some(name), Some(message)) if !message.is_empty() => {
+            (Some(name.clone()), format!("{name}: {message}"))
+        }
+        (Some(name), _) => (Some(name.clone()), name),
+        (None, Some(message)) => (None, message),
+        (None, None) => (None, format!("host JavaScript threw {thrown:?}")),
+    }
+}
+
+pub(crate) fn classify_host_js_error(name: Option<&str>, message: String) -> js::JsError {
+    let lower_name = name.unwrap_or("").to_ascii_lowercase();
+    let lower_message = message.to_ascii_lowercase();
+    if lower_name == "timeouterror"
+        || lower_message.contains("timed out")
+        || lower_message.contains("timeout")
+        || lower_message.contains("interrupted")
+    {
+        js::JsError::Timeout
+    } else if lower_name == "quotaexceedederror"
+        || lower_message.contains("out of memory")
+        || lower_message.contains("memory limit")
+    {
+        js::JsError::MemoryLimit
+    } else if lower_name == "syntaxerror" || lower_message.starts_with("syntaxerror") {
+        js::JsError::Compile(message)
+    } else {
+        js::JsError::Runtime(message)
+    }
+}
+
+pub(crate) struct FieldCalculation {
+    pub(crate) name: String,
+    pub(crate) accepted: bool,
+    pub(crate) value: Option<String>,
+    pub(crate) formatted: Option<String>,
+    pub(crate) updates: Vec<js::FieldUpdate>,
+    pub(crate) alerts: Vec<String>,
+}
+
+fn calculation_outcomes_to_js(outcomes: &[FieldCalculation]) -> JsValue {
+    let array = js_sys::Array::new();
+    for outcome in outcomes {
+        let item = js_sys::Object::new();
+        set_property(&item, "name", &JsValue::from_str(&outcome.name));
+        set_property(&item, "accepted", &JsValue::from_bool(outcome.accepted));
+        set_property(
+            &item,
+            "value",
+            &outcome
+                .value
+                .as_deref()
+                .map_or(JsValue::NULL, JsValue::from_str),
+        );
+        set_property(
+            &item,
+            "formatted",
+            &outcome
+                .formatted
+                .as_deref()
+                .map_or(JsValue::NULL, JsValue::from_str),
+        );
+        let updates = js_sys::Array::new();
+        for update in &outcome.updates {
+            let entry = js_sys::Object::new();
+            set_property(&entry, "name", &JsValue::from_str(&update.name));
+            set_property(
+                &entry,
+                "value",
+                &update
+                    .value
+                    .as_field_string()
+                    .map_or(JsValue::NULL, |value| JsValue::from_str(&value)),
+            );
+            updates.push(&entry);
+        }
+        set_property(&item, "updates", &updates);
+        let alerts = js_sys::Array::new();
+        for alert in &outcome.alerts {
+            alerts.push(&JsValue::from_str(alert));
+        }
+        set_property(&item, "alerts", &alerts);
+        array.push(&item);
+    }
+    array.into()
 }
 
 fn field_entries(
@@ -696,6 +1152,38 @@ fn form_field_entry(field: &FormField, pending_value: Option<&str>) -> js::Field
         .with_read_only(field.read_only)
         .with_required(field.required)
         .with_flags(field.flags);
+    if let Some(max_len) = field.max_len {
+        entry = entry.with_max_len(max_len);
+    }
+    if let Some(alignment) = field.alignment {
+        entry = entry.with_alignment(alignment);
+    }
+    if let Some(appearance) = &field.default_appearance {
+        entry = entry.with_default_appearance(appearance.clone());
+    }
+    if !field.widgets.is_empty() {
+        let widgets = field
+            .widgets
+            .iter()
+            .map(|widget| {
+                let mut item = js::FieldWidget::new()
+                    .with_page(widget.page.map(|page| page.saturating_sub(1)));
+                if let Some(rect) = widget.rect {
+                    item = item.with_rect([
+                        rect.left as f64 / 1_000_000.0,
+                        rect.bottom as f64 / 1_000_000.0,
+                        rect.right as f64 / 1_000_000.0,
+                        rect.top as f64 / 1_000_000.0,
+                    ]);
+                }
+                if let Some(state) = &widget.on_state {
+                    item = item.with_export_value(state.clone());
+                }
+                item
+            })
+            .collect();
+        entry = entry.with_widgets(widgets);
+    }
     if let Some(default_value) = &field.default_value {
         entry = entry.with_default_value(js::JsValue::String(default_value.clone()));
     }
@@ -782,5 +1270,76 @@ fn action_result_to_js(result: &js::ActionResult) -> JsValue {
         alerts.push(&JsValue::from_str(alert));
     }
     set_property(&object, "alerts", &alerts);
+    let effects = js_sys::Array::new();
+    for effect in &result.effects {
+        let item = js_sys::Object::new();
+        set_property(&item, "kind", &JsValue::from_str(&effect.kind));
+        set_property(
+            &item,
+            "target",
+            &effect
+                .target
+                .as_deref()
+                .map_or(JsValue::NULL, JsValue::from_str),
+        );
+        set_property(
+            &item,
+            "detail",
+            &effect
+                .detail
+                .as_deref()
+                .map_or(JsValue::NULL, JsValue::from_str),
+        );
+        effects.push(&item);
+    }
+    set_property(&object, "effects", &effects);
+    set_property(
+        &object,
+        "calculateNow",
+        &JsValue::from_bool(result.calculate_now),
+    );
     object.into()
+}
+
+fn resolve_action_object<'a>(
+    document: &'a Document,
+    object: &'a LopdfObject,
+) -> Option<&'a LopdfObject> {
+    let mut current = object;
+    for _ in 0..8 {
+        match current {
+            LopdfObject::Reference(id) => current = document.get_object(*id).ok()?,
+            other => return Some(other),
+        }
+    }
+    None
+}
+
+fn action_javascript(document: &Document, entry: &LopdfObject) -> Option<String> {
+    let action = resolve_action_object(document, entry)?;
+    let dict = action.as_dict().ok()?;
+    if let Some(subtype) = dict.get_opt(b"S").and_then(|object| object.as_name().ok()) {
+        if subtype != b"JavaScript" {
+            return None;
+        }
+    }
+    let script = dict.get_opt(b"JS")?;
+    match resolve_action_object(document, script)? {
+        LopdfObject::String(bytes, _) => Some(torcular_content::metadata::decode_pdf_string(bytes)),
+        LopdfObject::Stream(stream) => {
+            let data = stream.decompressed_content_with_limit(1 << 20).ok()?;
+            Some(torcular_content::metadata::decode_pdf_string(&data))
+        }
+        _ => None,
+    }
+}
+
+fn catalog_event_script(document: &Document, key: &[u8]) -> Option<String> {
+    let catalog = document.catalog().ok()?;
+    let aa = catalog
+        .get_deref(b"AA", document)
+        .ok()
+        .and_then(|object| object.as_dict().ok())?;
+    let entry = aa.get_opt(key)?;
+    action_javascript(document, entry)
 }

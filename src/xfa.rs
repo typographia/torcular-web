@@ -52,7 +52,7 @@ impl XfaScriptHost for ProviderHost<'_> {
     }
 }
 
-fn xfa_outcome_to_js(outcome: &XfaScriptOutcome) -> JsValue {
+fn xfa_outcome_object(outcome: &XfaScriptOutcome) -> js_sys::Object {
     let object = js_sys::Object::new();
     let updates = js_sys::Array::new();
     for update in &outcome.updates {
@@ -90,7 +90,64 @@ fn xfa_outcome_to_js(outcome: &XfaScriptOutcome) -> JsValue {
         "resetData",
         &JsValue::from_bool(outcome.reset_data),
     );
-    object.into()
+    object
+}
+
+fn xfa_outcome_to_js(outcome: &XfaScriptOutcome) -> JsValue {
+    xfa_outcome_object(outcome).into()
+}
+
+fn xfa_field_updates_from_js(
+    updates: &js_sys::Array,
+) -> Result<Vec<torcular_content::torcular_xfa::XfaFieldValue>, JsValue> {
+    let mut out = Vec::with_capacity(updates.length() as usize);
+    for index in 0..updates.length() {
+        let item = updates.get(index);
+        let path = js_sys::Reflect::get(&item, &JsValue::from_str("path"))
+            .ok()
+            .and_then(|value| value.as_string())
+            .filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| js_error(format!("update {index}: missing path")))?;
+        let value = js_sys::Reflect::get(&item, &JsValue::from_str("value"))
+            .ok()
+            .and_then(|value| value.as_string())
+            .ok_or_else(|| js_error(format!("update {index}: missing value")))?;
+        out.push(torcular_content::torcular_xfa::XfaFieldValue { path, value });
+    }
+    Ok(out)
+}
+
+fn xfa_write_report_js(
+    report: &torcular_content::torcular_xfa::FieldUpdateWrite,
+) -> js_sys::Object {
+    let object = js_sys::Object::new();
+    let rows = |values: &[torcular_content::torcular_xfa::XfaFieldValue]| {
+        let array = js_sys::Array::new();
+        for value in values {
+            let item = js_sys::Object::new();
+            set_property(&item, "path", &JsValue::from_str(&value.path));
+            set_property(&item, "value", &JsValue::from_str(&value.value));
+            array.push(&item);
+        }
+        array
+    };
+    set_property(&object, "applied", &rows(&report.applied));
+    set_property(&object, "datasets", &rows(&report.datasets));
+    set_property(&object, "template", &rows(&report.template));
+    let unmatched = js_sys::Array::new();
+    for path in &report.unmatched {
+        unmatched.push(&JsValue::from_str(path));
+    }
+    set_property(&object, "unmatched", &unmatched);
+    let skipped = js_sys::Array::new();
+    for skip in &report.skipped {
+        let item = js_sys::Object::new();
+        set_property(&item, "path", &JsValue::from_str(&skip.path));
+        set_property(&item, "reason", &JsValue::from_str(&skip.reason));
+        skipped.push(&item);
+    }
+    set_property(&object, "skipped", &skipped);
+    object
 }
 
 impl TorcularDocument {
@@ -140,10 +197,7 @@ impl TorcularDocument {
 
     fn xfa_run_configured(
         &mut self,
-        run: impl FnOnce(
-            &XfaForm,
-            &mut dyn XfaScriptHost,
-        ) -> Result<XfaScriptOutcome, XfaScriptError>,
+        run: impl FnOnce(&XfaForm, &mut dyn XfaScriptHost) -> Result<XfaScriptOutcome, XfaScriptError>,
     ) -> Result<XfaScriptOutcome, String> {
         let form = self
             .xfa_form_impl()?
@@ -155,9 +209,8 @@ impl TorcularDocument {
             #[cfg(feature = "js-qjs")]
             {
                 if self.qjs.is_none() {
-                    self.qjs = Some(
-                        js::qjs::QjsProvider::new().map_err(|error| error.to_string())?,
-                    );
+                    self.qjs =
+                        Some(js::qjs::QjsProvider::new().map_err(|error| error.to_string())?);
                 }
                 let provider = self.qjs.as_mut().expect("initialised above");
                 let mut host = ProviderHost { provider };
@@ -180,8 +233,26 @@ impl TorcularDocument {
         activity: XfaScriptActivity,
         field_path: &str,
     ) -> Result<XfaScriptOutcome, String> {
-        self.xfa_run_configured(|form, host| {
-            form.run_trigger_scripts(activity, field_path, host)
+        self.xfa_run_configured(|form, host| form.run_trigger_scripts(activity, field_path, host))
+    }
+
+    pub(crate) fn write_xfa_updates_impl(
+        &self,
+        updates: &[torcular_content::torcular_xfa::XfaFieldValue],
+        incremental: bool,
+    ) -> Result<(Vec<u8>, torcular_content::torcular_xfa::FieldUpdateWrite), String> {
+        let mode = if incremental {
+            torcular_write::WriteMode::Incremental
+        } else {
+            torcular_write::WriteMode::Full
+        };
+        self.with_editable_source(|source| {
+            match torcular_write::xfa_datasets::write_with_field_updates(source, updates, mode)
+                .map_err(|error| error.to_string())?
+            {
+                Some(result) => Ok(result),
+                None => Err("document has no /XFA entry".to_string()),
+            }
         })
     }
 }
@@ -312,7 +383,11 @@ impl TorcularDocument {
 
     /// Runs an explicit trigger by activity name (`validate`, `click`,
     /// `mouseEnter`, `mouseExit`, `change`, …) for `field_path`.
-    pub fn xfa_run_trigger(&mut self, activity: &str, field_path: &str) -> Result<JsValue, JsValue> {
+    pub fn xfa_run_trigger(
+        &mut self,
+        activity: &str,
+        field_path: &str,
+    ) -> Result<JsValue, JsValue> {
         let activity = XfaScriptActivity::from_name(activity)
             .ok_or_else(|| js_error(format!("unknown XFA script activity {activity:?}")))?;
         self.xfa_run_trigger_js(activity, field_path)
@@ -329,6 +404,68 @@ impl TorcularDocument {
         self.xfa_run_trigger_js(activity, field_path)
     }
 
+    /// Persists `{path, value}` updates into the document's `/XFA` packets
+    /// (`datasets` leaves and template defaults) and returns the saved PDF
+    /// bytes.  Requires editing mode (`open_for_editing`).
+    pub fn xfa_write_updates(
+        &self,
+        updates: js_sys::Array,
+        incremental: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        let updates = xfa_field_updates_from_js(&updates)?;
+        self.write_xfa_updates_impl(&updates, incremental)
+            .map(|(bytes, _)| bytes)
+            .map_err(js_error)
+    }
+
+    /// Runs the XFA load lifecycle and writes the resulting field updates back
+    /// into the PDF packets.  Returns `{updates, executed, skipped, resetData,
+    /// bytes, write}`.  Never called implicitly by render.
+    pub fn xfa_run_load_scripts_and_write(
+        &mut self,
+        incremental: bool,
+    ) -> Result<JsValue, JsValue> {
+        let outcome = self.run_xfa_load_scripts_configured().map_err(js_error)?;
+        let (bytes, report) = self
+            .write_xfa_updates_impl(&outcome.updates, incremental)
+            .map_err(js_error)?;
+        let object = xfa_outcome_object(&outcome);
+        set_property(
+            &object,
+            "bytes",
+            &js_sys::Uint8Array::from(bytes.as_slice()).into(),
+        );
+        set_property(&object, "write", &xfa_write_report_js(&report));
+        Ok(object.into())
+    }
+
+    /// Runs one explicit trigger and writes its field updates back into the
+    /// PDF packets.  Returns the same shape as
+    /// [`Self::xfa_run_load_scripts_and_write`].
+    pub fn xfa_run_trigger_and_write(
+        &mut self,
+        activity: &str,
+        field_path: &str,
+        incremental: bool,
+    ) -> Result<JsValue, JsValue> {
+        let activity = XfaScriptActivity::from_name(activity)
+            .ok_or_else(|| js_error(format!("unknown XFA script activity {activity:?}")))?;
+        let outcome = self
+            .run_xfa_trigger_configured(activity, field_path)
+            .map_err(js_error)?;
+        let (bytes, report) = self
+            .write_xfa_updates_impl(&outcome.updates, incremental)
+            .map_err(js_error)?;
+        let object = xfa_outcome_object(&outcome);
+        set_property(
+            &object,
+            "bytes",
+            &js_sys::Uint8Array::from(bytes.as_slice()).into(),
+        );
+        set_property(&object, "write", &xfa_write_report_js(&report));
+        Ok(object.into())
+    }
+
     fn xfa_run_trigger_js(
         &mut self,
         activity: XfaScriptActivity,
@@ -340,7 +477,6 @@ impl TorcularDocument {
         Ok(xfa_outcome_to_js(&outcome))
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -512,7 +648,10 @@ mod tests {
                 &mut provider,
             )
             .unwrap();
-        assert_eq!(seen, vec![(js::ActionKind::Xfa, "form1.body.A".to_string())]);
+        assert_eq!(
+            seen,
+            vec![(js::ActionKind::Xfa, "form1.body.A".to_string())]
+        );
         assert_eq!(outcome.value_for("A"), Some("from host"));
         assert_eq!(outcome.executed.len(), 1);
         assert_eq!(outcome.executed[0].activity, "validate");
@@ -522,13 +661,182 @@ mod tests {
             Ok(js::JsValue::String("TJSX1\nreset=0\n".to_string()))
         });
         let outcome = document
-            .run_xfa_trigger_with_provider(
-                XfaScriptActivity::Click,
-                "form1.body.A",
-                &mut provider,
-            )
+            .run_xfa_trigger_with_provider(XfaScriptActivity::Click, "form1.body.A", &mut provider)
             .unwrap();
         assert_eq!(seen.len(), 2);
         assert_eq!(outcome.executed[0].activity, "click");
+    }
+
+    fn xfa_pdf_with_datasets(template: &str, datasets: &str) -> Vec<u8> {
+        let mut document = LopdfDocument::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {},
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let template_stream =
+            document.add_object(Stream::new(dictionary! {}, template.as_bytes().to_vec()));
+        let datasets_stream =
+            document.add_object(Stream::new(dictionary! {}, datasets.as_bytes().to_vec()));
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => Vec::<Object>::new(),
+            "XFA" => Object::Array(vec![
+                Object::string_literal(b"template".to_vec()),
+                Object::Reference(template_stream),
+                Object::string_literal(b"datasets".to_vec()),
+                Object::Reference(datasets_stream),
+            ]),
+        });
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+            "NeedsRendering" => true,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn script_updates_persist_into_template_and_datasets_for_save() {
+        let bytes = xfa_pdf(FORMCALC_TEMPLATE);
+        let mut document = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let outcome = document.run_xfa_load_scripts_configured().unwrap();
+        assert_eq!(outcome.value_for("C"), Some("3"));
+        let (saved, report) = document
+            .write_xfa_updates_impl(&outcome.updates, false)
+            .unwrap();
+        assert!(report
+            .template
+            .iter()
+            .any(|value| value.path == "form1.body.C"));
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let form = reloaded.xfa_form_impl().unwrap().unwrap();
+        let template = form.packet("template").unwrap();
+        assert!(template.contains("<text>3</text>"), "{template}");
+        assert!(!template.contains("<text>0</text>"), "{template}");
+
+        let trigger = document
+            .run_xfa_trigger_configured(XfaScriptActivity::Click, "form1.body.Trigger")
+            .unwrap();
+        assert_eq!(trigger.value_for("Trigger"), Some("clicked"));
+        let (saved, _) = document
+            .write_xfa_updates_impl(&trigger.updates, true)
+            .unwrap();
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let form = reloaded.xfa_form_impl().unwrap().unwrap();
+        assert!(form
+            .packet("template")
+            .unwrap()
+            .contains("<text>clicked</text>"));
+    }
+
+    #[test]
+    fn script_updates_rewrite_repeated_datasets_and_template_defaults() {
+        const TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet><pageArea name="Page1"><contentArea x="0" y="0" w="400pt" h="400pt"/><medium short="400pt" long="400pt"/></pageArea></pageSet>
+            <subform name="body" x="0" y="0" w="400pt" h="400pt">
+              <subform name="Items" layout="tb" x="0" y="0" w="400pt">
+                <occur initial="2" max="-1"/>
+                <field name="V" x="10pt" y="0pt" w="100pt" h="20pt">
+                  <ui><textEdit/></ui><font typeface="Helvetica"/>
+                  <value><text>0</text></value>
+                </field>
+              </subform>
+              <field name="Total" x="10pt" y="60pt" w="100pt" h="20pt">
+                <ui><textEdit/></ui><font typeface="Helvetica"/>
+                <value><text>0</text></value>
+                <calculate>
+                  <script contentType="application/x-formcalc">this.rawValue = Sum(Items[*].V)</script>
+                </calculate>
+              </field>
+            </subform>
+          </subform>
+        </template>"#;
+        const DATASETS: &str = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+          <xfa:data><form1><body>
+            <Items><V>2</V></Items>
+            <Items><V>3</V></Items>
+          </body></form1></xfa:data>
+        </xfa:datasets>"#;
+        let bytes = xfa_pdf_with_datasets(TEMPLATE, DATASETS);
+        let mut document = TorcularDocument::open_for_editing(&bytes).unwrap();
+        let outcome = document.run_xfa_load_scripts_configured().unwrap();
+        assert_eq!(outcome.value_for("Total"), Some("5"));
+        let mut updates = outcome.updates.clone();
+        updates.push(torcular_content::torcular_xfa::XfaFieldValue {
+            path: "form1.body.Items[1].V".to_string(),
+            value: "second".to_string(),
+        });
+        let (saved, report) = document.write_xfa_updates_impl(&updates, false).unwrap();
+        assert!(report
+            .datasets
+            .iter()
+            .any(|value| value.path == "form1.body.Items[1].V"));
+        assert!(report
+            .template
+            .iter()
+            .any(|value| value.path == "form1.body.Total"));
+        let reloaded = TorcularDocument::open(&saved).unwrap();
+        let form = reloaded.xfa_form_impl().unwrap().unwrap();
+        let datasets = form.packet("datasets").unwrap();
+        assert!(datasets.contains("<V>2</V>"), "{datasets}");
+        assert!(datasets.contains("<V>second</V>"), "{datasets}");
+        assert!(!datasets.contains("<V>3</V>"), "{datasets}");
+        let template = form.packet("template").unwrap();
+        assert!(template.contains("<text>5</text>"), "{template}");
+    }
+
+    #[cfg(feature = "js-qjs")]
+    #[test]
+    fn js_resolve_node_addresses_a_repeated_instance() {
+        const TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet><pageArea name="Page1"><contentArea x="0" y="0" w="400pt" h="400pt"/><medium short="400pt" long="400pt"/></pageArea></pageSet>
+            <subform name="body" x="0" y="0" w="400pt" h="400pt">
+              <subform name="Items" layout="tb" x="0" y="0" w="400pt">
+                <occur initial="2" max="-1"/>
+                <field name="V" x="10pt" y="0pt" w="100pt" h="20pt">
+                  <ui><textEdit/></ui><font typeface="Helvetica"/>
+                  <value><text>old</text></value>
+                  <validate>
+                    <script contentType="application/x-javascript">xfa.resolveNode("Items[1].V").rawValue = "resolved"; xfa.form.form1.body.Items[0].V.rawValue = "first";</script>
+                  </validate>
+                </field>
+              </subform>
+            </subform>
+          </subform>
+        </template>"#;
+        let bytes = xfa_pdf(TEMPLATE);
+        let mut document = TorcularDocument::open(&bytes).unwrap();
+        let mut provider = js::qjs::QjsProvider::new().unwrap();
+        let outcome = document
+            .run_xfa_trigger_with_provider(
+                XfaScriptActivity::Validate,
+                "form1.body.Items.V",
+                &mut provider,
+            )
+            .unwrap();
+        assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+        assert_eq!(outcome.value_for("Items[1].V"), Some("resolved"));
+        assert_eq!(outcome.value_for("Items[0].V"), Some("first"));
     }
 }

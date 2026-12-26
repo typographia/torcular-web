@@ -272,6 +272,26 @@ fn render_state_js(vm: &Vm<()>) -> JsValue {
     );
     set_property(
         &object,
+        "fillProfile",
+        JsValue::from_f64(host(HostRegister::FillProfile)),
+    );
+    set_property(
+        &object,
+        "strokeProfile",
+        JsValue::from_f64(host(HostRegister::StrokeProfile)),
+    );
+    set_property(
+        &object,
+        "renderIntent",
+        JsValue::from_f64(host(HostRegister::RenderIntent)),
+    );
+    set_property(
+        &object,
+        "blackPoint",
+        JsValue::from_f64(host(HostRegister::BlackPoint)),
+    );
+    set_property(
+        &object,
         "softMask",
         JsValue::from_f64(host(HostRegister::SoftMask)),
     );
@@ -628,6 +648,26 @@ fn tile_style_js(style: &VmTileStyle) -> JsValue {
         "blendMode",
         JsValue::from_f64(f64::from(style.blend_mode)),
     );
+    set_property(
+        &object,
+        "fillProfile",
+        JsValue::from_f64(f64::from(style.fill_profile)),
+    );
+    set_property(
+        &object,
+        "strokeProfile",
+        JsValue::from_f64(f64::from(style.stroke_profile)),
+    );
+    set_property(
+        &object,
+        "renderIntent",
+        JsValue::from_f64(f64::from(style.render_intent)),
+    );
+    set_property(
+        &object,
+        "blackPoint",
+        JsValue::from_f64(f64::from(style.black_point)),
+    );
     object.into()
 }
 
@@ -906,7 +946,7 @@ impl TorcularPsVm {
         span_js(self.vm.source_span(proc, pc))
     }
 
-    /// Encodes a self-contained `PSVC` v21 checkpoint for the unit host.
+    /// Encodes a self-contained `PSVC` v22 checkpoint for the unit host.
     pub fn checkpoint(&self) -> Result<Vec<u8>, JsValue> {
         self.vm.checkpoint().encode().map_err(error_js)
     }
@@ -1356,7 +1396,7 @@ impl TorcularPsVm {
         soft_mask_js(id, mask)
     }
 
-    /// Encodes a compact `PSPS` v18 page snapshot.  The program IR is kept by
+    /// Encodes a compact `PSPS` v19 page snapshot.  The program IR is kept by
     /// this VM and replaced by its 32-byte digest in the payload, so a page
     /// jump snapshot stays small regardless of program size.
     #[wasm_bindgen(js_name = pageSnapshot)]
@@ -1381,7 +1421,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes a self-contained `PSPC` v20 page content (program IR + context
+    /// Encodes a self-contained `PSPC` v21 page content (program IR + context
     /// + compact VM snapshot).  Unlike `pageSnapshot`, this can be restored
     /// without separately retaining the program IR.
     #[wasm_bindgen(js_name = pageContent)]
@@ -1391,7 +1431,7 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Encodes minimal `PSPC` v20 page content: page program IR + context
+    /// Encodes minimal `PSPC` v21 page content: page program IR + context
     /// registers only (no VM stacks/dicts/save snapshot).  Use this when the
     /// page PS is self-contained and starts from a fresh VM.
     #[wasm_bindgen(js_name = pageProgramContent)]
@@ -1401,13 +1441,13 @@ impl TorcularPsVm {
             .map_err(error_js)
     }
 
-    /// Restores a self-contained `PSPC` v20 page content, replacing the loaded
+    /// Restores a self-contained `PSPC` v21 page content, replacing the loaded
     /// program and VM state.  Debug counters and breakpoints are reset.
     #[wasm_bindgen(js_name = restorePageContent)]
     pub fn restore_page_content(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
         let content = PageContent::decode(bytes).map_err(error_js)?;
         content.restore_vm(&mut self.vm).map_err(error_js)?;
-        self.program = Some(std::sync::Arc::clone(content.program()));
+        self.program = Some(content.shared_program());
         Ok(())
     }
 
