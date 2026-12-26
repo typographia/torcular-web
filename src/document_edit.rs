@@ -294,6 +294,22 @@ fn apply_field_mutation_to_form_field(field: &mut FormField, mutation: &js::Fiel
     if let Some(alignment) = mutation.alignment {
         field.alignment = Some(alignment.clamp(0, 2));
     }
+    for action in &mutation.actions {
+        let slot = match action.trigger.trim().to_ascii_lowercase().as_str() {
+            "k" | "keystroke" => Some(&mut field.actions.keystroke),
+            "f" | "format" => Some(&mut field.actions.format),
+            "v" | "validate" => Some(&mut field.actions.validate),
+            "c" | "calculate" => Some(&mut field.actions.calculate),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            *slot = if action.remove || action.script.trim().is_empty() {
+                None
+            } else {
+                Some(action.script.clone())
+            };
+        }
+    }
     if let Some(default_value) = &mutation.default_value {
         field.default_value = Some(default_value.clone());
     }
