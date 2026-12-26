@@ -222,6 +222,80 @@ fn display_quad_to_user_rect(
     ])
 }
 
+fn added_form_field(name: &str, added: &js::AddedField) -> FormField {
+    let field_type = match added.field_type.as_str() {
+        "text" => torcular_content::FieldType::Text,
+        "button" | "pushbutton" => torcular_content::FieldType::Button,
+        "combobox" | "listbox" => torcular_content::FieldType::Choice,
+        "signature" => torcular_content::FieldType::Signature,
+        _ => torcular_content::FieldType::Unknown,
+    };
+    let to_micro = |value: f64| (value * 1_000_000.0).round() as i64;
+    let rect = torcular_layout::Rect {
+        left: to_micro(added.rect[0]),
+        bottom: to_micro(added.rect[1]),
+        right: to_micro(added.rect[2]),
+        top: to_micro(added.rect[3]),
+    };
+    let page = Some(added.page.saturating_add(1));
+    let widget = torcular_content::forms::FormWidget {
+        rect: Some(rect),
+        page,
+        on_state: None,
+        current_state: None,
+        annotation_flags: Some(4),
+        text_color: None,
+        fill_color: None,
+        border_color: None,
+        border_width: None,
+        border_style: None,
+        rotation: None,
+        caption: None,
+        rollover_caption: None,
+        down_caption: None,
+        icon: None,
+        rollover_icon: None,
+        down_icon: None,
+    };
+    let is_button = field_type == torcular_content::FieldType::Button;
+    FormField {
+        name: name.to_string(),
+        field_type,
+        user_name: None,
+        submit_name: None,
+        value: is_button.then(|| "Off".to_string()),
+        default_value: None,
+        rich_text: None,
+        options: Vec::new(),
+        option_labels: Vec::new(),
+        selected_indices: Vec::new(),
+        top_index: 0,
+        choice_is_combo: added.field_type == "combobox",
+        choice_is_multi: false,
+        rect: Some(rect),
+        page,
+        widgets: vec![widget],
+        flags: 0,
+        read_only: false,
+        required: false,
+        actions: Default::default(),
+        activate_action: None,
+        object_id: None,
+        default_appearance: (!matches!(
+            field_type,
+            torcular_content::FieldType::Signature | torcular_content::FieldType::Button
+        ) || field_type == torcular_content::FieldType::Button && added.field_type != "pushbutton")
+            .then(|| "/Helv 0 Tf 0 g".to_string()),
+        alignment: None,
+        max_len: None,
+        border_width: None,
+        border_style: None,
+        text_color: None,
+        fill_color: None,
+        border_color: None,
+    }
+}
+
 fn apply_field_mutation_to_form_field(field: &mut FormField, mutation: &js::FieldMutation) {
     if mutation.remove_field {
         return;
@@ -886,6 +960,13 @@ impl TorcularDocument {
     /// a parsed field list, in that order (an explicit value wins).
     pub(crate) fn apply_pending_form_fields(&self, document: &Document) -> Vec<FormField> {
         let mut fields = document_form_fields(document);
+        for (name, mutation) in &self.pending_form_mutations {
+            if let Some(added) = &mutation.add_field {
+                if !fields.iter().any(|field| &field.name == name) {
+                    fields.push(added_form_field(name, added));
+                }
+            }
+        }
         fields.retain(|field| {
             !self
                 .pending_form_mutations

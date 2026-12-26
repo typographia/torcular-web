@@ -3083,6 +3083,34 @@ fn field_and_document_actions_receive_page_words_ocgs_and_persist_annotation_fla
 }
 
 #[test]
+fn add_field_mutation_synthesizes_pending_field_and_saves() {
+    let bytes = js_context_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|_request: &js::JsRequest<'_>| {
+        Ok(js::JsValue::String(
+            r#"TJS1:{"rc":true,"value":null,"updates":[{"name":"fresh","value":"Hi"}],"alerts":[],"mutations":[
+                {"name":"fresh","add_field":{"field_type":"text","page":0,"rect":[20,40,220,70]},"flags":0,"user_name":"Fresh"}
+            ]}"#
+            .to_string(),
+        ))
+    });
+    editing
+        .run_field_action_with_provider("first", "validate", &mut provider)
+        .unwrap();
+    let fields = editing.collected_form_fields();
+    let fresh = fields.iter().find(|field| field.name == "fresh").unwrap();
+    assert_eq!(fresh.value.as_deref(), Some("Hi"));
+    assert_eq!(fresh.user_name.as_deref(), Some("Fresh"));
+    let saved = editing.save_with_values_impl(&[], false, false).unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let fields = torcular_content::document_form_fields(&reloaded.document);
+    let fresh = fields.iter().find(|field| field.name == "fresh").unwrap();
+    assert_eq!(fresh.value.as_deref(), Some("Hi"));
+    assert_eq!(fresh.user_name.as_deref(), Some("Fresh"));
+    assert_eq!(fresh.field_type, torcular_content::FieldType::Text);
+}
+
+#[test]
 fn script_context_includes_annotations_for_get_annots() {
     let bytes = include_bytes!("../tests/fixtures/annotation_highlight.pdf").to_vec();
     let document = TorcularDocument::open(&bytes).unwrap();
