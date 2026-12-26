@@ -62,6 +62,14 @@ fn xfa_outcome_object(outcome: &XfaScriptOutcome) -> js_sys::Object {
         updates.push(&item);
     }
     set_property(&object, "updates", &updates);
+    let instance_updates = js_sys::Array::new();
+    for update in &outcome.instance_updates {
+        let item = js_sys::Object::new();
+        set_property(&item, "path", &JsValue::from_str(&update.path));
+        set_property(&item, "count", &JsValue::from_f64(update.count as f64));
+        instance_updates.push(&item);
+    }
+    set_property(&object, "instanceUpdates", &instance_updates);
     let executed = js_sys::Array::new();
     for run in &outcome.executed {
         let item = js_sys::Object::new();
@@ -803,6 +811,47 @@ mod tests {
         assert!(!datasets.contains("<V>3</V>"), "{datasets}");
         let template = form.packet("template").unwrap();
         assert!(template.contains("<text>5</text>"), "{template}");
+    }
+
+    #[cfg(feature = "js-qjs")]
+    #[test]
+    fn js_instance_manager_changes_repeat_count() {
+        const TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet><pageArea name="Page1"><contentArea x="0" y="0" w="400pt" h="400pt"/><medium short="400pt" long="400pt"/></pageArea></pageSet>
+            <subform name="body" x="0" y="0" w="400pt" h="400pt">
+              <subform name="Items" layout="tb" x="0" y="0" w="400pt">
+                <occur initial="2" max="-1"/>
+                <field name="V" x="10pt" y="0pt" w="100pt" h="20pt">
+                  <ui><textEdit/></ui><font typeface="Helvetica"/>
+                  <value><text>item</text></value>
+                </field>
+              </subform>
+              <field name="Go" x="10pt" y="60pt" w="100pt" h="20pt">
+                <ui><textEdit/></ui><font typeface="Helvetica"/>
+                <value><text>idle</text></value>
+                <event activity="click">
+                  <script contentType="application/x-javascript">var m = xfa.form.form1.body.Items.instanceManager; var before = m.count; var added = m.addInstance(1); var removed = m.removeInstance(1); var set = m.setInstances(3); this.rawValue = [before, added, removed, set ? "ok" : "no", m.count].join(",");</script>
+                </event>
+              </field>
+            </subform>
+          </subform>
+        </template>"#;
+        let bytes = xfa_pdf(TEMPLATE);
+        let mut document = TorcularDocument::open(&bytes).unwrap();
+        let mut provider = js::qjs::QjsProvider::new().unwrap();
+        let outcome = document
+            .run_xfa_trigger_with_provider(XfaScriptActivity::Click, "form1.body.Go", &mut provider)
+            .unwrap();
+        assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+        assert_eq!(outcome.value_for("Go"), Some("2,3,2,ok,3"));
+        assert_eq!(
+            outcome.instance_updates,
+            vec![torcular_content::torcular_xfa::XfaInstanceUpdate {
+                path: "form1.body.Items".to_string(),
+                count: 3,
+            }]
+        );
     }
 
     #[cfg(feature = "js-qjs")]
