@@ -2674,3 +2674,352 @@ fn xfa_load_scripts_execute_in_quickjs_and_render_updated_values() {
     assert!(texts.contains("new!"), "{texts}");
     assert!(!texts.contains("old C"), "{texts}");
 }
+
+/// Document/page `/AA` + `/OpenAction`, plus rich/choice/button metadata.
+fn js_actions_pdf() -> Vec<u8> {
+    fn pdf_str(text: &str) -> Object {
+        Object::String(text.as_bytes().to_vec().into(), StringFormat::Literal)
+    }
+    let mut document = LopdfDocument::new();
+    let pages_id = document.new_object_id();
+    let page_id = document.new_object_id();
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let dr_id = document.add_object(dictionary! {
+        "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
+    });
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"0 0 400 300 re S".to_vec()));
+    let action = |document: &mut LopdfDocument, script: &str| {
+        document.add_object(dictionary! {
+            "S" => "JavaScript",
+            "JS" => pdf_str(script),
+        })
+    };
+    let open_action = action(
+        &mut document,
+        "this.getField(\"first\").value = \"opened\"; app.alert(\"open\");",
+    );
+    let save_action = action(&mut document, "this.getField(\"first\").value = \"saved\";");
+    let page_open_action = action(
+        &mut document,
+        "this.getField(\"first\").value = \"page-open\";",
+    );
+    let page_close_action = action(
+        &mut document,
+        "this.getField(\"first\").value = \"page-close\";",
+    );
+    let rich_validate = action(&mut document, "event.value = event.value + '!';");
+
+    let first = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Tx",
+        "T" => pdf_str("first"),
+        "V" => pdf_str("alpha"),
+        "DV" => pdf_str("alpha-default"),
+        "Rect" => vec![
+            Object::Integer(50),
+            Object::Integer(200),
+            Object::Integer(250),
+            Object::Integer(230),
+        ],
+        "P" => Object::Reference(page_id),
+    });
+    let rich = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Tx",
+        "T" => pdf_str("rich"),
+        "V" => pdf_str("plain"),
+        "DV" => pdf_str("plain"),
+        "RV" => pdf_str("<p>plain</p>"),
+        "Ff" => Object::Integer(33_554_432),
+        "Rect" => vec![
+            Object::Integer(50),
+            Object::Integer(150),
+            Object::Integer(250),
+            Object::Integer(180),
+        ],
+        "P" => Object::Reference(page_id),
+        "AA" => dictionary! { "V" => Object::Reference(rich_validate) },
+    });
+    let check = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Btn",
+        "T" => pdf_str("check"),
+        "V" => "Off",
+        "Opt" => Object::Array(vec![pdf_str("Yes")]),
+        "Rect" => vec![
+            Object::Integer(50),
+            Object::Integer(100),
+            Object::Integer(80),
+            Object::Integer(130),
+        ],
+        "P" => Object::Reference(page_id),
+    });
+    let choice = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Ch",
+        "T" => pdf_str("choice"),
+        "V" => pdf_str("b"),
+        "Opt" => Object::Array(vec![
+            Object::Array(vec![pdf_str("a"), pdf_str("Alpha")]),
+            Object::Array(vec![pdf_str("b"), pdf_str("Beta")]),
+        ]),
+        "I" => Object::Integer(1),
+        "Rect" => vec![
+            Object::Integer(100),
+            Object::Integer(100),
+            Object::Integer(250),
+            Object::Integer(130),
+        ],
+        "P" => Object::Reference(page_id),
+    });
+    let fields = vec![
+        Object::Reference(first),
+        Object::Reference(rich),
+        Object::Reference(check),
+        Object::Reference(choice),
+    ];
+    let acroform_id = document.add_object(dictionary! {
+        "Fields" => fields.clone(),
+        "DA" => pdf_str("/Helv 10 Tf 0 g"),
+        "DR" => Object::Reference(dr_id),
+    });
+    document.objects.insert(
+        page_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "Contents" => Object::Reference(content_id),
+            "MediaBox" => vec![0.into(), 0.into(), 400.into(), 300.into()],
+            "Annots" => fields,
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
+            },
+            "AA" => dictionary! {
+                "O" => Object::Reference(page_open_action),
+                "C" => Object::Reference(page_close_action),
+            },
+        }),
+    );
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+        "OpenAction" => Object::Reference(open_action),
+        "AA" => dictionary! { "WS" => Object::Reference(save_action) },
+        "AcroForm" => Object::Reference(acroform_id),
+    });
+    document.trailer.set("Root", catalog_id);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn document_and_page_actions_are_explicit_and_update_pending_state() {
+    let bytes = js_actions_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    // Opening never executes scripts.
+    let first_value = |document: &TorcularDocument| {
+        document
+            .collected_form_fields()
+            .into_iter()
+            .find(|field| field.name == "first")
+            .and_then(|field| field.value)
+            .unwrap_or_default()
+    };
+    assert_eq!(first_value(&editing), "alpha");
+    let actions = editing.document_actions_impl();
+    assert!(actions
+        .open
+        .as_deref()
+        .is_some_and(|script| script.contains("opened")));
+    assert!(actions
+        .events
+        .get("WS")
+        .is_some_and(|script| script.contains("saved")));
+    let page_actions = actions.pages.get(&1).expect("page 1 /AA");
+    assert!(page_actions
+        .open
+        .as_deref()
+        .is_some_and(|script| script.contains("page-open")));
+    assert!(page_actions
+        .close
+        .as_deref()
+        .is_some_and(|script| script.contains("page-close")));
+
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::OpenAction);
+        assert!(
+            request.code.contains("name: \"OpenAction\""),
+            "{}",
+            request.code
+        );
+        assert!(request.code.contains("type: \"Doc\""), "{}", request.code);
+        assert!(
+            request.code.contains("event.target = doc;"),
+            "{}",
+            request.code
+        );
+        assert!(request
+            .code
+            .contains("this.getField(\"first\").value = \"opened\";"));
+        assert!(request
+            .code
+            .contains("__fields[\"rich\"].rich_text = \"<p>plain</p>\";"));
+        assert!(request.code.contains(
+            "__fields[\"choice\"].items = [{ displayValue: \"Alpha\", exportValue: \"a\" }, { displayValue: \"Beta\", exportValue: \"b\" }];"
+        ));
+        assert!(request
+            .code
+            .contains("__fields[\"check\"].export_values = [\"Yes\"];"));
+        Ok(js::JsValue::String(
+            "TJS1:{\"rc\":true,\"value\":\"opened\",\"updates\":[{\"name\":\"first\",\"value\":\"opened\"}],\"alerts\":[\"open\"]}"
+                .to_string(),
+        ))
+    });
+    let result = editing
+        .run_document_action_with_provider("open", &mut provider)
+        .unwrap();
+    assert!(result.accepted);
+    assert_eq!(result.value_string().as_deref(), Some("opened"));
+    assert_eq!(result.update_string("first").as_deref(), Some("opened"));
+    assert_eq!(result.alerts, ["open"]);
+    assert_eq!(first_value(&editing), "opened");
+
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::DocumentEvent);
+        assert!(
+            request.code.contains("name: \"WillSave\""),
+            "{}",
+            request.code
+        );
+        assert!(request.code.contains("type: \"Doc\""), "{}", request.code);
+        assert!(request
+            .code
+            .contains("this.getField(\"first\").value = \"saved\";"));
+        Ok(js::JsValue::String(
+            "TJS1:{\"rc\":true,\"value\":null,\"updates\":[{\"name\":\"first\",\"value\":\"saved\"}],\"alerts\":[]}"
+                .to_string(),
+        ))
+    });
+    let result = editing
+        .run_document_action_with_provider("WillSave", &mut provider)
+        .unwrap();
+    assert!(result.accepted);
+    assert_eq!(first_value(&editing), "saved");
+
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::PageOpen);
+        assert!(
+            request.code.contains("name: \"PageOpen\""),
+            "{}",
+            request.code
+        );
+        assert!(request.code.contains("type: \"Page\""), "{}", request.code);
+        assert!(
+            request.code.contains("event.target = page;"),
+            "{}",
+            request.code
+        );
+        assert!(
+            request.code.contains("var page = { pageNum: 0 };"),
+            "{}",
+            request.code
+        );
+        assert!(request
+            .code
+            .contains("this.getField(\"first\").value = \"page-open\";"));
+        Ok(js::JsValue::String(
+            "TJS1:{\"rc\":true,\"value\":null,\"updates\":[{\"name\":\"first\",\"value\":\"page-open\"}],\"alerts\":[]}"
+                .to_string(),
+        ))
+    });
+    editing
+        .run_page_action_with_provider(1, "PageOpen", &mut provider)
+        .unwrap();
+    assert_eq!(first_value(&editing), "page-open");
+
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::PageClose);
+        assert!(
+            request.code.contains("name: \"PageClose\""),
+            "{}",
+            request.code
+        );
+        assert!(request
+            .code
+            .contains("this.getField(\"first\").value = \"page-close\";"));
+        Ok(js::JsValue::String(
+            "TJS1:{\"rc\":true,\"value\":null,\"updates\":[{\"name\":\"first\",\"value\":\"page-close\"}],\"alerts\":[]}"
+                .to_string(),
+        ))
+    });
+    editing
+        .run_page_action_with_provider(1, "close", &mut provider)
+        .unwrap();
+    assert_eq!(first_value(&editing), "page-close");
+
+    assert!(editing.document_action_event("bogus").is_err());
+    assert!(editing.page_action_script(0, "open").is_err());
+    let empty = TorcularDocument::open_for_editing(&sample_pdf()).unwrap();
+    assert!(empty.document_actions_impl().is_empty());
+}
+
+#[test]
+fn field_action_context_exposes_rich_choice_button_and_default_metadata() {
+    let bytes = js_actions_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::Validate);
+        assert!(request
+            .code
+            .contains("__fields[\"rich\"].rich_text = \"<p>plain</p>\";"));
+        assert!(request
+            .code
+            .contains("__fields[\"rich\"].flags = 33554432;"));
+        assert!(request
+            .code
+            .contains("__fields[\"rich\"].default_value = \"plain\";"));
+        assert!(request
+            .code
+            .contains("__fields[\"rich\"].has_default = true;"));
+        assert!(request
+            .code
+            .contains("__fields[\"choice\"].selected_indices = [1];"));
+        assert!(request
+            .code
+            .contains("__fields[\"check\"].export_values = [\"Yes\"];"));
+        assert!(request.code.contains("richValue: [\"<p>plain</p>\"]"));
+        Ok(js::JsValue::String(
+            "TJS1:{\"rc\":true,\"value\":\"plain!\",\"updates\":[],\"alerts\":[]}".to_string(),
+        ))
+    });
+    let result = editing
+        .run_field_action_with_provider("rich", "validate", &mut provider)
+        .unwrap();
+    assert!(result.accepted);
+    assert_eq!(result.value_string().as_deref(), Some("plain!"));
+    let fields = editing.collected_form_fields();
+    assert_eq!(
+        fields
+            .iter()
+            .find(|field| field.name == "rich")
+            .and_then(|field| field.value.as_deref()),
+        Some("plain!")
+    );
+}

@@ -262,6 +262,86 @@ impl TorcularDocument {
         Ok(result.accepted)
     }
 
+    /// JavaScript actions exposed by the catalog and pages as
+    /// `{open, events, pages}`; `events` keeps the raw `/AA` keys (`WC`,
+    /// `WS`, `DS`, `WP`) and `pages` is keyed by the 1-based page number.
+    /// Merely listing actions never executes them.
+    #[wasm_bindgen(js_name = documentActions)]
+    pub fn document_actions(&self) -> js_sys::Object {
+        let actions = self.document_actions_impl();
+        let object = js_sys::Object::new();
+        set_optional_string(&object, "open", actions.open.as_deref());
+        let events = js_sys::Object::new();
+        for (event, script) in &actions.events {
+            set_property(&events, event, &JsValue::from_str(script));
+        }
+        set_property(&object, "events", &events);
+        let pages = js_sys::Object::new();
+        for (number, page) in &actions.pages {
+            let item = js_sys::Object::new();
+            set_optional_string(&item, "open", page.open.as_deref());
+            set_optional_string(&item, "close", page.close.as_deref());
+            let value: JsValue = item.into();
+            set_property(&pages, &number.to_string(), &value);
+        }
+        set_property(&object, "pages", &pages);
+        object
+    }
+
+    /// Explicitly runs the catalog `/OpenAction` JavaScript (if present) and
+    /// returns `{accepted, rc, value, updates, alerts}`.  Opening a document
+    /// never runs scripts implicitly.
+    #[wasm_bindgen(js_name = runOpenAction)]
+    pub fn run_open_action(&mut self) -> Result<JsValue, JsValue> {
+        let result = self
+            .run_document_script_from_event("open")
+            .map_err(js_error)?;
+        Ok(action_result_to_js(&result))
+    }
+
+    /// Explicitly runs a catalog `/AA` document event.  Accepts `WillClose`,
+    /// `WillSave`, `DidSave`, `WillPrint`, `DidPrint`, their raw PDF keys
+    /// (`WC`, `WS`, `DS`, `WP`, `DP`) or `open`/`OpenAction`.
+    #[wasm_bindgen(js_name = runDocumentAction)]
+    pub fn run_document_action(&mut self, event: &str) -> Result<JsValue, JsValue> {
+        let result = self
+            .run_document_script_from_event(event)
+            .map_err(js_error)?;
+        Ok(action_result_to_js(&result))
+    }
+
+    /// `runDocumentEvent` alias for [`Self::run_document_action`].
+    pub fn run_document_event(&mut self, event: &str) -> Result<JsValue, JsValue> {
+        self.run_document_action(event)
+    }
+
+    /// Explicitly runs a page `/AA` action (`open` / `PageOpen` or `close` /
+    /// `PageClose`) for the 1-based `page`, returning the action result object.
+    #[wasm_bindgen(js_name = runPageAction)]
+    pub fn run_page_action(&mut self, page: u32, action: &str) -> Result<JsValue, JsValue> {
+        let (kind, name, page_index, script) =
+            self.page_action_script(page, action).map_err(js_error)?;
+        let result = self
+            .run_document_script(kind, name, Some(page_index), &script)
+            .map_err(js_error)?;
+        Ok(action_result_to_js(&result))
+    }
+
+    /// `actionScripts` alias for [`Self::document_actions`].
+    pub fn action_scripts(&self) -> js_sys::Object {
+        self.document_actions()
+    }
+
+    /// Convenience wrapper for the page-open `/AA /O` action.
+    pub fn run_page_open_action(&mut self, page: u32) -> Result<JsValue, JsValue> {
+        self.run_page_action(page, "open")
+    }
+
+    /// Convenience wrapper for the page-close `/AA /C` action.
+    pub fn run_page_close_action(&mut self, page: u32) -> Result<JsValue, JsValue> {
+        self.run_page_action(page, "close")
+    }
+
     /// Resolves the named field's `/A` `/SubmitForm` action (or the
     /// document-level AcroForm submit action when `field_name` is None)
     /// and builds the submit request payload.
@@ -351,42 +431,29 @@ impl TorcularDocument {
             js::ActionKind::Format => field.actions.format.as_deref(),
             js::ActionKind::Validate => field.actions.validate.as_deref(),
             js::ActionKind::Keystroke => field.actions.keystroke.as_deref(),
-            js::ActionKind::Xfa => None,
+            _ => None,
         }
         .ok_or_else(|| format!("field {field_name:?} has no {} action", kind.as_str()))?
         .to_string();
 
-        let mut event = js::FieldEvent::new(
-            field.name.clone(),
-            field
-                .value
-                .clone()
-                .map(js::JsValue::String)
-                .unwrap_or_else(|| js::JsValue::String(String::new())),
-        )
-        .with_target(field.name.clone())
-        .with_page(field.page.map(|page| page.saturating_sub(1)));
+        let current_value = self
+            .pending_form_values
+            .get(&field.name)
+            .cloned()
+            .or_else(|| field.value.clone())
+            .unwrap_or_default();
+        let mut event = js::FieldEvent::new(field.name.clone(), js::JsValue::String(current_value))
+            .with_target(field.name.clone())
+            .with_page(field.page.map(|page| page.saturating_sub(1)))
+            .with_page_count(self.pages.len() as u32);
         event.field_type = field_type_name(field).to_string();
+        if let Some(markup) = &field.rich_text {
+            event = event.with_rich_value(vec![markup.clone()]);
+        }
         if let Some((change, start, end)) = keystroke {
             event = event.with_change(change).with_selection(start, end);
         }
-        let entries = fields
-            .iter()
-            .map(|candidate| {
-                js::FieldEntry::new(
-                    candidate.name.clone(),
-                    candidate
-                        .value
-                        .clone()
-                        .map(js::JsValue::String)
-                        .unwrap_or_else(|| js::JsValue::String(String::new())),
-                )
-                .with_kind(field_kind(candidate))
-                .with_page(candidate.page.map(|page| page.saturating_sub(1)))
-                .with_read_only(candidate.read_only)
-                .with_required(candidate.required)
-            })
-            .collect::<Vec<_>>();
+        let entries = field_entries(&fields, &self.pending_form_values);
         Ok((kind, event, script, entries))
     }
 
@@ -413,6 +480,32 @@ impl TorcularDocument {
         }
     }
 
+    fn run_js_action(
+        &mut self,
+        kind: js::ActionKind,
+        event: &js::FieldEvent,
+        script: &str,
+        entries: &[js::FieldEntry],
+    ) -> Result<js::ActionResult, String> {
+        if let Some(host) = self.js_provider.as_mut() {
+            return js::run_action(host, kind, event, script, entries)
+                .map_err(|error| error.to_string());
+        }
+        #[cfg(feature = "js-qjs")]
+        {
+            if self.qjs.is_none() {
+                self.qjs = Some(js::qjs::QjsProvider::new().map_err(|error| error.to_string())?);
+            }
+            let provider = self.qjs.as_mut().expect("initialised above");
+            js::run_action(provider, kind, event, script, entries)
+                .map_err(|error| error.to_string())
+        }
+        #[cfg(not(feature = "js-qjs"))]
+        {
+            Err(js::JsError::Unavailable.to_string())
+        }
+    }
+
     pub(crate) fn run_field_action_impl(
         &mut self,
         field_name: &str,
@@ -421,26 +514,146 @@ impl TorcularDocument {
     ) -> Result<js::ActionResult, String> {
         let (kind, event, script, entries) =
             self.field_action_context(field_name, action, keystroke)?;
-        let result = if let Some(host) = self.js_provider.as_mut() {
-            js::run_action(host, kind, &event, &script, &entries)
-                .map_err(|error| error.to_string())?
-        } else {
-            #[cfg(feature = "js-qjs")]
-            {
-                if self.qjs.is_none() {
-                    self.qjs =
-                        Some(js::qjs::QjsProvider::new().map_err(|error| error.to_string())?);
-                }
-                let provider = self.qjs.as_mut().expect("initialised above");
-                js::run_action(provider, kind, &event, &script, &entries)
-                    .map_err(|error| error.to_string())?
-            }
-            #[cfg(not(feature = "js-qjs"))]
-            {
-                return Err(js::JsError::Unavailable.to_string());
-            }
-        };
+        let result = self.run_js_action(kind, &event, &script, &entries)?;
         self.record_action_result(kind, field_name, &result);
+        Ok(result)
+    }
+
+    pub(crate) fn with_action_document<T>(&self, f: impl FnOnce(&Document) -> T) -> T {
+        if let Some(lazy) = &self.lazy {
+            if !lazy.reader.borrow().is_sparse() {
+                if let Ok(document) = self.structural_document() {
+                    return f(&document);
+                }
+            }
+        }
+        f(&self.document)
+    }
+
+    pub(crate) fn document_actions_impl(&self) -> torcular_content::DocumentActions {
+        self.with_action_document(torcular_content::document_actions)
+    }
+
+    fn action_entries(&self) -> Vec<js::FieldEntry> {
+        self.with_action_document(|document| {
+            let fields = document_form_fields(document);
+            field_entries(&fields, &self.pending_form_values)
+        })
+    }
+
+    pub(crate) fn document_action_event(
+        &self,
+        event: &str,
+    ) -> Result<(js::ActionKind, &'static str, String), String> {
+        let normalized = event.trim().to_ascii_lowercase();
+        let actions = self.document_actions_impl();
+        if matches!(normalized.as_str(), "open" | "openaction" | "open_action") {
+            let script = actions
+                .open
+                .ok_or_else(|| "document has no /OpenAction JavaScript".to_string())?;
+            return Ok((js::ActionKind::OpenAction, "OpenAction", script));
+        }
+        let (key, name) = match normalized.as_str() {
+            "wc" | "willclose" | "will_close" => ("WC", "WillClose"),
+            "ws" | "willsave" | "will_save" => ("WS", "WillSave"),
+            "ds" | "didsave" | "did_save" => ("DS", "DidSave"),
+            "wp" | "willprint" | "will_print" => ("WP", "WillPrint"),
+            "dp" | "didprint" | "did_print" => ("DP", "DidPrint"),
+            _ => return Err(format!("unknown document action {event:?}")),
+        };
+        let script = actions
+            .events
+            .get(key)
+            .cloned()
+            .ok_or_else(|| format!("document has no {name} JavaScript"))?;
+        Ok((js::ActionKind::DocumentEvent, name, script))
+    }
+
+    pub(crate) fn page_action_script(
+        &self,
+        page: u32,
+        action: &str,
+    ) -> Result<(js::ActionKind, &'static str, u32, String), String> {
+        if page == 0 {
+            return Err("page must be 1-based".to_string());
+        }
+        let normalized = action.trim().to_ascii_lowercase();
+        let (kind, name, want_open) = match normalized.as_str() {
+            "open" | "o" | "pageopen" | "page_open" => (js::ActionKind::PageOpen, "PageOpen", true),
+            "close" | "c" | "pageclose" | "page_close" => {
+                (js::ActionKind::PageClose, "PageClose", false)
+            }
+            _ => return Err(format!("unknown page action {action:?}")),
+        };
+        let actions = self.document_actions_impl();
+        let page_actions = actions
+            .pages
+            .get(&page)
+            .ok_or_else(|| format!("page {page} has no /AA JavaScript"))?;
+        let script = if want_open {
+            page_actions.open.clone()
+        } else {
+            page_actions.close.clone()
+        }
+        .ok_or_else(|| format!("page {page} has no {name} JavaScript"))?;
+        Ok((kind, name, page - 1, script))
+    }
+
+    fn run_document_script(
+        &mut self,
+        kind: js::ActionKind,
+        event_name: &str,
+        page: Option<u32>,
+        script: &str,
+    ) -> Result<js::ActionResult, String> {
+        let entries = self.action_entries();
+        let event = js::FieldEvent::new("", js::JsValue::Null)
+            .with_event_name(event_name)
+            .with_page(page)
+            .with_page_count(self.pages.len() as u32);
+        let result = self.run_js_action(kind, &event, script, &entries)?;
+        self.record_action_result(kind, "", &result);
+        Ok(result)
+    }
+
+    fn run_document_script_from_event(&mut self, event: &str) -> Result<js::ActionResult, String> {
+        let (kind, name, script) = self.document_action_event(event)?;
+        self.run_document_script(kind, name, None, &script)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_document_action_with_provider(
+        &mut self,
+        event: &str,
+        provider: &mut dyn js::JsProvider,
+    ) -> Result<js::ActionResult, String> {
+        let (kind, name, script) = self.document_action_event(event)?;
+        let entries = self.action_entries();
+        let event = js::FieldEvent::new("", js::JsValue::Null)
+            .with_event_name(name)
+            .with_page_count(self.pages.len() as u32);
+        let result = js::run_action(provider, kind, &event, &script, &entries)
+            .map_err(|error| error.to_string())?;
+        self.record_action_result(kind, "", &result);
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_page_action_with_provider(
+        &mut self,
+        page: u32,
+        action: &str,
+        provider: &mut dyn js::JsProvider,
+    ) -> Result<js::ActionResult, String> {
+        let (kind, name, page_index, script) = self.page_action_script(page, action)?;
+        let entries = self.action_entries();
+        let event = js::FieldEvent::new("", js::JsValue::Null)
+            .with_event_name(name)
+            .with_page(Some(page_index))
+            .with_page_count(self.pages.len() as u32);
+        let result = js::run_action(provider, kind, &event, &script, &entries)
+            .map_err(|error| error.to_string())?;
+        self.record_action_result(kind, "", &result);
         Ok(result)
     }
 
@@ -457,6 +670,62 @@ impl TorcularDocument {
         self.record_action_result(kind, field_name, &result);
         Ok(result)
     }
+}
+
+fn field_entries(
+    fields: &[FormField],
+    pending: &std::collections::BTreeMap<String, String>,
+) -> Vec<js::FieldEntry> {
+    fields
+        .iter()
+        .map(|field| {
+            let pending_value = pending.get(&field.name).map(String::as_str);
+            form_field_entry(field, pending_value)
+        })
+        .collect()
+}
+
+fn form_field_entry(field: &FormField, pending_value: Option<&str>) -> js::FieldEntry {
+    let value = pending_value
+        .map(str::to_owned)
+        .or_else(|| field.value.clone())
+        .unwrap_or_default();
+    let mut entry = js::FieldEntry::new(field.name.clone(), js::JsValue::String(value.clone()))
+        .with_kind(field_kind(field))
+        .with_page(field.page.map(|page| page.saturating_sub(1)))
+        .with_read_only(field.read_only)
+        .with_required(field.required)
+        .with_flags(field.flags);
+    if let Some(default_value) = &field.default_value {
+        entry = entry.with_default_value(js::JsValue::String(default_value.clone()));
+    }
+    if let Some(rich_text) = &field.rich_text {
+        entry = entry.with_rich_text(rich_text.clone());
+    }
+    if !field.options.is_empty() || !field.option_labels.is_empty() {
+        entry = entry.with_items(field.options.clone(), field.option_labels.clone());
+    }
+    if !field.selected_indices.is_empty() {
+        entry = entry.with_selected_indices(field.selected_indices.clone());
+    }
+    if field.field_type == torcular_content::FieldType::Button && !field.is_push_button() {
+        let mut exports = field.options.clone();
+        if exports.is_empty() {
+            exports = field
+                .widgets
+                .iter()
+                .filter_map(|widget| widget.on_state.clone())
+                .filter(|state| state != "Off")
+                .collect();
+        }
+        if exports.is_empty() && !value.is_empty() && value != "Off" {
+            exports.push(value);
+        }
+        if !exports.is_empty() {
+            entry = entry.with_export_values(exports);
+        }
+    }
+    entry
 }
 
 fn field_type_name(field: &FormField) -> &'static str {
