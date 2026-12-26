@@ -1417,6 +1417,18 @@ fn form_field_entry(
                 if let Some(color) = border_color {
                     item = item.with_border_color(color);
                 }
+                let border_width = widget_mutation
+                    .and_then(|mutation| mutation.line_width)
+                    .or(widget.border_width);
+                if let Some(width) = border_width {
+                    item = item.with_border_width(width);
+                }
+                let border_style = widget_mutation
+                    .and_then(|mutation| mutation.border_style.as_deref())
+                    .or(widget.border_style.as_deref());
+                if let Some(style) = border_style {
+                    item = item.with_border_style(style);
+                }
                 item
             })
             .collect();
