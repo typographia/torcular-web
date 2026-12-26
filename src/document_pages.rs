@@ -1288,11 +1288,40 @@ fn field_entries(
     pending: &std::collections::BTreeMap<String, String>,
     mutations: &std::collections::BTreeMap<String, js::FieldMutation>,
 ) -> Vec<js::FieldEntry> {
+    let signatures = if fields
+        .iter()
+        .any(|field| field.field_type == torcular_content::FieldType::Signature)
+    {
+        torcular_content::document_signatures(document)
+    } else {
+        Vec::new()
+    };
     fields
         .iter()
         .map(|field| {
             let pending_value = pending.get(&field.name).map(String::as_str);
-            form_field_entry(document, field, pending_value, mutations.get(&field.name))
+            let signature = signatures
+                .iter()
+                .find(|signature| signature.name == field.name)
+                .map(|signature| js::SignatureInfo {
+                    signed: signature.signed,
+                    filter: signature.filter.clone(),
+                    sub_filter: signature.sub_filter.clone(),
+                    signer_name: signature.signer_name.clone(),
+                    signing_time: signature.signing_time.clone(),
+                    reason: signature.reason.clone(),
+                    location: signature.location.clone(),
+                    contact_info: signature.contact_info.clone(),
+                    byte_range: signature.byte_range.clone(),
+                    contents_len: signature.contents_len,
+                });
+            form_field_entry(
+                document,
+                field,
+                pending_value,
+                mutations.get(&field.name),
+                signature,
+            )
         })
         .collect()
 }
@@ -1302,6 +1331,7 @@ fn form_field_entry(
     field: &FormField,
     pending_value: Option<&str>,
     mutation: Option<&js::FieldMutation>,
+    signature: Option<js::SignatureInfo>,
 ) -> js::FieldEntry {
     let value = pending_value
         .map(str::to_owned)
@@ -1313,6 +1343,9 @@ fn form_field_entry(
         .with_read_only(field.read_only)
         .with_required(field.required)
         .with_flags(field.flags);
+    if let Some(signature) = signature {
+        entry = entry.with_signature(signature);
+    }
     if let Some(max_len) = field.max_len {
         entry = entry.with_max_len(max_len);
     }
