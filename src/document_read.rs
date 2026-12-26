@@ -587,7 +587,18 @@ impl TorcularDocument {
             set_optional_string(&actions, "keystroke", field.actions.keystroke.as_deref());
             set_property(&object, "actions", &actions);
             let widgets = js_sys::Array::new();
-            for widget in &field.widgets {
+            let pending_rotation = |index: usize| {
+                if field.read_only {
+                    return None;
+                }
+                self.pending_form_mutations
+                    .get(&field.name)
+                    .and_then(|mutation| {
+                        mutation.widgets.iter().find(|widget| widget.index == index)
+                    })
+                    .and_then(|widget| widget.rotation)
+            };
+            for (widget_index, widget) in field.widgets.iter().enumerate() {
                 let item = js_sys::Object::new();
                 set_property(
                     &item,
@@ -634,6 +645,9 @@ impl TorcularDocument {
                     }
                 } else {
                     set_property(&item, "rect", &JsValue::NULL);
+                }
+                if let Some(rotation) = pending_rotation(widget_index) {
+                    set_property(&item, "rotation", &JsValue::from_f64(rotation as f64));
                 }
                 widgets.push(&item);
             }

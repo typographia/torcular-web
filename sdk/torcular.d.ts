@@ -242,6 +242,8 @@ export interface WidgetInfo {
   page: number;
   onState: string | null;
   currentState: string | null;
+  /** Widget `/MK /R` rotation in degrees (0, 90, 180, 270) when known. */
+  rotation?: number;
 }
 
 /** An AcroForm field. */

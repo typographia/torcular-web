@@ -3835,3 +3835,389 @@ fn host_provider_errors_map_to_timeout_compile_memory_and_runtime() {
     assert_eq!(js::JsError::Timeout.kind(), "timeout");
     assert_eq!(js::JsError::MemoryLimit.kind(), "memory_limit");
 }
+
+/// One read-only text widget whose validate action is `script`.
+fn readonly_validate_form_pdf(script: &str) -> Vec<u8> {
+    fn pdf_str(text: &str) -> Object {
+        Object::String(text.as_bytes().to_vec().into(), StringFormat::Literal)
+    }
+    let mut document = LopdfDocument::new();
+    let pages_id = document.new_object_id();
+    let page_id = document.new_object_id();
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"0 0 200 200 re S".to_vec()));
+    let validate = document.add_object(dictionary! {
+        "S" => "JavaScript",
+        "JS" => pdf_str(script),
+    });
+    let field_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Tx",
+        "T" => pdf_str("locked"),
+        "V" => pdf_str("value"),
+        "Ff" => Object::Integer(1),
+        "Rect" => vec![0.into(), 0.into(), 100.into(), 20.into()],
+        "P" => Object::Reference(page_id),
+        "AA" => dictionary! { "V" => Object::Reference(validate) },
+    });
+    let fields = vec![Object::Reference(field_id)];
+    let acroform_id = document.add_object(dictionary! {
+        "Fields" => fields.clone(),
+    });
+    document.objects.insert(
+        page_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "Contents" => Object::Reference(content_id),
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            "Annots" => fields,
+        }),
+    );
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+        "AcroForm" => Object::Reference(acroform_id),
+    });
+    document.trailer.set("Root", catalog_id);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+fn saved_field_dict<'a>(
+    document: &'a LopdfDocument,
+    name: &str,
+) -> &'a torcular_syntax::lopdf::Dictionary {
+    let fields = torcular_content::document_form_fields(document);
+    let field = fields
+        .iter()
+        .find(|field| field.name == name)
+        .expect("field");
+    document
+        .get_dictionary(field.object_id.expect("indirect field"))
+        .unwrap()
+}
+
+#[test]
+fn event_rich_value_mutation_queues_derives_value_and_saves() {
+    let bytes = js_actions_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::Validate);
+        Ok(js::JsValue::String(
+            r#"TJS1:{"rc":true,"value":null,"updates":[],"alerts":[],"mutations":[
+                {"name":"rich","rich_value":["<b>event</b>"]}
+            ]}"#
+            .to_string(),
+        ))
+    });
+    let result = editing
+        .run_field_action_with_provider("rich", "validate", &mut provider)
+        .unwrap();
+    assert!(result.accepted);
+    let fields = editing.collected_form_fields();
+    let rich = fields.iter().find(|field| field.name == "rich").unwrap();
+    assert_eq!(rich.value.as_deref(), Some("event"));
+    assert_eq!(rich.rich_text.as_deref(), Some("<b>event</b>"));
+    let xml = editing.export_xfdf().unwrap();
+    assert!(xml.contains("<value>event</value>"), "{xml}");
+
+    let saved = editing.save_with_values_impl(&[], false, true).unwrap();
+    assert!(saved.starts_with(&bytes));
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let dict = saved_field_dict(&reloaded.document, "rich");
+    assert_eq!(
+        dict.get(b"RV").unwrap().as_str().unwrap(),
+        b"<b>event</b>".as_slice()
+    );
+    assert_eq!(
+        dict.get(b"V").unwrap().as_str().unwrap(),
+        b"event".as_slice()
+    );
+
+    let saved_full = editing.save_with_values_impl(&[], false, false).unwrap();
+    let reloaded = TorcularDocument::open(&saved_full).unwrap();
+    let fields = torcular_content::document_form_fields(&reloaded.document);
+    let rich = fields.iter().find(|field| field.name == "rich").unwrap();
+    assert_eq!(rich.value.as_deref(), Some("event"));
+    assert_eq!(rich.rich_text.as_deref(), Some("<b>event</b>"));
+}
+
+#[test]
+fn widget_geometry_and_rotation_mutations_queue_pending_state_and_save() {
+    let bytes = js_actions_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::Validate);
+        Ok(js::JsValue::String(
+            r#"TJS1:{"rc":true,"value":null,"updates":[],"alerts":[],"mutations":[
+                {"name":"rich","widgets":[{"index":0,"rect":[20,40,220,90],"rotation":90}]},
+                {"name":"check","widgets":[{"index":0,"rect":[40,30,10,10],"rotation":270}]}
+            ]}"#
+            .to_string(),
+        ))
+    });
+    let result = editing
+        .run_field_action_with_provider("rich", "validate", &mut provider)
+        .unwrap();
+    assert!(result.accepted);
+    let mutation = editing.pending_form_mutations.get("rich").unwrap();
+    assert_eq!(mutation.widgets[0].rect, Some([20.0, 40.0, 220.0, 90.0]));
+    assert_eq!(mutation.widgets[0].rotation, Some(90));
+    let check_mutation = editing.pending_form_mutations.get("check").unwrap();
+    assert_eq!(
+        check_mutation.widgets[0].rect,
+        Some([40.0, 30.0, 10.0, 10.0])
+    );
+    assert_eq!(check_mutation.widgets[0].rotation, Some(270));
+
+    let fields = editing.collected_form_fields();
+    let rich = fields.iter().find(|field| field.name == "rich").unwrap();
+    let rich_rect = rich.widgets[0].rect.unwrap();
+    assert_eq!(
+        (
+            rich_rect.left as f64 / 1_000_000.0,
+            rich_rect.bottom as f64 / 1_000_000.0,
+            rich_rect.right as f64 / 1_000_000.0,
+            rich_rect.top as f64 / 1_000_000.0,
+        ),
+        (20.0, 40.0, 220.0, 90.0)
+    );
+    let check = fields.iter().find(|field| field.name == "check").unwrap();
+    let check_rect = check.widgets[0].rect.unwrap();
+    assert_eq!(
+        (
+            check_rect.left as f64 / 1_000_000.0,
+            check_rect.bottom as f64 / 1_000_000.0,
+            check_rect.right as f64 / 1_000_000.0,
+            check_rect.top as f64 / 1_000_000.0,
+        ),
+        (10.0, 10.0, 40.0, 30.0)
+    );
+
+    let saved = editing.save_with_values_impl(&[], false, true).unwrap();
+    assert!(saved.starts_with(&bytes));
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let rich_dict = saved_field_dict(&reloaded.document, "rich");
+    let mk = rich_dict.get(b"MK").unwrap().as_dict().unwrap();
+    assert_eq!(mk.get(b"R").unwrap().as_i64().unwrap(), 90);
+    let rect = rich_dict.get(b"Rect").unwrap().as_array().unwrap();
+    assert_eq!(rect[0].as_float().unwrap(), 20.0);
+    assert_eq!(rect[2].as_float().unwrap(), 220.0);
+    let ap = rich_dict.get(b"AP").unwrap().as_dict().unwrap();
+    let normal_id = ap.get(b"N").unwrap().as_reference().unwrap();
+    let normal = reloaded
+        .document
+        .get_object(normal_id)
+        .unwrap()
+        .as_stream()
+        .unwrap();
+    let bbox = normal.dict.get(b"BBox").unwrap().as_array().unwrap();
+    assert_eq!(bbox[2].as_float().unwrap(), 200.0);
+    assert_eq!(bbox[3].as_float().unwrap(), 50.0);
+    let content = String::from_utf8_lossy(&normal.get_plain_content().unwrap()).into_owned();
+    assert!(content.contains("0 1 -1 0 200.00 0 cm"), "{content}");
+
+    let check_dict = saved_field_dict(&reloaded.document, "check");
+    let check_mk = check_dict.get(b"MK").unwrap().as_dict().unwrap();
+    assert_eq!(check_mk.get(b"R").unwrap().as_i64().unwrap(), 270);
+    let check_rect = check_dict.get(b"Rect").unwrap().as_array().unwrap();
+    assert_eq!(check_rect[2].as_float().unwrap(), 40.0);
+    assert_eq!(check_rect[3].as_float().unwrap(), 30.0);
+
+    let full = editing.save_with_values_impl(&[], false, false).unwrap();
+    assert!(!full.starts_with(&bytes));
+    let reloaded = TorcularDocument::open(&full).unwrap();
+    let rich_dict = saved_field_dict(&reloaded.document, "rich");
+    assert_eq!(
+        rich_dict
+            .get(b"MK")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"R")
+            .unwrap()
+            .as_i64()
+            .unwrap(),
+        90
+    );
+}
+
+#[test]
+fn rejected_validate_rolls_back_geometry_rotation_and_icon_mutations() {
+    let bytes = js_actions_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|_request: &js::JsRequest<'_>| {
+        Ok(js::JsValue::String(
+            r#"TJS1:{"rc":false,"value":"bad","updates":[],"alerts":["no"],"mutations":[
+                {"name":"rich","widgets":[{"index":0,"rect":[1,2,3,4],"rotation":90}],
+                 "icon_artworks":[{"face":0,"bytes":[255,0,0],"format":"raw-rgb","width":1,"height":1}]}
+            ]}"#
+                .to_string(),
+        ))
+    });
+    let result = editing
+        .run_field_action_with_provider("rich", "validate", &mut provider)
+        .unwrap();
+    assert!(!result.accepted);
+    assert!(editing.pending_form_mutations.is_empty());
+    let fields = editing.collected_form_fields();
+    let rich = fields.iter().find(|field| field.name == "rich").unwrap();
+    let rect = rich.widgets[0].rect.unwrap();
+    assert_eq!(rect.left as f64 / 1_000_000.0, 50.0);
+    assert_eq!(rect.right as f64 / 1_000_000.0, 250.0);
+}
+
+#[test]
+fn readonly_field_ignores_geometry_and_rotation_mutations() {
+    let bytes = readonly_validate_form_pdf("event.value = event.value;");
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::Validate);
+        Ok(js::JsValue::String(
+            r#"TJS1:{"rc":true,"value":null,"updates":[],"alerts":[],"mutations":[
+                {"name":"locked","widgets":[{"index":0,"rect":[10,20,30,40],"rotation":90}]}
+            ]}"#
+            .to_string(),
+        ))
+    });
+    let result = editing
+        .run_field_action_with_provider("locked", "validate", &mut provider)
+        .unwrap();
+    assert!(result.accepted);
+    let fields = editing.collected_form_fields();
+    let locked = fields.iter().find(|field| field.name == "locked").unwrap();
+    let rect = locked.widgets[0].rect.unwrap();
+    assert_eq!(rect.left as f64 / 1_000_000.0, 0.0);
+    assert_eq!(rect.right as f64 / 1_000_000.0, 100.0);
+    let saved = editing.save_with_values_impl(&[], false, true).unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let dict = saved_field_dict(&reloaded.document, "locked");
+    let rect = dict.get(b"Rect").unwrap().as_array().unwrap();
+    assert_eq!(rect[2].as_float().unwrap(), 100.0);
+    assert!(dict.get(b"MK").is_err());
+}
+
+#[test]
+fn icon_artwork_mutation_queues_and_saves_embedded_streams() {
+    let bytes = js_actions_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::Validate);
+        Ok(js::JsValue::String(
+            r#"TJS1:{"rc":true,"value":null,"updates":[],"alerts":[],"mutations":[
+                {"name":"check",
+                 "icon_artworks":[{"face":0,"bytes":[255,0,0],"format":"raw-rgb","width":1,"height":1}],
+                 "widgets":[{"index":0,"icon_artwork":{"face":1,"bytes":[0,255,0,128],"format":"raw-rgba","width":1,"height":1}}]}
+            ]}"#
+                .to_string(),
+        ))
+    });
+    let result = editing
+        .run_field_action_with_provider("rich", "validate", &mut provider)
+        .unwrap();
+    assert!(result.accepted);
+    let mutation = editing.pending_form_mutations.get("check").unwrap();
+    assert_eq!(mutation.icon_artworks.len(), 1);
+    assert_eq!(mutation.icon_artworks[0].face, 0);
+    assert_eq!(mutation.widgets[0].icon_artwork.as_ref().unwrap().face, 1);
+
+    let saved = editing.save_with_values_impl(&[], false, true).unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let dict = saved_field_dict(&reloaded.document, "check");
+    let mk = dict.get(b"MK").unwrap().as_dict().unwrap();
+    let normal_icon = mk.get(b"I").unwrap().as_reference().unwrap();
+    let rollover_icon = mk.get(b"RI").unwrap().as_reference().unwrap();
+    let normal = reloaded
+        .document
+        .get_object(normal_icon)
+        .unwrap()
+        .as_stream()
+        .unwrap();
+    assert_eq!(
+        normal.dict.get(b"Subtype").unwrap().as_name().unwrap(),
+        b"Form"
+    );
+    let resources = normal.dict.get(b"Resources").unwrap().as_dict().unwrap();
+    let image_id = resources
+        .get(b"XObject")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"Im0")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let image = reloaded
+        .document
+        .get_object(image_id)
+        .unwrap()
+        .as_stream()
+        .unwrap();
+    assert_eq!(image.dict.get(b"Width").unwrap().as_i64().unwrap(), 1);
+    assert_eq!(
+        image.dict.get(b"ColorSpace").unwrap().as_name().unwrap(),
+        b"DeviceRGB"
+    );
+    assert!(reloaded
+        .document
+        .get_object(rollover_icon)
+        .unwrap()
+        .as_stream()
+        .is_ok());
+}
+
+#[cfg(feature = "js-qjs")]
+#[test]
+fn quickjs_event_rich_value_and_widget_geometry_pending_state_persist() {
+    let bytes = single_validate_form_pdf(
+        "var w = this.getWidget(0); w.rect = [5, 10, 105, 40]; w.rotation = 90; event.richValue = [\"<b>event</b>\"];",
+    );
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let result = editing
+        .run_field_action_impl("slow", "validate", None)
+        .unwrap();
+    assert!(result.accepted);
+    assert_eq!(result.value_string().as_deref(), Some("event"));
+    let fields = editing.collected_form_fields();
+    let slow = fields.iter().find(|field| field.name == "slow").unwrap();
+    assert_eq!(slow.value.as_deref(), Some("event"));
+    assert_eq!(slow.rich_text.as_deref(), Some("<b>event</b>"));
+    let rect = slow.widgets[0].rect.unwrap();
+    assert_eq!(
+        (
+            rect.left as f64 / 1_000_000.0,
+            rect.bottom as f64 / 1_000_000.0,
+            rect.right as f64 / 1_000_000.0,
+            rect.top as f64 / 1_000_000.0,
+        ),
+        (5.0, 10.0, 105.0, 40.0)
+    );
+
+    let saved = editing.save_with_values_impl(&[], false, true).unwrap();
+    assert!(saved.starts_with(&bytes));
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let dict = saved_field_dict(&reloaded.document, "slow");
+    assert_eq!(
+        dict.get(b"RV").unwrap().as_str().unwrap(),
+        b"<b>event</b>".as_slice()
+    );
+    assert_eq!(
+        dict.get(b"V").unwrap().as_str().unwrap(),
+        b"event".as_slice()
+    );
+    let rect = dict.get(b"Rect").unwrap().as_array().unwrap();
+    assert_eq!(rect[0].as_float().unwrap(), 5.0);
+    assert_eq!(rect[2].as_float().unwrap(), 105.0);
+    let mk = dict.get(b"MK").unwrap().as_dict().unwrap();
+    assert_eq!(mk.get(b"R").unwrap().as_i64().unwrap(), 90);
+}

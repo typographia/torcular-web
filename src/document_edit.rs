@@ -223,6 +223,7 @@ fn display_quad_to_user_rect(
 }
 
 fn apply_field_mutation_to_form_field(field: &mut FormField, mutation: &js::FieldMutation) {
+    let was_read_only = field.read_only;
     if let Some(items) = &mutation.items {
         field.options = items.iter().map(|item| item.export.clone()).collect();
         field.option_labels = items.iter().map(|item| item.display.clone()).collect();
@@ -304,6 +305,29 @@ fn apply_field_mutation_to_form_field(field: &mut FormField, mutation: &js::Fiel
             }
             if let Some(state) = &widget_mutation.current_state {
                 widget.current_state = Some(state.clone());
+            }
+            if !was_read_only {
+                if let Some(rect) = widget_mutation.rect {
+                    if rect.iter().all(|value| value.is_finite()) {
+                        let left = rect[0].min(rect[2]);
+                        let bottom = rect[1].min(rect[3]);
+                        let right = rect[0].max(rect[2]);
+                        let top = rect[1].max(rect[3]);
+                        if right > left && top > bottom {
+                            widget.rect = Some(torcular_layout::Rect::new(
+                                (left * 1_000_000.0).round() as i64,
+                                (bottom * 1_000_000.0).round() as i64,
+                                (right * 1_000_000.0).round() as i64,
+                                (top * 1_000_000.0).round() as i64,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if !was_read_only && widget_mutation.index == 0 {
+            if let Some(widget) = field.widgets.get(widget_mutation.index) {
+                field.rect = widget.rect;
             }
         }
     }
