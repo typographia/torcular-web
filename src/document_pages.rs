@@ -1390,6 +1390,33 @@ fn form_field_entry(
                 if let Some(flags) = widget_annotation_flags {
                     item = item.with_annotation_flags(flags);
                 }
+                let widget_mutation = mutation.and_then(|mutation| {
+                    mutation
+                        .widgets
+                        .iter()
+                        .find(|candidate| candidate.index == widget_index)
+                });
+                let text_color = widget_mutation
+                    .and_then(|mutation| mutation.color.as_ref())
+                    .and_then(rgb)
+                    .or(widget.text_color);
+                if let Some(color) = text_color {
+                    item = item.with_text_color(color);
+                }
+                let fill_color = widget_mutation
+                    .and_then(|mutation| mutation.background.as_ref())
+                    .and_then(rgb)
+                    .or(widget.fill_color);
+                if let Some(color) = fill_color {
+                    item = item.with_fill_color(color);
+                }
+                let border_color = widget_mutation
+                    .and_then(|mutation| mutation.border_color.as_ref())
+                    .and_then(rgb)
+                    .or(widget.border_color);
+                if let Some(color) = border_color {
+                    item = item.with_border_color(color);
+                }
                 item
             })
             .collect();
