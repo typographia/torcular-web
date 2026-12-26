@@ -1709,6 +1709,16 @@ fn field_mutations_to_js(mutations: &[js::FieldMutation]) -> js_sys::Array {
             }
             set_property(&item, "icon_artworks", &artworks);
         }
+        if !mutation.actions.is_empty() {
+            let actions = js_sys::Array::new();
+            for action in &mutation.actions {
+                let entry = js_sys::Object::new();
+                set_property(&entry, "trigger", &JsValue::from_str(&action.trigger));
+                set_property(&entry, "script", &JsValue::from_str(&action.script));
+                actions.push(&entry);
+            }
+            set_property(&item, "actions", &actions);
+        }
         if !mutation.widgets.is_empty() {
             let widgets = js_sys::Array::new();
             for widget in &mutation.widgets {
