@@ -223,6 +223,9 @@ fn display_quad_to_user_rect(
 }
 
 fn apply_field_mutation_to_form_field(field: &mut FormField, mutation: &js::FieldMutation) {
+    if mutation.remove_field {
+        return;
+    }
     let was_read_only = field.read_only;
     if let Some(items) = &mutation.items {
         field.options = items.iter().map(|item| item.export.clone()).collect();
@@ -883,6 +886,12 @@ impl TorcularDocument {
     /// a parsed field list, in that order (an explicit value wins).
     pub(crate) fn apply_pending_form_fields(&self, document: &Document) -> Vec<FormField> {
         let mut fields = document_form_fields(document);
+        fields.retain(|field| {
+            !self
+                .pending_form_mutations
+                .get(&field.name)
+                .is_some_and(|mutation| mutation.remove_field)
+        });
         for field in &mut fields {
             if let Some(mutation) = self.pending_form_mutations.get(&field.name) {
                 apply_field_mutation_to_form_field(field, mutation);

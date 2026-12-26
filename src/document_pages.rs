@@ -764,6 +764,10 @@ impl TorcularDocument {
                 self.pending_form_mutations
                     .insert(mutation.name.clone(), mutation.clone());
             }
+            if mutation.remove_field {
+                self.pending_form_values.remove(&mutation.name);
+                continue;
+            }
             if !updated_names.iter().any(|name| name == &mutation.name) {
                 if let Some(derived) = self.derived_value_for_mutation(mutation) {
                     if derived.is_empty() {
