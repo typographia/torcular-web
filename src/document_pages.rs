@@ -1272,6 +1272,14 @@ fn form_field_entry(
     if let Some(appearance) = &field.default_appearance {
         entry = entry.with_default_appearance(appearance.clone());
     }
+    if let Some(rect) = field.rect {
+        entry = entry.with_rect([
+            rect.left as f64 / 1_000_000.0,
+            rect.bottom as f64 / 1_000_000.0,
+            rect.right as f64 / 1_000_000.0,
+            rect.top as f64 / 1_000_000.0,
+        ]);
+    }
     let annotation_flags = mutation
         .and_then(|mutation| mutation.annotation_flags)
         .or_else(|| crate::js_context::field_annotation_flags(document, field));
