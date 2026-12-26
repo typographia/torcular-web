@@ -502,8 +502,12 @@ impl TorcularDocument {
             };
             let mut user_rect = annotation.rect;
             let mut contents = annotation.contents;
+            let mut author = annotation.author;
+            let mut name = annotation.name;
             let mut color = annotation.color;
             let mut flags = annotation.flags;
+            let mut border_width = annotation.border_width;
+            let mut border_style = annotation.border_style;
             if annotation.id.is_some() {
                 for edit in &self.pending_annotation_edits {
                     if edit.id != annotation.id {
@@ -512,11 +516,23 @@ impl TorcularDocument {
                     if let Some(next) = &edit.contents {
                         contents = Some(next.clone());
                     }
+                    if let Some(next) = &edit.author {
+                        author = Some(next.clone());
+                    }
+                    if let Some(next) = &edit.name {
+                        name = Some(next.clone());
+                    }
                     if let Some(next) = edit.color {
                         color = Some([next[0] as f32, next[1] as f32, next[2] as f32]);
                     }
                     if let Some(next) = edit.flags {
                         flags = next;
+                    }
+                    if let Some(next) = edit.border_width {
+                        border_width = Some(next);
+                    }
+                    if let Some(next) = &edit.border_style {
+                        border_style = Some(next.clone());
                     }
                     if let Some(next) = edit.rect {
                         let to_micro = |value: f64| (value * 1_000_000.0).round() as i64;
@@ -542,11 +558,11 @@ impl TorcularDocument {
                 rect,
                 quad_points,
                 contents,
-                author: annotation.author,
-                name: annotation.name,
+                author,
+                name,
                 uri: annotation.uri,
-                border_width: annotation.border_width,
-                border_style: annotation.border_style,
+                border_width,
+                border_style,
                 border_dash: annotation.border_dash,
                 border_radii: annotation.border_radii,
                 modification_date: annotation.modification_date,

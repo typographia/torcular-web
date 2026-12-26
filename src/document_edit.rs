@@ -1139,6 +1139,10 @@ impl TorcularDocument {
                     id,
                     torcular_write::annot_model::AnnotEdit {
                         contents: edit.contents.clone(),
+                        author: edit.author.clone(),
+                        name: edit.name.clone(),
+                        border_width: edit.border_width,
+                        border_style: edit.border_style.clone(),
                         colour: edit.color.map(|color| {
                             [color[0] as f32, color[1] as f32, color[2] as f32]
                         }),
@@ -1493,6 +1497,8 @@ impl TorcularDocument {
                 border_style: request.style.clone(),
                 flags: request.flags,
                 contents: request.contents.clone(),
+                author: None,
+                name: None,
                 rect: user_rect,
                 strokes: user_strokes,
                 regenerate_appearance: request.regenerate_appearance
