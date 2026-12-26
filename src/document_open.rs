@@ -323,6 +323,7 @@ impl TorcularDocument {
             qjs: None,
             pending_form_values: std::collections::BTreeMap::new(),
             pending_form_mutations: std::collections::BTreeMap::new(),
+            pending_ocg_states: std::collections::BTreeMap::new(),
         })
     }
 }

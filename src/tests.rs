@@ -3107,7 +3107,14 @@ fn quickjs_web_actions_read_page_words_and_ocgs() {
         .unwrap();
     assert_eq!(
         document_result.value_string().as_deref(),
-        Some("2,Layer A,true,Layer B,false,false,true,Hello,world,8")
+        Some("2,Layer A,true,Layer B,true,true,false,Hello,world,8")
+    );
+    assert_eq!(
+        document_result.ocg_mutations,
+        vec![js::OcgStateMutation {
+            name: "Layer B".to_string(),
+            state: true,
+        }]
     );
     let saved = editing.save_with_values_impl(&[], false, true).unwrap();
     let reloaded = TorcularDocument::open(&saved).unwrap();
@@ -3126,6 +3133,50 @@ fn quickjs_web_actions_read_page_words_and_ocgs() {
             .unwrap(),
         36
     );
+    let catalog = reloaded.document.catalog().unwrap();
+    let properties = catalog
+        .get_deref(b"OCProperties", &reloaded.document)
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let all = properties
+        .get_deref(b"OCGs", &reloaded.document)
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let layer_b = all
+        .iter()
+        .find(|item| {
+            item.as_reference().is_ok_and(|id| {
+                reloaded
+                    .document
+                    .get_dictionary(id)
+                    .ok()
+                    .and_then(|dict| dict.get(b"Name").ok())
+                    .and_then(|name| name.as_str().ok())
+                    == Some(b"Layer B".as_slice())
+            })
+        })
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let config = properties
+        .get_deref(b"D", &reloaded.document)
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let on: Vec<_> = config
+        .get_deref(b"ON", &reloaded.document)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item.as_reference().ok())
+        .collect();
+    assert!(on.contains(&layer_b));
+    assert!(config
+        .get_deref(b"OFF", &reloaded.document)
+        .is_err());
 }
 
 #[test]

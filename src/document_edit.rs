@@ -958,9 +958,24 @@ impl TorcularDocument {
         merged.extend(values.iter().cloned());
         let mutations: Vec<js::FieldMutation> =
             self.pending_form_mutations.values().cloned().collect();
+        let ocg_states: Vec<js::OcgStateMutation> = self
+            .pending_ocg_states
+            .iter()
+            .map(|(name, state)| js::OcgStateMutation {
+                name: name.clone(),
+                state: *state,
+            })
+            .collect();
         self.with_editable_source(|source| {
-            write_with_form_state(source, &merged, &mutations, flatten, incremental)
-                .map_err(|error| error.to_string())
+            write_with_document_state(
+                source,
+                &merged,
+                &mutations,
+                &ocg_states,
+                flatten,
+                incremental,
+            )
+            .map_err(|error| error.to_string())
         })
     }
 

@@ -243,7 +243,13 @@ impl TorcularDocument {
                 .ok()
         });
         let document = lazy_document.as_ref().unwrap_or(&self.document);
-        collect_ocg_infos(document)
+        let mut ocgs = collect_ocg_infos(document);
+        for ocg in &mut ocgs {
+            if let Some(state) = self.pending_ocg_states.get(&ocg.name) {
+                ocg.state = *state;
+            }
+        }
+        ocgs
     }
 
     fn page_words(&self, page: u32) -> Result<Vec<js::PageWord>, String> {

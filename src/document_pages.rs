@@ -107,6 +107,7 @@ impl TorcularDocument {
             qjs: None,
             pending_form_values: std::collections::BTreeMap::new(),
             pending_form_mutations: std::collections::BTreeMap::new(),
+            pending_ocg_states: std::collections::BTreeMap::new(),
         })
     }
 
@@ -771,6 +772,10 @@ impl TorcularDocument {
                 }
             }
         }
+        for mutation in &result.ocg_mutations {
+            self.pending_ocg_states
+                .insert(mutation.name.clone(), mutation.state);
+        }
     }
 
     fn run_js_action(
@@ -867,7 +872,9 @@ impl TorcularDocument {
             file_size,
             url: String::new(),
             path: String::new(),
-            dirty: !self.pending_form_values.is_empty() || !self.pending_form_mutations.is_empty(),
+            dirty: !self.pending_form_values.is_empty()
+                || !self.pending_form_mutations.is_empty()
+                || !self.pending_ocg_states.is_empty(),
         }
     }
 
@@ -1602,6 +1609,14 @@ fn action_result_to_js(result: &js::ActionResult) -> JsValue {
         "mutations",
         &field_mutations_to_js(&result.mutations),
     );
+    let ocg_mutations = js_sys::Array::new();
+    for mutation in &result.ocg_mutations {
+        let item = js_sys::Object::new();
+        set_property(&item, "name", &JsValue::from_str(&mutation.name));
+        set_property(&item, "state", &JsValue::from_bool(mutation.state));
+        ocg_mutations.push(&item);
+    }
+    set_property(&object, "ocgMutations", &ocg_mutations);
     object.into()
 }
 

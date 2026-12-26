@@ -541,6 +541,14 @@ export interface ActionRunResult {
   effects: ActionEffect[];
   /** True when the script called `doc.calculateNow()` or `doc.resetForm()`. */
   calculateNow: boolean;
+  /** OCG visibility changes queued for the next save. */
+  ocgMutations: ActionOcgMutation[];
+}
+
+/** One OCG visibility change requested by a JavaScript action. */
+export interface ActionOcgMutation {
+  name: string;
+  state: boolean;
 }
 
 /** One calculated field from the document `/CO` chain. */

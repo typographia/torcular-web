@@ -38,7 +38,7 @@ use torcular_write::annotation::{
     create_ink_annotation, create_text_stamp_annotation, update_free_text_annotation_with_style,
     CaretAnnotation, FreeTextAnnotation, HighlightAnnotation, InkAnnotation, TextStampAnnotation,
 };
-use torcular_write::form_mutate::write_with_form_state;
+use torcular_write::form_mutate::write_with_document_state;
 use torcular_write::formfill::FieldValue;
 use torcular_write::metadata::InfoEdits;
 use torcular_write::redact::{RedactionPlan, RedactionRegion, RedactionReport};
@@ -100,6 +100,8 @@ pub struct TorcularDocument {
     /// Field/widget property mutations queued by JavaScript actions but not
     /// yet written to disk.
     pub(crate) pending_form_mutations: std::collections::BTreeMap<String, js::FieldMutation>,
+    /// Incremental OCG visibility changes queued by JavaScript actions.
+    pub(crate) pending_ocg_states: std::collections::BTreeMap<String, bool>,
 }
 
 /// Annotation data in display space, before JS marshalling.
