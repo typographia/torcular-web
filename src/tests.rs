@@ -2887,6 +2887,247 @@ fn js_actions_pdf() -> Vec<u8> {
     bytes
 }
 
+/// One text field, page text ("Hello world") and two OCGs (Layer B off).
+fn js_context_pdf() -> Vec<u8> {
+    fn pdf_str(text: &str) -> Object {
+        Object::String(text.as_bytes().to_vec().into(), StringFormat::Literal)
+    }
+    let mut document = LopdfDocument::new();
+    let pages_id = document.new_object_id();
+    let page_id = document.new_object_id();
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /Helv 12 Tf 72 700 Td (Hello world) Tj ET".to_vec(),
+    ));
+    let action = |document: &mut LopdfDocument, script: &str| {
+        document.add_object(dictionary! {
+            "S" => "JavaScript",
+            "JS" => pdf_str(script),
+        })
+    };
+    let validate_script = "var field = this.getField(\"first\"); field.display = display.noView; event.value = [doc.getPageNumWords(0), doc.getPageNthWord(0, 0), doc.getPageNthWord(0, 1), doc.getPageNthWordQuads(0, 0).length, doc.getOCGs().length, doc.getOCGByName(\"Layer B\").name, field.hidden, field.print].join(\",\");";
+    let validate = action(&mut document, validate_script);
+    let document_script = "var ocgs = doc.getOCGs(); var readOnly = false; try { ocgs[1].state = true; } catch (error) { readOnly = true; } event.value = [ocgs.length, ocgs[0].name, ocgs[0].state, ocgs[1].name, ocgs[1].state, doc.getOCGByName(\"Layer B\").state, readOnly, doc.getPageNthWord(0, 0), doc.getPageNthWord(0, 1), doc.getPageNthWordQuads(0, 0)[0].length].join(\",\");";
+    let document_action = action(&mut document, document_script);
+    let first = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Tx",
+        "T" => pdf_str("first"),
+        "V" => pdf_str("value"),
+        "F" => Object::Integer(4),
+        "Rect" => vec![
+            Object::Integer(50),
+            Object::Integer(650),
+            Object::Integer(250),
+            Object::Integer(680),
+        ],
+        "P" => Object::Reference(page_id),
+        "AA" => dictionary! { "V" => Object::Reference(validate) },
+    });
+    let layer_a = document.add_object(dictionary! {
+        "Type" => "OCG",
+        "Name" => pdf_str("Layer A"),
+    });
+    let layer_b = document.add_object(dictionary! {
+        "Type" => "OCG",
+        "Name" => pdf_str("Layer B"),
+    });
+    let ocproperties = document.add_object(dictionary! {
+        "OCGs" => vec![Object::Reference(layer_a), Object::Reference(layer_b)],
+        "D" => dictionary! {
+            "Name" => pdf_str("Default"),
+            "BaseState" => "ON",
+            "OFF" => vec![Object::Reference(layer_b)],
+        },
+    });
+    let fields = vec![Object::Reference(first)];
+    let acroform_id = document.add_object(dictionary! {
+        "Fields" => fields.clone(),
+    });
+    document.objects.insert(
+        page_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "Contents" => Object::Reference(content_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Annots" => fields,
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
+            },
+        }),
+    );
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+        "AcroForm" => Object::Reference(acroform_id),
+        "OCProperties" => Object::Reference(ocproperties),
+        "AA" => dictionary! { "WS" => Object::Reference(document_action) },
+    });
+    document.trailer.set("Root", catalog_id);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn field_and_document_actions_receive_page_words_ocgs_and_persist_annotation_flags() {
+    let bytes = js_context_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::Validate);
+        assert!(
+            request
+                .code
+                .contains("__fields[\"first\"].annotation_flags = 4;"),
+            "{}",
+            request.code
+        );
+        assert!(
+            request
+                .code
+                .contains("var __page_text = [{ words: [{ text: \"Hello\""),
+            "{}",
+            request.code
+        );
+        assert!(
+            request.code.contains(
+                "var __ocgs = [{ name: \"Layer A\", state: true }, { name: \"Layer B\", state: false }]"
+            ),
+            "{}",
+            request.code
+        );
+        Ok(js::JsValue::String(
+            "TJS1:{\"rc\":true,\"value\":\"2,Hello,world,1,2,Layer B,true,true\",\"updates\":[],\"alerts\":[],\"mutations\":[{\"name\":\"first\",\"annotation_flags\":36}]}"
+                .to_string(),
+        ))
+    });
+    let result = editing
+        .run_field_action_with_provider("first", "validate", &mut provider)
+        .unwrap();
+    assert!(result.accepted);
+    assert_eq!(
+        result.value_string().as_deref(),
+        Some("2,Hello,world,1,2,Layer B,true,true")
+    );
+    assert_eq!(
+        result
+            .mutations
+            .iter()
+            .find(|mutation| mutation.name == "first")
+            .and_then(|mutation| mutation.annotation_flags),
+        Some(36)
+    );
+    let saved = editing.save_with_values_impl(&[], false, true).unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let first = torcular_content::document_form_fields(&reloaded.document)
+        .into_iter()
+        .find(|field| field.name == "first")
+        .unwrap();
+    assert_eq!(
+        reloaded
+            .document
+            .get_dictionary(first.object_id.unwrap())
+            .unwrap()
+            .get(b"F")
+            .unwrap()
+            .as_i64()
+            .unwrap(),
+        36
+    );
+
+    let mut provider = js::CallbackProvider::new(|request: &js::JsRequest<'_>| {
+        assert_eq!(request.action, js::ActionKind::DocumentEvent);
+        assert!(
+            request.code.contains(
+                "var __ocgs = [{ name: \"Layer A\", state: true }, { name: \"Layer B\", state: false }]"
+            ),
+            "{}",
+            request.code
+        );
+        assert!(
+            request
+                .code
+                .contains("var __page_text = [{ words: [{ text: \"Hello\""),
+            "{}",
+            request.code
+        );
+        Ok(js::JsValue::String(
+            "TJS1:{\"rc\":true,\"value\":\"2,Layer A,true,Layer B,false,false,true,Hello,world,8\",\"updates\":[],\"alerts\":[]}"
+                .to_string(),
+        ))
+    });
+    let document_result = editing
+        .run_document_action_with_provider("WillSave", &mut provider)
+        .unwrap();
+    assert_eq!(
+        document_result.value_string().as_deref(),
+        Some("2,Layer A,true,Layer B,false,false,true,Hello,world,8")
+    );
+}
+
+#[cfg(feature = "js-qjs")]
+#[test]
+fn quickjs_web_actions_read_page_words_and_ocgs() {
+    let bytes = js_context_pdf();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let mut provider = js::qjs::QjsProvider::new().unwrap();
+    let result = editing
+        .run_field_action_with_provider("first", "validate", &mut provider)
+        .unwrap();
+    assert!(result.accepted);
+    assert_eq!(
+        result.value_string().as_deref(),
+        Some("2,Hello,world,1,2,Layer B,true,true")
+    );
+    assert_eq!(
+        result
+            .mutations
+            .iter()
+            .find(|mutation| mutation.name == "first")
+            .and_then(|mutation| mutation.annotation_flags),
+        Some(36)
+    );
+    let document_result = editing
+        .run_document_action_with_provider("WillSave", &mut provider)
+        .unwrap();
+    assert_eq!(
+        document_result.value_string().as_deref(),
+        Some("2,Layer A,true,Layer B,false,false,true,Hello,world,8")
+    );
+    let saved = editing.save_with_values_impl(&[], false, true).unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let first = torcular_content::document_form_fields(&reloaded.document)
+        .into_iter()
+        .find(|field| field.name == "first")
+        .unwrap();
+    assert_eq!(
+        reloaded
+            .document
+            .get_dictionary(first.object_id.unwrap())
+            .unwrap()
+            .get(b"F")
+            .unwrap()
+            .as_i64()
+            .unwrap(),
+        36
+    );
+}
+
 #[test]
 fn document_and_page_actions_are_explicit_and_update_pending_state() {
     let bytes = js_actions_pdf();

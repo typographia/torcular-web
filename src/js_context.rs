@@ -1,0 +1,345 @@
+//! Document context (page words, OCGs, annotation flags) supplied to PDF
+//! JavaScript actions.
+
+use super::*;
+use torcular_syntax::lopdf::Dictionary;
+
+fn resolve_object<'a>(document: &'a Document, object: &'a LopdfObject) -> Option<&'a LopdfObject> {
+    let mut current = object;
+    for _ in 0..16 {
+        match current {
+            LopdfObject::Reference(id) => current = document.get_object(*id).ok()?,
+            other => return Some(other),
+        }
+    }
+    None
+}
+
+fn script_uses_page_text(script: &str) -> bool {
+    script.contains("getPageNumWords") || script.contains("getPageNthWord")
+}
+
+pub(crate) fn field_annotation_flags(document: &Document, field: &FormField) -> Option<u32> {
+    let id = field.object_id?;
+    let dict = document.get_dictionary(id).ok()?;
+    let flags = dict.get_opt(b"F")?.as_i64().ok()?;
+    u32::try_from(flags.max(0)).ok()
+}
+
+fn has_view_intent(document: &Document, dict: &Dictionary) -> bool {
+    match dict.get_deref(b"Intent", document).ok() {
+        None => true,
+        Some(LopdfObject::Array(items)) => items.iter().any(|item| {
+            item.as_name()
+                .is_ok_and(|name| name == b"View" || name == b"All")
+        }),
+        Some(object) => object
+            .as_name()
+            .is_ok_and(|name| name == b"View" || name == b"All"),
+    }
+}
+
+fn select_view_config<'a>(
+    document: &'a Document,
+    properties: &'a Dictionary,
+) -> Option<&'a Dictionary> {
+    if let Some(configs) = properties
+        .get_deref(b"Configs", document)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+    {
+        for entry in configs {
+            let Some(dict) =
+                resolve_object(document, entry).and_then(|object| object.as_dict().ok())
+            else {
+                continue;
+            };
+            if has_view_intent(document, dict) {
+                return Some(dict);
+            }
+        }
+    }
+    properties
+        .get_deref(b"D", document)
+        .ok()
+        .and_then(|object| object.as_dict().ok())
+}
+
+fn apply_state_refs(
+    document: &Document,
+    config: &Dictionary,
+    key: &[u8],
+    state: bool,
+    entries: &mut [(Option<torcular_syntax::ObjectId>, String, bool)],
+    by_id: &std::collections::BTreeMap<torcular_syntax::ObjectId, usize>,
+) {
+    let Some(array) = config
+        .get_deref(key, document)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+    else {
+        return;
+    };
+    for item in array {
+        if let Ok(id) = item.as_reference() {
+            if let Some(index) = by_id.get(&id) {
+                entries[*index].2 = state;
+            }
+        }
+    }
+}
+
+fn collect_ocg_infos(document: &Document) -> Vec<js::OcgInfo> {
+    let Some(catalog) = document.catalog().ok() else {
+        return Vec::new();
+    };
+    let Some(properties) = catalog
+        .get_deref(b"OCProperties", document)
+        .ok()
+        .and_then(|object| object.as_dict().ok())
+    else {
+        return Vec::new();
+    };
+    let Some(all) = properties
+        .get_deref(b"OCGs", document)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+    else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(Option<torcular_syntax::ObjectId>, String, bool)> = Vec::new();
+    let mut by_id = std::collections::BTreeMap::new();
+    for item in all {
+        let id = item.as_reference().ok();
+        let Some(dict) = resolve_object(document, item).and_then(|object| object.as_dict().ok())
+        else {
+            continue;
+        };
+        let name = dict
+            .get_deref(b"Name", document)
+            .ok()
+            .and_then(|object| object.as_str().ok())
+            .map(torcular_content::metadata::decode_pdf_string)
+            .unwrap_or_default();
+        if let Some(id) = id {
+            by_id.insert(id, entries.len());
+        }
+        entries.push((id, name, true));
+    }
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    if let Some(config) = select_view_config(document, properties) {
+        if config
+            .get_opt(b"BaseState")
+            .and_then(|object| object.as_name().ok())
+            .is_some_and(|state| state == b"OFF")
+        {
+            for entry in &mut entries {
+                entry.2 = false;
+            }
+        }
+        apply_state_refs(document, config, b"ON", true, &mut entries, &by_id);
+        apply_state_refs(document, config, b"OFF", false, &mut entries, &by_id);
+        if let Some(pairs) = config
+            .get_deref(b"AS", document)
+            .ok()
+            .and_then(|object| object.as_array().ok())
+        {
+            let mut index = 0;
+            while index < pairs.len() {
+                let entry = &pairs[index];
+                let Some(dict) =
+                    resolve_object(document, entry).and_then(|object| object.as_dict().ok())
+                else {
+                    if let Ok(id) = entry.as_reference() {
+                        if let Some(state) =
+                            pairs.get(index + 1).and_then(|item| item.as_name().ok())
+                        {
+                            if let Some(position) = by_id.get(&id) {
+                                if state == b"ON" {
+                                    entries[*position].2 = true;
+                                } else if state == b"OFF" {
+                                    entries[*position].2 = false;
+                                }
+                            }
+                        }
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    continue;
+                };
+                index += 1;
+                let event = dict
+                    .get_opt(b"Event")
+                    .and_then(|object| object.as_name().ok())
+                    .unwrap_or(b"View");
+                if event != b"View" {
+                    continue;
+                }
+                let Some(ocgs) = dict
+                    .get_deref(b"OCGs", document)
+                    .ok()
+                    .and_then(|object| object.as_array().ok())
+                else {
+                    continue;
+                };
+                let Some(view) = dict
+                    .get_deref(b"View", document)
+                    .ok()
+                    .and_then(|object| object.as_dict().ok())
+                else {
+                    continue;
+                };
+                let on = view
+                    .get_deref(b"ViewState", document)
+                    .ok()
+                    .and_then(|object| object.as_name().ok().map(|state| state != b"OFF"))
+                    .unwrap_or(true);
+                for ocg in ocgs {
+                    if let Ok(id) = ocg.as_reference() {
+                        if let Some(position) = by_id.get(&id) {
+                            entries[*position].2 = on;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (id, _, state) in &mut entries {
+        let Some(id) = id else {
+            continue;
+        };
+        let Ok(dict) = document.get_dictionary(*id) else {
+            continue;
+        };
+        if !has_view_intent(document, dict) {
+            *state = true;
+            continue;
+        }
+        let view_state = dict
+            .get_deref(b"Usage", document)
+            .ok()
+            .and_then(|object| object.as_dict().ok())
+            .and_then(|usage| usage.get_deref(b"View", document).ok())
+            .and_then(|object| object.as_dict().ok())
+            .and_then(|view| view.get_deref(b"ViewState", document).ok())
+            .and_then(|object| object.as_name().ok());
+        if let Some(view_state) = view_state {
+            *state = view_state != b"OFF";
+        }
+    }
+    entries
+        .into_iter()
+        .map(|(_, name, state)| js::OcgInfo { name, state })
+        .collect()
+}
+
+impl TorcularDocument {
+    pub(crate) fn action_ocgs(&self) -> Vec<js::OcgInfo> {
+        let lazy_document = self.lazy.as_ref().and_then(|lazy| {
+            lazy.catalog_document(&self.document, b"OCProperties", &[b"P"])
+                .ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        collect_ocg_infos(document)
+    }
+
+    fn page_words(&self, page: u32) -> Result<Vec<js::PageWord>, String> {
+        let info = self.page_info(page)?.clone();
+        let search = self.fonts.clone();
+        let layout = if let Some(lazy) = &self.lazy {
+            let page_document = lazy.page_document(&self.document, &info)?;
+            let mut interpreter = Interpreter::for_text_with_search(
+                &page_document,
+                info.object_id,
+                info.index,
+                info.page_box.clone(),
+                &search,
+            );
+            interpreter
+                .run_page(&page_document, info.object_id)
+                .map_err(|error| error.message)?;
+            interpreter.finish()
+        } else {
+            let mut interpreter = Interpreter::for_text_with_search(
+                &self.document,
+                info.object_id,
+                info.index,
+                info.page_box.clone(),
+                &search,
+            );
+            interpreter
+                .run_page(&self.document, info.object_id)
+                .map_err(|error| error.message)?;
+            interpreter.finish()
+        };
+        let text_page = layout.build_pdfium_text_page();
+        let mut words = Vec::new();
+        for line in text_page.lines {
+            let line_bbox = line.bbox;
+            let mut current = String::new();
+            let mut bounds: Option<torcular_layout::Rect> = None;
+            for (index, ch) in line.text.chars().enumerate() {
+                let glyph_box = line
+                    .char_boxes
+                    .get(index)
+                    .copied()
+                    .unwrap_or(torcular_layout::Rect::ZERO);
+                if ch.is_whitespace() {
+                    if !current.is_empty() {
+                        push_page_word(&mut words, &current, bounds.unwrap_or(line_bbox));
+                        current.clear();
+                        bounds = None;
+                    }
+                    continue;
+                }
+                current.push(ch);
+                if glyph_box.width() > 0 || glyph_box.height() > 0 {
+                    bounds = Some(match bounds {
+                        Some(existing) => existing.union(glyph_box),
+                        None => glyph_box,
+                    });
+                }
+            }
+            if !current.is_empty() {
+                push_page_word(&mut words, &current, bounds.unwrap_or(line_bbox));
+            }
+        }
+        Ok(words)
+    }
+
+    pub(crate) fn action_page_text(&self) -> Vec<js::PageText> {
+        let mut pages = Vec::with_capacity(self.pages.len());
+        for info in &self.pages {
+            let words = self.page_words(info.index).unwrap_or_default();
+            pages.push(js::PageText { words });
+        }
+        pages
+    }
+
+    pub(crate) fn with_script_context(
+        &self,
+        event: js::FieldEvent,
+        script: &str,
+    ) -> js::FieldEvent {
+        let event = event.with_ocgs(self.action_ocgs());
+        if script_uses_page_text(script) {
+            event.with_page_text(self.action_page_text())
+        } else {
+            event
+        }
+    }
+}
+
+fn push_page_word(words: &mut Vec<js::PageWord>, text: &str, bounds: torcular_layout::Rect) {
+    let left = bounds.left as f64 / 1_000_000.0;
+    let bottom = bounds.bottom as f64 / 1_000_000.0;
+    let right = bounds.right as f64 / 1_000_000.0;
+    let top = bounds.top as f64 / 1_000_000.0;
+    words.push(js::PageWord {
+        text: text.to_string(),
+        quads: vec![[left, top, right, top, left, bottom, right, bottom]],
+    });
+}

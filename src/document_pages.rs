@@ -468,12 +468,11 @@ impl TorcularDocument {
                 .clone()
                 .or_else(|| field.value.clone())
                 .unwrap_or_default();
-            let event = self.field_calculation_event(&field, &base_value, page_count, &meta);
-            let entries = field_entries(
-                &fields_now,
-                &self.pending_form_values,
-                &self.pending_form_mutations,
+            let event = self.with_script_context(
+                self.field_calculation_event(&field, &base_value, page_count, &meta),
+                &script,
             );
+            let entries = self.action_entries_for(&fields_now);
             let calculated = js::run_action(
                 provider,
                 js::ActionKind::Calculate,
@@ -507,14 +506,12 @@ impl TorcularDocument {
                 .unwrap_or_else(|| base_value.clone());
             let mut accepted = true;
             if let Some(validate_script) = field.actions.validate.clone() {
-                let validate_event =
-                    self.field_calculation_event(&field, &value, page_count, &meta);
-                let validation_fields = self.current_form_fields();
-                let validate_entries = field_entries(
-                    &validation_fields,
-                    &self.pending_form_values,
-                    &self.pending_form_mutations,
+                let validate_event = self.with_script_context(
+                    self.field_calculation_event(&field, &value, page_count, &meta),
+                    &validate_script,
                 );
+                let validation_fields = self.current_form_fields();
+                let validate_entries = self.action_entries_for(&validation_fields);
                 let validation = js::run_action(
                     provider,
                     js::ActionKind::Validate,
@@ -564,13 +561,12 @@ impl TorcularDocument {
             }
             let mut formatted = None;
             if let Some(format_script) = field.actions.format.clone() {
-                let format_event = self.field_calculation_event(&field, &value, page_count, &meta);
-                let format_fields = self.current_form_fields();
-                let format_entries = field_entries(
-                    &format_fields,
-                    &self.pending_form_values,
-                    &self.pending_form_mutations,
+                let format_event = self.with_script_context(
+                    self.field_calculation_event(&field, &value, page_count, &meta),
+                    &format_script,
                 );
+                let format_fields = self.current_form_fields();
+                let format_entries = self.action_entries_for(&format_fields);
                 let format = js::run_action(
                     provider,
                     js::ActionKind::Format,
@@ -719,7 +715,9 @@ impl TorcularDocument {
                     .with_rich_change_ex(vec![change.to_string()]);
             }
         }
+        let event = self.with_script_context(event, &script);
         let entries = field_entries(
+            form_document,
             &fields,
             &self.pending_form_values,
             &self.pending_form_mutations,
@@ -881,7 +879,19 @@ impl TorcularDocument {
         self.with_action_document(|document| {
             let fields = self.apply_pending_form_fields(document);
             field_entries(
+                document,
                 &fields,
+                &self.pending_form_values,
+                &self.pending_form_mutations,
+            )
+        })
+    }
+
+    fn action_entries_for(&self, fields: &[FormField]) -> Vec<js::FieldEntry> {
+        self.with_action_document(|document| {
+            field_entries(
+                document,
+                fields,
                 &self.pending_form_values,
                 &self.pending_form_mutations,
             )
@@ -954,11 +964,14 @@ impl TorcularDocument {
         script: &str,
     ) -> Result<js::ActionResult, String> {
         let entries = self.action_entries();
-        let event = js::FieldEvent::new("", js::JsValue::Null)
-            .with_event_name(event_name)
-            .with_page(page)
-            .with_page_count(self.pages.len() as u32)
-            .with_document(self.action_document_meta());
+        let event = self.with_script_context(
+            js::FieldEvent::new("", js::JsValue::Null)
+                .with_event_name(event_name)
+                .with_page(page)
+                .with_page_count(self.pages.len() as u32)
+                .with_document(self.action_document_meta()),
+            script,
+        );
         let result = self.run_js_action(kind, &event, script, &entries)?;
         self.record_action_result(kind, "", &result);
         if result.calculate_now {
@@ -980,10 +993,13 @@ impl TorcularDocument {
     ) -> Result<js::ActionResult, String> {
         let (kind, name, script) = self.document_action_event(event)?;
         let entries = self.action_entries();
-        let event = js::FieldEvent::new("", js::JsValue::Null)
-            .with_event_name(name)
-            .with_page_count(self.pages.len() as u32)
-            .with_document(self.action_document_meta());
+        let event = self.with_script_context(
+            js::FieldEvent::new("", js::JsValue::Null)
+                .with_event_name(name)
+                .with_page_count(self.pages.len() as u32)
+                .with_document(self.action_document_meta()),
+            &script,
+        );
         let result = js::run_action(provider, kind, &event, &script, &entries)
             .map_err(|error| error.to_string())?;
         self.record_action_result(kind, "", &result);
@@ -1002,11 +1018,14 @@ impl TorcularDocument {
     ) -> Result<js::ActionResult, String> {
         let (kind, name, page_index, script) = self.page_action_script(page, action)?;
         let entries = self.action_entries();
-        let event = js::FieldEvent::new("", js::JsValue::Null)
-            .with_event_name(name)
-            .with_page(Some(page_index))
-            .with_page_count(self.pages.len() as u32)
-            .with_document(self.action_document_meta());
+        let event = self.with_script_context(
+            js::FieldEvent::new("", js::JsValue::Null)
+                .with_event_name(name)
+                .with_page(Some(page_index))
+                .with_page_count(self.pages.len() as u32)
+                .with_document(self.action_document_meta()),
+            &script,
+        );
         let result = js::run_action(provider, kind, &event, &script, &entries)
             .map_err(|error| error.to_string())?;
         self.record_action_result(kind, "", &result);
@@ -1188,6 +1207,7 @@ fn calculation_outcomes_to_js(outcomes: &[FieldCalculation]) -> JsValue {
 }
 
 fn field_entries(
+    document: &Document,
     fields: &[FormField],
     pending: &std::collections::BTreeMap<String, String>,
     mutations: &std::collections::BTreeMap<String, js::FieldMutation>,
@@ -1196,12 +1216,13 @@ fn field_entries(
         .iter()
         .map(|field| {
             let pending_value = pending.get(&field.name).map(String::as_str);
-            form_field_entry(field, pending_value, mutations.get(&field.name))
+            form_field_entry(document, field, pending_value, mutations.get(&field.name))
         })
         .collect()
 }
 
 fn form_field_entry(
+    document: &Document,
     field: &FormField,
     pending_value: Option<&str>,
     mutation: Option<&js::FieldMutation>,
@@ -1224,6 +1245,12 @@ fn form_field_entry(
     }
     if let Some(appearance) = &field.default_appearance {
         entry = entry.with_default_appearance(appearance.clone());
+    }
+    let annotation_flags = mutation
+        .and_then(|mutation| mutation.annotation_flags)
+        .or_else(|| crate::js_context::field_annotation_flags(document, field));
+    if let Some(flags) = annotation_flags {
+        entry = entry.with_annotation_flags(flags);
     }
     if !field.widgets.is_empty() {
         let widgets = field
@@ -1378,6 +1405,13 @@ fn field_mutations_to_js(mutations: &[js::FieldMutation]) -> js_sys::Array {
         set_property(&item, "name", &JsValue::from_str(&mutation.name));
         if let Some(flags) = mutation.flags {
             set_property(&item, "flags", &JsValue::from_f64(f64::from(flags)));
+        }
+        if let Some(flags) = mutation.annotation_flags {
+            set_property(
+                &item,
+                "annotation_flags",
+                &JsValue::from_f64(f64::from(flags)),
+            );
         }
         if let Some(max_len) = mutation.max_len {
             set_property(&item, "max_len", &JsValue::from_f64(max_len as f64));

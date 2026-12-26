@@ -131,6 +131,7 @@ mod document_read;
 mod document_render;
 mod document_text;
 mod geometry;
+mod js_context;
 mod loader;
 mod page_api;
 mod ps_jit;
