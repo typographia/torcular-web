@@ -244,6 +244,8 @@ export interface WidgetInfo {
   currentState: string | null;
   /** Widget `/MK /R` rotation in degrees (0, 90, 180, 270) when known. */
   rotation?: number;
+  /** Widget annotation `/F` flags, when known or edited. */
+  annotationFlags?: number;
 }
 
 /** An AcroForm field. */

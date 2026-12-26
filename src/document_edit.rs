@@ -277,6 +277,11 @@ fn apply_field_mutation_to_form_field(field: &mut FormField, mutation: &js::Fiel
             field.choice_is_multi = flags & (1 << 21) != 0;
         }
     }
+    if let Some(flags) = mutation.annotation_flags {
+        for widget in &mut field.widgets {
+            widget.annotation_flags = Some(flags);
+        }
+    }
     if let Some(max_len) = mutation.max_len {
         field.max_len = if max_len == 0 { None } else { Some(max_len) };
     }
@@ -305,6 +310,9 @@ fn apply_field_mutation_to_form_field(field: &mut FormField, mutation: &js::Fiel
             }
             if let Some(state) = &widget_mutation.current_state {
                 widget.current_state = Some(state.clone());
+            }
+            if let Some(flags) = widget_mutation.annotation_flags {
+                widget.annotation_flags = Some(flags);
             }
             if !was_read_only {
                 if let Some(rect) = widget_mutation.rect {

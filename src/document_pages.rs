@@ -1284,6 +1284,18 @@ fn form_field_entry(
                         item = item.with_rotation(rotation);
                     }
                 }
+                let widget_annotation_flags = mutation
+                    .and_then(|mutation| {
+                        mutation
+                            .widgets
+                            .iter()
+                            .find(|widget| widget.index == widget_index)
+                    })
+                    .and_then(|widget| widget.annotation_flags)
+                    .or(widget.annotation_flags);
+                if let Some(flags) = widget_annotation_flags {
+                    item = item.with_annotation_flags(flags);
+                }
                 item
             })
             .collect();

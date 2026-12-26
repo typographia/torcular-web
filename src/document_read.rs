@@ -598,6 +598,21 @@ impl TorcularDocument {
                     })
                     .and_then(|widget| widget.rotation)
             };
+            let pending_annotation_flags = |index: usize| {
+                let pending = self.pending_form_mutations.get(&field.name);
+                pending
+                    .and_then(|mutation| {
+                        mutation.widgets.iter().find(|widget| widget.index == index)
+                    })
+                    .and_then(|widget| widget.annotation_flags)
+                    .or_else(|| pending.and_then(|mutation| mutation.annotation_flags))
+                    .or_else(|| {
+                        field
+                            .widgets
+                            .get(index)
+                            .and_then(|widget| widget.annotation_flags)
+                    })
+            };
             for (widget_index, widget) in field.widgets.iter().enumerate() {
                 let item = js_sys::Object::new();
                 set_property(
@@ -648,6 +663,9 @@ impl TorcularDocument {
                 }
                 if let Some(rotation) = pending_rotation(widget_index) {
                     set_property(&item, "rotation", &JsValue::from_f64(rotation as f64));
+                }
+                if let Some(flags) = pending_annotation_flags(widget_index) {
+                    set_property(&item, "annotationFlags", &JsValue::from_f64(f64::from(flags)));
                 }
                 widgets.push(&item);
             }
