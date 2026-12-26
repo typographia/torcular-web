@@ -979,6 +979,7 @@ impl TorcularDocument {
             .collect();
         let info_edits = crate::convert::info_edits_from_pairs(&info_pairs);
         let page_boxes = self.pending_page_boxes.clone();
+        let page_edits = self.pending_page_edits.clone();
         self.with_editable_source(|source| {
             write_with_document_state_and_info(
                 source,
@@ -987,6 +988,7 @@ impl TorcularDocument {
                 &ocg_states,
                 &info_edits,
                 &page_boxes,
+                &page_edits,
                 flatten,
                 incremental,
             )
