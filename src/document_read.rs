@@ -734,7 +734,9 @@ impl TorcularDocument {
                 } else {
                     set_property(&item, "rect", &JsValue::NULL);
                 }
-                if let Some(rotation) = pending_rotation(widget_index) {
+                if let Some(rotation) = pending_rotation(widget_index)
+                    .or_else(|| widget.rotation)
+                {
                     set_property(&item, "rotation", &JsValue::from_f64(rotation as f64));
                 }
                 if let Some(flags) = pending_annotation_flags(widget_index) {

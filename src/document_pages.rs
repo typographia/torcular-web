@@ -1365,8 +1365,10 @@ fn form_field_entry(
                 if let Some(state) = &widget.on_state {
                     item = item.with_export_value(state.clone());
                 }
-                if !field.read_only {
-                    if let Some(rotation) = mutation
+                let rotation = if field.read_only {
+                    None
+                } else {
+                    mutation
                         .and_then(|mutation| {
                             mutation
                                 .widgets
@@ -1374,9 +1376,10 @@ fn form_field_entry(
                                 .find(|widget| widget.index == widget_index)
                         })
                         .and_then(|widget| widget.rotation)
-                    {
-                        item = item.with_rotation(rotation);
-                    }
+                }
+                .or(widget.rotation);
+                if let Some(rotation) = rotation {
+                    item = item.with_rotation(rotation);
                 }
                 let widget_annotation_flags = mutation
                     .and_then(|mutation| {
