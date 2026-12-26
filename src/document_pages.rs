@@ -875,6 +875,10 @@ impl TorcularDocument {
             dirty: !self.pending_form_values.is_empty()
                 || !self.pending_form_mutations.is_empty()
                 || !self.pending_ocg_states.is_empty(),
+            page_labels: torcular_content::document_page_labels(document)
+                .into_iter()
+                .map(|label| label.label)
+                .collect(),
         }
     }
 
