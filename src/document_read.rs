@@ -742,6 +742,52 @@ impl TorcularDocument {
                 if let Some(flags) = pending_annotation_flags(widget_index) {
                     set_property(&item, "annotationFlags", &JsValue::from_f64(f64::from(flags)));
                 }
+                let pending_widget = self
+                    .pending_form_mutations
+                    .get(&field.name)
+                    .and_then(|mutation| {
+                        mutation
+                            .widgets
+                            .iter()
+                            .find(|candidate| candidate.index == widget_index)
+                    });
+                set_rgb_property(
+                    &item,
+                    "textColor",
+                    mutation_color(
+                        pending_widget.and_then(|mutation| mutation.color.as_ref()),
+                        widget.text_color,
+                    ),
+                );
+                set_rgb_property(
+                    &item,
+                    "backgroundColor",
+                    mutation_color(
+                        pending_widget.and_then(|mutation| mutation.background.as_ref()),
+                        widget.fill_color,
+                    ),
+                );
+                set_rgb_property(
+                    &item,
+                    "borderColor",
+                    mutation_color(
+                        pending_widget.and_then(|mutation| mutation.border_color.as_ref()),
+                        widget.border_color,
+                    ),
+                );
+                let line_width = pending_widget
+                    .and_then(|mutation| mutation.line_width)
+                    .or(widget.border_width);
+                set_property(
+                    &item,
+                    "lineWidth",
+                    &line_width
+                        .map_or(JsValue::NULL, |width| JsValue::from_f64(f64::from(width))),
+                );
+                let border_style = pending_widget
+                    .and_then(|mutation| mutation.border_style.as_deref())
+                    .or(widget.border_style.as_deref());
+                set_optional_string(&item, "borderStyle", border_style);
                 widgets.push(&item);
             }
             set_property(&object, "widgets", &widgets);

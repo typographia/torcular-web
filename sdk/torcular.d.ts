@@ -254,6 +254,16 @@ export interface WidgetInfo {
   rotation?: number;
   /** Widget annotation `/F` flags, when known or edited. */
   annotationFlags?: number;
+  /** Caption/mark colour from `/MK /C`. */
+  textColor?: number[] | null;
+  /** Background colour from `/MK /BG`. */
+  backgroundColor?: number[] | null;
+  /** Border colour from `/MK /BC`. */
+  borderColor?: number[] | null;
+  /** Border width from `/BS /W` or `/Border[2]`. */
+  lineWidth?: number | null;
+  /** Canonical border style from `/BS /S`. */
+  borderStyle?: string | null;
 }
 
 /** An AcroForm field. */
