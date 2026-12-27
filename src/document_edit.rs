@@ -1140,6 +1140,25 @@ impl TorcularDocument {
                         subtype,
                         rect: to_f32(create.rect),
                         rects: create.rects.iter().copied().map(to_f32).collect(),
+                        line: create.line.map(|line| {
+                            [line[0] as f32, line[1] as f32, line[2] as f32, line[3] as f32]
+                        }),
+                        vertices: create
+                            .vertices
+                            .iter()
+                            .map(|point| [point[0] as f32, point[1] as f32])
+                            .collect(),
+                        strokes: create
+                            .strokes
+                            .iter()
+                            .map(|stroke| {
+                                stroke
+                                    .iter()
+                                    .map(|point| [point[0] as f32, point[1] as f32])
+                                    .collect()
+                            })
+                            .collect(),
+                        line_endings: create.line_endings.clone(),
                         colour: create
                             .color
                             .map(|color| [color[0] as f32, color[1] as f32, color[2] as f32])
