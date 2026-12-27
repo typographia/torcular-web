@@ -1163,6 +1163,11 @@ impl TorcularDocument {
                 let Some(id) = edit.id else {
                     continue;
                 };
+                if edit.remove {
+                    torcular_write::annot_model::delete_annotation(document, id)
+                        .map_err(|error| format!("delete annotation {id:?}: {error}"))?;
+                    continue;
+                }
                 let subtype = document
                     .get_dictionary(id)
                     .ok()

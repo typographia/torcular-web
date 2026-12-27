@@ -3131,6 +3131,7 @@ fn pending_annotation_edits_overlay_and_save_through_set_props() {
         opacity: Some(0.5),
         border_width: Some(2.0),
         border_style: Some("dashed".to_string()),
+        remove: false,
         create: None,
     });
     let visible = editing.annotations_impl(None);
@@ -3212,6 +3213,27 @@ fn pending_new_annotations_save_through_add_annot() {
         .find(|annotation| annotation.subtype == "Link")
         .expect("created link annotation");
     assert_eq!(link.uri.as_deref(), Some("https://example.invalid"));
+}
+
+#[test]
+fn pending_annotation_removal_deletes_on_save() {
+    let bytes = include_bytes!("../tests/fixtures/annotation_highlight.pdf").to_vec();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let original = torcular_content::document_annotations(&editing.document);
+    let id = original.first().expect("highlight annotation").id.expect("id");
+    editing.pending_annotation_edits.push(js::AnnotationEdit {
+        page: 0,
+        id: Some(id),
+        remove: true,
+        ..js::AnnotationEdit::default()
+    });
+    let visible = editing.annotations_impl(None);
+    assert!(visible.iter().all(|annotation| annotation.id != Some(id)));
+    let saved = editing.save_with_values_impl(&[], false, false).unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let annotations = torcular_content::document_annotations(&reloaded.document);
+    assert_eq!(annotations.len(), original.len() - 1);
+    assert!(annotations.iter().all(|annotation| annotation.id != Some(id)));
 }
 
 #[test]

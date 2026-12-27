@@ -529,6 +529,13 @@ impl TorcularDocument {
             let mut flags = annotation.flags;
             let mut border_width = annotation.border_width;
             let mut border_style = annotation.border_style;
+            if annotation.id.is_some_and(|id| {
+                self.pending_annotation_edits
+                    .iter()
+                    .any(|edit| edit.remove && edit.id == Some(id))
+            }) {
+                continue;
+            }
             if annotation.id.is_some() {
                 for edit in &self.pending_annotation_edits {
                     if edit.id != annotation.id {
