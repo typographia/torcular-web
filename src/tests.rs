@@ -4874,6 +4874,53 @@ event.value = [this.buttonGetIcon(0), this.buttonGetIcon(1)].join(",");"#,
 
 #[cfg(feature = "js-qjs")]
 #[test]
+fn quickjs_add_watermark_from_text_queues_and_saves_page_content() {
+    let bytes = single_validate_form_pdf(
+        r#"event.value = String(doc.addWatermarkFromText({
+  cText: "CONFIDENTIAL",
+  nFontSize: 48,
+  nOpacity: 0.25,
+  nRotation: 45,
+  aColor: [1, 0, 0],
+  bOnTop: true
+}));"#,
+    );
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let result = editing
+        .run_field_action_impl("slow", "validate", None)
+        .unwrap();
+    assert!(result.accepted);
+    assert_eq!(result.value_string().as_deref(), Some("true"));
+    assert_eq!(editing.pending_watermarks.len(), 1);
+    assert_eq!(editing.pending_watermarks[0].text, "CONFIDENTIAL");
+    assert!(result
+        .effects
+        .iter()
+        .all(|effect| effect.kind != "addWatermarkFromText"));
+
+    let saved = editing.save_with_values_impl(&[], false, true).unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let page_id = *reloaded.document.get_pages().get(&1).unwrap();
+    let page = reloaded.document.get_dictionary(page_id).unwrap();
+    let resources = page.get(b"Resources").unwrap().as_dict().unwrap();
+    let fonts = resources.get(b"Font").unwrap().as_dict().unwrap();
+    assert!(fonts.has(b"TorcularWatermark"));
+    assert!(resources
+        .get(b"ExtGState")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .has(b"TorcularWatermarkAlpha"));
+    let content = reloaded.document.get_page_content(page_id);
+    let text = String::from_utf8_lossy(&content);
+    assert!(text.contains("/TorcularWatermarkAlpha gs"));
+    assert!(text.contains("/TorcularWatermark 48.000000 Tf"));
+    assert!(text.contains("(CONFIDENTIAL) Tj"));
+    assert!(text.contains("1.000000 0.000000 0.000000 rg"));
+}
+
+#[cfg(feature = "js-qjs")]
+#[test]
 fn quickjs_event_rich_value_and_widget_geometry_pending_state_persist() {
     let bytes = single_validate_form_pdf(
         "var w = this.getWidget(0); w.rect = [5, 10, 105, 40]; w.rotation = 90; event.richValue = [\"<b>event</b>\"];",

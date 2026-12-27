@@ -1090,6 +1090,7 @@ impl TorcularDocument {
         let document_actions = self.pending_document_actions.clone();
         let document_scripts = self.pending_document_scripts.clone();
         let ocg_order = self.pending_ocg_order.clone();
+        let watermarks = self.pending_watermarks.clone();
         let mut bytes = self.with_editable_source(|source| {
             write_with_document_state_and_info(
                 source,
@@ -1264,6 +1265,15 @@ impl TorcularDocument {
             bytes = torcular_write::document_edit::write_with_document_scripts(
                 &input,
                 &document_scripts,
+                incremental,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        if !watermarks.is_empty() {
+            let input = torcular_syntax::PdfFile::from_bytes(bytes);
+            bytes = torcular_write::watermark::write_with_watermarks(
+                &input,
+                &watermarks,
                 incremental,
             )
             .map_err(|error| error.to_string())?;

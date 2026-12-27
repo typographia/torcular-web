@@ -332,6 +332,7 @@ impl TorcularDocument {
             pending_document_actions: Vec::new(),
             pending_document_scripts: Vec::new(),
             pending_ocg_order: None,
+            pending_watermarks: Vec::new(),
         })
     }
 }

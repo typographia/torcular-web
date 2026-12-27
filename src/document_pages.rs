@@ -116,6 +116,7 @@ impl TorcularDocument {
             pending_document_actions: Vec::new(),
             pending_document_scripts: Vec::new(),
             pending_ocg_order: None,
+            pending_watermarks: Vec::new(),
         })
     }
 
@@ -854,6 +855,8 @@ impl TorcularDocument {
         if let Some(order) = &result.ocg_order {
             self.pending_ocg_order = Some(order.clone());
         }
+        self.pending_watermarks
+            .extend(result.watermarks.iter().cloned());
     }
 
     fn run_js_action(
