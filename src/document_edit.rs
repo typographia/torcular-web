@@ -1107,6 +1107,57 @@ impl TorcularDocument {
         let input = torcular_syntax::PdfFile::from_bytes(bytes);
         torcular_write::annotation::write_with_edit(&input, incremental, |document| {
             for edit in &annotation_edits {
+                if let Some(create) = &edit.create {
+                    use torcular_write::annot_model::{AnnotSubtype, NewAnnotation};
+                    let subtype = match create.subtype.to_ascii_lowercase().as_str() {
+                        "text" | "note" => AnnotSubtype::Text,
+                        "link" => AnnotSubtype::Link,
+                        "highlight" => AnnotSubtype::Highlight,
+                        "underline" => AnnotSubtype::Underline,
+                        "strikeout" => AnnotSubtype::StrikeOut,
+                        "squiggly" => AnnotSubtype::Squiggly,
+                        "square" => AnnotSubtype::Square,
+                        "circle" => AnnotSubtype::Circle,
+                        "line" => AnnotSubtype::Line,
+                        "polygon" => AnnotSubtype::Polygon,
+                        "polyline" => AnnotSubtype::PolyLine,
+                        "ink" => AnnotSubtype::Ink,
+                        "caret" => AnnotSubtype::Caret,
+                        "stamp" => AnnotSubtype::Stamp,
+                        "freetext" => AnnotSubtype::FreeText,
+                        other => return Err(format!("unsupported annotation type {other:?}")),
+                    };
+                    let to_f32 = |rect: [f64; 4]| {
+                        [
+                            rect[0] as f32,
+                            rect[1] as f32,
+                            rect[2] as f32,
+                            rect[3] as f32,
+                        ]
+                    };
+                    let spec = NewAnnotation {
+                        page: create.page + 1,
+                        subtype,
+                        rect: to_f32(create.rect),
+                        rects: create.rects.iter().copied().map(to_f32).collect(),
+                        colour: create
+                            .color
+                            .map(|color| [color[0] as f32, color[1] as f32, color[2] as f32])
+                            .unwrap_or([1.0, 0.0, 0.0]),
+                        opacity: create.opacity.unwrap_or(1.0),
+                        border_width: create.border_width.unwrap_or(1.0),
+                        border_style: create.border_style.clone(),
+                        flags: create.flags.unwrap_or(4),
+                        contents: create.contents.clone(),
+                        author: create.author.clone(),
+                        uri: create.uri.clone(),
+                        name: create.name.clone(),
+                        ..NewAnnotation::default()
+                    };
+                    torcular_write::annot_model::create_annotation(document, &spec)
+                        .map_err(|error| format!("new annotation: {error}"))?;
+                    continue;
+                }
                 let Some(id) = edit.id else {
                     continue;
                 };

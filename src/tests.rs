@@ -3131,6 +3131,7 @@ fn pending_annotation_edits_overlay_and_save_through_set_props() {
         opacity: Some(0.5),
         border_width: Some(2.0),
         border_style: Some("dashed".to_string()),
+        create: None,
     });
     let visible = editing.annotations_impl(None);
     assert_eq!(visible[0].contents.as_deref(), Some("Updated note"));
@@ -3160,6 +3161,53 @@ fn pending_annotation_edits_overlay_and_save_through_set_props() {
     assert_eq!(annotation.name.as_deref(), Some("renamed"));
     assert_eq!(annotation.border_width, Some(2.0));
     assert_eq!(annotation.border_style.as_deref(), Some("dashed"));
+}
+
+#[test]
+fn pending_new_annotations_save_through_add_annot() {
+    let bytes = include_bytes!("../tests/fixtures/annotation_highlight.pdf").to_vec();
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let before = torcular_content::document_annotations(&editing.document).len();
+    editing.pending_annotation_edits.push(js::AnnotationEdit {
+        create: Some(js::NewAnnotationEdit {
+            page: 0,
+            subtype: "Text".to_string(),
+            rect: [100.0, 100.0, 150.0, 150.0],
+            contents: Some("Created note".to_string()),
+            author: Some("Tester".to_string()),
+            color: Some([0.0, 1.0, 0.0]),
+            flags: Some(4),
+            ..js::NewAnnotationEdit::default()
+        }),
+        ..js::AnnotationEdit::default()
+    });
+    editing.pending_annotation_edits.push(js::AnnotationEdit {
+        create: Some(js::NewAnnotationEdit {
+            page: 0,
+            subtype: "Link".to_string(),
+            rect: [20.0, 20.0, 80.0, 40.0],
+            uri: Some("https://example.invalid".to_string()),
+            flags: Some(4),
+            ..js::NewAnnotationEdit::default()
+        }),
+        ..js::AnnotationEdit::default()
+    });
+    let saved = editing.save_with_values_impl(&[], false, false).unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let annotations = torcular_content::document_annotations(&reloaded.document);
+    assert_eq!(annotations.len(), before + 2);
+    let note = annotations
+        .iter()
+        .find(|annotation| annotation.contents.as_deref() == Some("Created note"))
+        .expect("created text annotation");
+    assert_eq!(note.subtype, "Text");
+    assert_eq!(note.author.as_deref(), Some("Tester"));
+    assert_eq!(note.color, Some([0.0, 1.0, 0.0]));
+    let link = annotations
+        .iter()
+        .find(|annotation| annotation.subtype == "Link")
+        .expect("created link annotation");
+    assert_eq!(link.uri.as_deref(), Some("https://example.invalid"));
 }
 
 #[test]
