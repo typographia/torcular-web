@@ -4882,7 +4882,9 @@ fn quickjs_add_watermark_from_text_queues_and_saves_page_content() {
   nOpacity: 0.25,
   nRotation: 45,
   aColor: [1, 0, 0],
-  bOnTop: true
+  bOnTop: true,
+  bOnScreen: false,
+  bOnPrint: true
 }));"#,
     );
     let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
@@ -4915,8 +4917,43 @@ fn quickjs_add_watermark_from_text_queues_and_saves_page_content() {
     let text = String::from_utf8_lossy(&content);
     assert!(text.contains("/TorcularWatermarkAlpha gs"));
     assert!(text.contains("/TorcularWatermark 48.000000 Tf"));
+    assert!(text.contains("/OC /TorcularWatermarkOCG"));
+    assert!(text.contains(" BDC\n"));
+    assert!(text.contains("Q\nEMC\n"));
     assert!(text.contains("(CONFIDENTIAL) Tj"));
     assert!(text.contains("1.000000 0.000000 0.000000 rg"));
+    assert!(!editing.pending_watermarks[0].on_screen);
+    assert!(editing.pending_watermarks[0].on_print);
+    let properties = reloaded
+        .document
+        .catalog()
+        .unwrap()
+        .get(b"OCProperties")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let ocgs = properties.get(b"OCGs").unwrap().as_array().unwrap();
+    assert_eq!(ocgs.len(), 1);
+    let ocg = reloaded
+        .document
+        .get_dictionary(ocgs[0].as_reference().unwrap())
+        .unwrap();
+    let usage = ocg.get(b"Usage").unwrap().as_dict().unwrap();
+    assert_eq!(
+        usage
+            .get(b"View")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"ViewState")
+            .unwrap()
+            .as_name()
+            .unwrap(),
+        b"OFF"
+    );
+    assert!(resources.get(b"Properties").unwrap().as_dict().unwrap().iter().any(|(name, _)| {
+        name.starts_with(b"TorcularWatermarkOCG")
+    }));
 }
 
 #[cfg(feature = "js-qjs")]
@@ -4932,7 +4969,8 @@ fn quickjs_add_watermark_from_file_queues_and_saves_image_xobject() {
     ];
     let bytes = single_validate_form_pdf(
         r#"event.value = String(doc.addWatermarkFromFile({
-  cDIPath: "/icons/logo.png", nScale: 100, nOpacity: 0.5, nRotation: 0
+  cDIPath: "/icons/logo.png", nScale: 100, nOpacity: 0.5, nRotation: 0,
+  bOnScreen: true, bOnPrint: false
 }));"#,
     );
     let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
@@ -4957,6 +4995,17 @@ fn quickjs_add_watermark_from_file_queues_and_saves_image_xobject() {
     let content = String::from_utf8_lossy(&reloaded.document.get_page_content(page_id)).into_owned();
     assert!(content.contains("/TorcularWatermarkImage"));
     assert!(content.contains(" Do"));
+    assert!(content.contains("/OC /TorcularWatermarkOCG"));
+    assert!(content.contains("Q\nEMC\n"));
+    assert!(resources
+        .get(b"Properties")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .iter()
+        .any(|(name, _)| name.starts_with(b"TorcularWatermarkOCG")));
+    assert!(editing.pending_image_watermarks[0].on_screen);
+    assert!(!editing.pending_image_watermarks[0].on_print);
 }
 
 #[cfg(feature = "js-qjs")]
