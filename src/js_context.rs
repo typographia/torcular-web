@@ -16,12 +16,16 @@ fn resolve_object<'a>(document: &'a Document, object: &'a LopdfObject) -> Option
 }
 
 fn script_uses_page_text(script: &str) -> bool {
-    script.contains("getPageNumWords") || script.contains("getPageNthWord")
+    script.contains("getPageNumWords")
+        || script.contains("getPageNthWord")
+        || script.contains("addWeblinks")
 }
 
 fn script_uses_annotations(script: &str) -> bool {
     script.contains("getAnnots")
         || script.contains("getAnnot")
+        || script.contains("addWeblinks")
+        || script.contains("removeWeblinks")
         || script.contains("getLinks")
         || script.contains("removeLinks")
         || script.contains("addAnnot")
