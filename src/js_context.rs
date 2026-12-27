@@ -249,7 +249,114 @@ fn collect_ocg_infos(document: &Document) -> Vec<js::OcgInfo> {
         .collect()
 }
 
+fn ocg_order_name(
+    document: &Document,
+    object: &LopdfObject,
+    by_id: &std::collections::BTreeMap<torcular_syntax::ObjectId, String>,
+) -> Option<String> {
+    if let Ok(id) = object.as_reference() {
+        if let Some(name) = by_id.get(&id) {
+            return Some(name.clone());
+        }
+    }
+    resolve_object(document, object)
+        .and_then(|resolved| resolved.as_dict().ok())
+        .and_then(|dict| dict.get_deref(b"Name", document).ok())
+        .and_then(|name| name.as_str().ok())
+        .map(torcular_content::metadata::decode_pdf_string)
+}
+
+fn parse_ocg_order(
+    document: &Document,
+    object: &LopdfObject,
+    by_id: &std::collections::BTreeMap<torcular_syntax::ObjectId, String>,
+    depth: u8,
+) -> Option<js::OcgOrderNode> {
+    if depth > 16 {
+        return None;
+    }
+    let resolved = resolve_object(document, object)?;
+    match resolved {
+        LopdfObject::Array(items) => {
+            let mut children = Vec::new();
+            for item in items {
+                if let Some(child) = parse_ocg_order(document, item, by_id, depth + 1) {
+                    children.push(child);
+                }
+            }
+            Some(js::OcgOrderNode::Group(children))
+        }
+        LopdfObject::String(bytes, _) => Some(js::OcgOrderNode::Label(
+            torcular_content::metadata::decode_pdf_string(bytes.as_slice()),
+        )),
+        LopdfObject::Dictionary(_) | LopdfObject::Reference(_) => {
+            ocg_order_name(document, object, by_id).map(js::OcgOrderNode::Object)
+        }
+        _ => None,
+    }
+}
+
+fn collect_document_ocg_order(document: &Document) -> Option<Vec<js::OcgOrderNode>> {
+    let catalog = document.catalog().ok()?;
+    let properties = catalog
+        .get_deref(b"OCProperties", document)
+        .ok()?
+        .as_dict()
+        .ok()?;
+    let infos = collect_ocg_infos(document);
+    if infos.is_empty() {
+        return None;
+    }
+    let mut by_id = std::collections::BTreeMap::new();
+    if let Some(all) = properties
+        .get_deref(b"OCGs", document)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+    {
+        for item in all {
+            if let Ok(id) = item.as_reference() {
+                if let Some(name) = ocg_order_name(document, item, &std::collections::BTreeMap::new()) {
+                    by_id.insert(id, name);
+                }
+            }
+        }
+    }
+    if let Some(config) = select_view_config(document, properties) {
+        if let Some(order) = config
+            .get_deref(b"Order", document)
+            .ok()
+            .and_then(|object| object.as_array().ok())
+        {
+            let nodes: Vec<js::OcgOrderNode> = order
+                .iter()
+                .filter_map(|item| parse_ocg_order(document, item, &by_id, 0))
+                .collect();
+            if !nodes.is_empty() {
+                return Some(nodes);
+            }
+        }
+    }
+    Some(
+        infos
+            .into_iter()
+            .map(|info| js::OcgOrderNode::Object(info.name))
+            .collect(),
+    )
+}
+
 impl TorcularDocument {
+    pub(crate) fn action_ocg_order(&self) -> Option<Vec<js::OcgOrderNode>> {
+        if let Some(order) = &self.pending_ocg_order {
+            return Some(order.clone());
+        }
+        let lazy_document = self.lazy.as_ref().and_then(|lazy| {
+            lazy.catalog_document(&self.document, b"OCProperties", &[b"D", b"Order"])
+                .ok()
+        });
+        let document = lazy_document.as_ref().unwrap_or(&self.document);
+        collect_document_ocg_order(document)
+    }
+
     pub(crate) fn action_ocgs(&self) -> Vec<js::OcgInfo> {
         let lazy_document = self.lazy.as_ref().and_then(|lazy| {
             lazy.catalog_document(&self.document, b"OCProperties", &[b"P"])
@@ -385,6 +492,9 @@ impl TorcularDocument {
         script: &str,
     ) -> js::FieldEvent {
         let mut event = event.with_ocgs(self.action_ocgs());
+        if let Some(order) = self.action_ocg_order() {
+            event = event.with_ocg_order(order);
+        }
         if script_uses_page_text(script) {
             event = event.with_page_text(self.action_page_text());
         }

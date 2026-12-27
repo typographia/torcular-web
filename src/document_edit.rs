@@ -1089,6 +1089,7 @@ impl TorcularDocument {
         let annotation_edits = self.pending_annotation_edits.clone();
         let document_actions = self.pending_document_actions.clone();
         let document_scripts = self.pending_document_scripts.clone();
+        let ocg_order = self.pending_ocg_order.clone();
         let mut bytes = self.with_editable_source(|source| {
             write_with_document_state_and_info(
                 source,
@@ -1249,6 +1250,13 @@ impl TorcularDocument {
                 &document_actions,
                 incremental,
             )
+            .map_err(|error| error.to_string())?;
+        }
+        if let Some(order) = &ocg_order {
+            let input = torcular_syntax::PdfFile::from_bytes(bytes);
+            bytes = torcular_write::annotation::write_with_edit(&input, incremental, |document| {
+                torcular_write::form_ocg::apply_ocg_order(document, order)
+            })
             .map_err(|error| error.to_string())?;
         }
         if !document_scripts.is_empty() {

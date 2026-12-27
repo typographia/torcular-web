@@ -112,6 +112,7 @@ pub struct TorcularDocument {
     pub(crate) pending_annotation_edits: Vec<js::AnnotationEdit>,
     pub(crate) pending_document_actions: Vec<js::DocumentActionEdit>,
     pub(crate) pending_document_scripts: Vec<js::DocumentScriptEdit>,
+    pub(crate) pending_ocg_order: Option<Vec<js::OcgOrderNode>>,
 }
 
 /// Annotation data in display space, before JS marshalling.

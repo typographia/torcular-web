@@ -114,6 +114,7 @@ impl TorcularDocument {
             pending_annotation_edits: Vec::new(),
             pending_document_actions: Vec::new(),
             pending_document_scripts: Vec::new(),
+            pending_ocg_order: None,
         })
     }
 
@@ -799,6 +800,9 @@ impl TorcularDocument {
             .extend(result.document_actions.iter().cloned());
         self.pending_document_scripts
             .extend(result.document_scripts.iter().cloned());
+        if let Some(order) = &result.ocg_order {
+            self.pending_ocg_order = Some(order.clone());
+        }
     }
 
     fn run_js_action(
@@ -903,7 +907,8 @@ impl TorcularDocument {
                 || !self.pending_page_edits.is_empty()
                 || !self.pending_annotation_edits.is_empty()
                 || !self.pending_document_actions.is_empty()
-                || !self.pending_document_scripts.is_empty(),
+                || !self.pending_document_scripts.is_empty()
+                || self.pending_ocg_order.is_some(),
             page_labels: torcular_content::document_page_labels(document)
                 .into_iter()
                 .map(|label| label.label)
