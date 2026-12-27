@@ -1150,6 +1150,8 @@ impl TorcularDocument {
                         flags: create.flags.unwrap_or(4),
                         contents: create.contents.clone(),
                         author: create.author.clone(),
+                        nm: create.name.clone(),
+                        subject: create.subject.clone(),
                         uri: create.uri.clone(),
                         name: create.name.clone(),
                         ..NewAnnotation::default()

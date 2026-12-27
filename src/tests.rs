@@ -3175,6 +3175,8 @@ fn pending_new_annotations_save_through_add_annot() {
             rect: [100.0, 100.0, 150.0, 150.0],
             contents: Some("Created note".to_string()),
             author: Some("Tester".to_string()),
+            name: Some("CreatedNote".to_string()),
+            subject: Some("Subject".to_string()),
             color: Some([0.0, 1.0, 0.0]),
             flags: Some(4),
             ..js::NewAnnotationEdit::default()
@@ -3202,6 +3204,8 @@ fn pending_new_annotations_save_through_add_annot() {
         .expect("created text annotation");
     assert_eq!(note.subtype, "Text");
     assert_eq!(note.author.as_deref(), Some("Tester"));
+    assert_eq!(note.name.as_deref(), Some("CreatedNote"));
+    assert_eq!(note.subject.as_deref(), Some("Subject"));
     assert_eq!(note.color, Some([0.0, 1.0, 0.0]));
     let link = annotations
         .iter()
