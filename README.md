@@ -23,7 +23,10 @@ renderer=canvas2d        → Canvas2D   (debug/tests only, not a fallback)
 
 WebGL2 is the floor, not a fallback tier: if neither WebGPU nor WebGL2 can be
 created the worker reports an error instead of silently compositing on the CPU.
-Every target we ship to has WebGL2, including Firefox on Linux.
+Every target we ship to has WebGL2, including Firefox on Linux.  Torcular's
+own native targets are Linux and Windows only; **macOS is explicitly
+unsupported** (the macOS mentions below describe browser WebGPU availability,
+not a supported Torcular host).
 
 The worker reports the path it actually used in the `done` message
 (`renderer: 'webgpu' | 'webgl' | 'canvas2d'`) and the viewer mirrors it on
