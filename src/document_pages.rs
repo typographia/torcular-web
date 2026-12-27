@@ -117,6 +117,7 @@ impl TorcularDocument {
             pending_document_scripts: Vec::new(),
             pending_ocg_order: None,
             pending_watermarks: Vec::new(),
+            pending_image_watermarks: Vec::new(),
         })
     }
 
@@ -857,6 +858,8 @@ impl TorcularDocument {
         }
         self.pending_watermarks
             .extend(result.watermarks.iter().cloned());
+        self.pending_image_watermarks
+            .extend(result.image_watermarks.iter().cloned());
     }
 
     fn run_js_action(

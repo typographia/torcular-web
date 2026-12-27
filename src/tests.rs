@@ -4921,6 +4921,46 @@ fn quickjs_add_watermark_from_text_queues_and_saves_page_content() {
 
 #[cfg(feature = "js-qjs")]
 #[test]
+fn quickjs_add_watermark_from_file_queues_and_saves_image_xobject() {
+    const PNG_4X4_RGB: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26,
+        0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x14, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x47, 0x0C, 0x28, 0x1C, 0x34, 0x2E, 0x82, 0x03, 0x00, 0x9E, 0xA3, 0x0F,
+        0xF1, 0x0C, 0x98, 0xEA, 0xE5, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42,
+        0x60, 0x82,
+    ];
+    let bytes = single_validate_form_pdf(
+        r#"event.value = String(doc.addWatermarkFromFile({
+  cDIPath: "/icons/logo.png", nScale: 100, nOpacity: 0.5, nRotation: 0
+}));"#,
+    );
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    editing
+        .register_js_file_impl("/icons/logo.png", PNG_4X4_RGB, Some("png".to_string()))
+        .unwrap();
+    let result = editing
+        .run_field_action_impl("slow", "validate", None)
+        .unwrap();
+    assert!(result.accepted);
+    assert_eq!(result.value_string().as_deref(), Some("true"));
+    assert_eq!(editing.pending_image_watermarks.len(), 1);
+    let saved = editing.save_with_values_impl(&[], false, true).unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let page_id = *reloaded.document.get_pages().get(&1).unwrap();
+    let page = reloaded.document.get_dictionary(page_id).unwrap();
+    let resources = page.get(b"Resources").unwrap().as_dict().unwrap();
+    let xobjects = resources.get(b"XObject").unwrap().as_dict().unwrap();
+    assert!(xobjects
+        .iter()
+        .any(|(name, _)| name.starts_with(b"TorcularWatermarkImage")));
+    let content = String::from_utf8_lossy(&reloaded.document.get_page_content(page_id)).into_owned();
+    assert!(content.contains("/TorcularWatermarkImage"));
+    assert!(content.contains(" Do"));
+}
+
+#[cfg(feature = "js-qjs")]
+#[test]
 fn quickjs_event_rich_value_and_widget_geometry_pending_state_persist() {
     let bytes = single_validate_form_pdf(
         "var w = this.getWidget(0); w.rect = [5, 10, 105, 40]; w.rotation = 90; event.richValue = [\"<b>event</b>\"];",

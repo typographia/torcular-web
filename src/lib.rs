@@ -121,6 +121,8 @@ pub struct TorcularDocument {
     pub(crate) pending_ocg_order: Option<Vec<js::OcgOrderNode>>,
     /// Text watermarks queued by Acrobat `doc.addWatermarkFromText`.
     pub(crate) pending_watermarks: Vec<js::TextWatermarkEdit>,
+    /// Image watermarks queued by Acrobat `doc.addWatermarkFromFile`.
+    pub(crate) pending_image_watermarks: Vec<js::ImageWatermarkEdit>,
 }
 
 /// Annotation data in display space, before JS marshalling.

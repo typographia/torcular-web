@@ -1091,6 +1091,7 @@ impl TorcularDocument {
         let document_scripts = self.pending_document_scripts.clone();
         let ocg_order = self.pending_ocg_order.clone();
         let watermarks = self.pending_watermarks.clone();
+        let image_watermarks = self.pending_image_watermarks.clone();
         let mut bytes = self.with_editable_source(|source| {
             write_with_document_state_and_info(
                 source,
@@ -1276,6 +1277,23 @@ impl TorcularDocument {
                 &watermarks,
                 incremental,
             )
+            .map_err(|error| error.to_string())?;
+        }
+        if !image_watermarks.is_empty() {
+            let input = torcular_syntax::PdfFile::from_bytes(bytes);
+            bytes = torcular_write::annotation::write_with_edit(&input, incremental, |document| {
+                for edit in &image_watermarks {
+                    let file = self.host_js_files.get(&edit.path).ok_or_else(|| {
+                        format!("watermark file {:?} is not registered", edit.path)
+                    })?;
+                    torcular_write::watermark::apply_image_watermark(
+                        document,
+                        edit,
+                        &file.bytes,
+                    )?;
+                }
+                Ok(())
+            })
             .map_err(|error| error.to_string())?;
         }
         Ok(bytes)
