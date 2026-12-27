@@ -103,6 +103,7 @@ impl TorcularDocument {
             text_cache: std::cell::RefCell::new(TextCache::new()),
             text_items_cache: std::cell::RefCell::new(Vec::new()),
             js_provider: None,
+            host_js_files: std::collections::BTreeMap::new(),
             #[cfg(feature = "js-qjs")]
             qjs: None,
             pending_form_values: std::collections::BTreeMap::new(),
@@ -192,6 +193,56 @@ impl TorcularDocument {
 
     pub fn has_js_provider(&self) -> bool {
         self.js_provider.is_some()
+    }
+
+    /// Registers explicit host bytes for an Acrobat host-file path.
+    ///
+    /// Scripts such as `button.buttonImportIcon("/icons/logo.png", 1)` resolve
+    /// only paths registered here; the wasm core performs no filesystem or
+    /// network access.  `format` is an optional image hint (`png`/`jpeg` or
+    /// MIME); omitted formats are sniffed from PNG/JPEG signatures by the
+    /// writer.  Registering an existing path replaces its bytes.
+    #[wasm_bindgen(js_name = registerJsFile)]
+    pub fn register_js_file(
+        &mut self,
+        path: &str,
+        data: &[u8],
+        format: Option<String>,
+    ) -> Result<(), JsValue> {
+        self.register_js_file_impl(path, data, format)
+            .map_err(js_error)
+    }
+
+    pub(crate) fn register_js_file_impl(
+        &mut self,
+        path: &str,
+        data: &[u8],
+        format: Option<String>,
+    ) -> Result<(), String> {
+        const MAX_HOST_PATH_LEN: usize = 4096;
+        const MAX_HOST_FILE_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_HOST_FILES: usize = 128;
+        if path.is_empty() || path.len() > MAX_HOST_PATH_LEN {
+            return Err("host file path must be 1..=4096 bytes".to_string());
+        }
+        if data.is_empty() || data.len() > MAX_HOST_FILE_BYTES {
+            return Err("host file data must be 1..=16 MiB".to_string());
+        }
+        if !self.host_js_files.contains_key(path) && self.host_js_files.len() >= MAX_HOST_FILES {
+            return Err("at most 128 host files may be registered".to_string());
+        }
+        let mut file = js::HostFile::new(path, data.to_vec());
+        if let Some(format) = format.filter(|value| !value.trim().is_empty()) {
+            file = file.with_format(format.trim().to_string());
+        }
+        self.host_js_files.insert(path.to_string(), file);
+        Ok(())
+    }
+
+    /// Clears every host file registered with [`Self::register_js_file`].
+    #[wasm_bindgen(js_name = clearJsFiles)]
+    pub fn clear_js_files(&mut self) {
+        self.host_js_files.clear();
     }
 
     /// Builds a submit-form request from a `/S /SubmitForm` action

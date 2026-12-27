@@ -319,6 +319,7 @@ impl TorcularDocument {
             text_cache: std::cell::RefCell::new(TextCache::new()),
             text_items_cache: std::cell::RefCell::new(Vec::new()),
             js_provider: None,
+            host_js_files: std::collections::BTreeMap::new(),
             #[cfg(feature = "js-qjs")]
             qjs: None,
             pending_form_values: std::collections::BTreeMap::new(),

@@ -4763,6 +4763,117 @@ fn quickjs_button_import_icon_records_an_unsupported_web_effect() {
 
 #[cfg(feature = "js-qjs")]
 #[test]
+fn quickjs_button_import_icon_uses_registered_host_file_and_saves() {
+    const PNG_4X4_RGB: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26,
+        0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x14, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x47, 0x0C, 0x28, 0x1C, 0x34, 0x2E, 0x82, 0x03, 0x00, 0x9E, 0xA3, 0x0F,
+        0xF1, 0x0C, 0x98, 0xEA, 0xE5, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42,
+        0x60, 0x82,
+    ];
+    let bytes = single_validate_form_pdf(
+        r#"this.buttonImportIcon("/icons/logo.png", 0);
+this.buttonImportIcon("/icons/missing.png", 1);
+event.value = [this.buttonGetIcon(0), this.buttonGetIcon(1)].join(",");"#,
+    );
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    assert!(editing
+        .register_js_file_impl(
+            "/icons/logo.png",
+            PNG_4X4_RGB,
+            Some("png".to_string())
+        )
+        .is_ok());
+    assert!(editing
+        .register_js_file_impl("", PNG_4X4_RGB, None)
+        .is_err());
+    assert!(editing.register_js_file_impl("/empty.png", &[], None).is_err());
+    let result = editing
+        .run_field_action_impl("slow", "validate", None)
+        .unwrap();
+    assert!(result.accepted);
+    assert_eq!(result.value_string().as_deref(), Some("/icons/logo.png,"));
+    assert_eq!(
+        result
+            .effects
+            .iter()
+            .map(|effect| (
+                effect.kind.as_str(),
+                effect.target.as_deref(),
+                effect.detail.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        vec![(
+            "buttonImportIcon",
+            Some("/icons/missing.png"),
+            Some("unsupported")
+        )]
+    );
+    let mutation = editing
+        .pending_form_mutations
+        .get("slow")
+        .expect("icon mutation queued");
+    assert_eq!(mutation.icon_artworks.len(), 1);
+    assert_eq!(mutation.icon_artworks[0].face, 0);
+    assert_eq!(mutation.icon_artworks[0].format, "png");
+    assert_eq!(mutation.icon_artworks[0].bytes, PNG_4X4_RGB);
+
+    let saved = editing.save_with_values_impl(&[], false, true).unwrap();
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let dict = saved_field_dict(&reloaded.document, "slow");
+    let icon_id = dict
+        .get(b"MK")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"I")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let icon = reloaded
+        .document
+        .get_object(icon_id)
+        .unwrap()
+        .as_stream()
+        .unwrap();
+    assert_eq!(
+        icon.dict.get(b"Subtype").unwrap().as_name().unwrap(),
+        b"Form"
+    );
+    let resources = icon.dict.get(b"Resources").unwrap().as_dict().unwrap();
+    let image_id = resources
+        .get(b"XObject")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"Im0")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let image = reloaded
+        .document
+        .get_object(image_id)
+        .unwrap()
+        .as_stream()
+        .unwrap();
+    assert_eq!(image.dict.get(b"Width").unwrap().as_i64().unwrap(), 4);
+    assert_eq!(image.dict.get(b"Height").unwrap().as_i64().unwrap(), 4);
+
+    editing.clear_js_files();
+    let cleared = editing
+        .run_field_action_impl("slow", "validate", None)
+        .unwrap();
+    assert!(cleared.mutations.is_empty());
+    assert!(cleared.effects.iter().any(|effect| {
+        effect.kind == "buttonImportIcon"
+            && effect.target.as_deref() == Some("/icons/logo.png")
+            && effect.detail.as_deref() == Some("unsupported")
+    }));
+}
+
+#[cfg(feature = "js-qjs")]
+#[test]
 fn quickjs_event_rich_value_and_widget_geometry_pending_state_persist() {
     let bytes = single_validate_form_pdf(
         "var w = this.getWidget(0); w.rect = [5, 10, 105, 40]; w.rotation = 90; event.richValue = [\"<b>event</b>\"];",

@@ -1180,6 +1180,15 @@ export class TorcularDocument {
   set_js_provider(callback: (program: string, action: string, fieldName: string) => unknown): void;
   clear_js_provider(): void;
   /**
+   * Registers explicit host bytes for an Acrobat host-file path (for
+   * example `buttonImportIcon("/icons/logo.png", 1)`). No filesystem access
+   * occurs; scripts resolve only registered paths. Optional `format` is a
+   * `png`/`jpeg` or MIME hint; omitted formats are sniffed on save.
+   */
+  registerJsFile(path: string, data: Uint8Array, format?: string): void;
+  /** Clears all paths registered with `registerJsFile`. */
+  clearJsFiles(): void;
+  /**
    * Registers embedder-supplied fonts, replacing any previous set.  Host
    * faces take precedence over bundled faces with the same family name.
    * A wasm build has no system fonts, so a browser should feed its

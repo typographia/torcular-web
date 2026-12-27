@@ -501,6 +501,9 @@ impl TorcularDocument {
         if script_uses_annotations(script) {
             event = event.with_annotations(self.action_annotations());
         }
+        if !self.host_js_files.is_empty() {
+            event = event.with_host_files(self.host_js_files.values().cloned().collect());
+        }
         event
     }
 }

@@ -91,6 +91,10 @@ pub struct TorcularDocument {
     /// feature may provide an in-wasm engine; otherwise scripts are reported
     /// as unavailable and stored field values are kept.
     pub(crate) js_provider: Option<HostJsProvider>,
+    /// Host-registered virtual files for Acrobat file-path APIs such as
+    /// `buttonImportIcon`.  Scripts only resolve these explicit entries; the
+    /// wasm core never touches a filesystem or network.
+    pub(crate) host_js_files: std::collections::BTreeMap<String, js::HostFile>,
     #[cfg(feature = "js-qjs")]
     pub(crate) qjs: Option<js::qjs::QjsProvider>,
     /// Accepted field-action values not yet written to disk.  `form_fields`,
