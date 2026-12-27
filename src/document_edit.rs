@@ -1088,6 +1088,7 @@ impl TorcularDocument {
         let page_edits = self.pending_page_edits.clone();
         let annotation_edits = self.pending_annotation_edits.clone();
         let document_actions = self.pending_document_actions.clone();
+        let document_scripts = self.pending_document_scripts.clone();
         let mut bytes = self.with_editable_source(|source| {
             write_with_document_state_and_info(
                 source,
@@ -1246,6 +1247,15 @@ impl TorcularDocument {
             bytes = torcular_write::document_edit::write_with_document_actions(
                 &input,
                 &document_actions,
+                incremental,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        if !document_scripts.is_empty() {
+            let input = torcular_syntax::PdfFile::from_bytes(bytes);
+            bytes = torcular_write::document_edit::write_with_document_scripts(
+                &input,
+                &document_scripts,
                 incremental,
             )
             .map_err(|error| error.to_string())?;

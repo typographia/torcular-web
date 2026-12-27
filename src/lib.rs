@@ -111,6 +111,7 @@ pub struct TorcularDocument {
     /// Annotation property edits queued by JavaScript `Annot.setProps`.
     pub(crate) pending_annotation_edits: Vec<js::AnnotationEdit>,
     pub(crate) pending_document_actions: Vec<js::DocumentActionEdit>,
+    pub(crate) pending_document_scripts: Vec<js::DocumentScriptEdit>,
 }
 
 /// Annotation data in display space, before JS marshalling.

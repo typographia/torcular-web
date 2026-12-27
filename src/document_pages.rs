@@ -113,6 +113,7 @@ impl TorcularDocument {
             pending_page_edits: Vec::new(),
             pending_annotation_edits: Vec::new(),
             pending_document_actions: Vec::new(),
+            pending_document_scripts: Vec::new(),
         })
     }
 
@@ -796,6 +797,8 @@ impl TorcularDocument {
             .extend(result.annotation_edits.iter().cloned());
         self.pending_document_actions
             .extend(result.document_actions.iter().cloned());
+        self.pending_document_scripts
+            .extend(result.document_scripts.iter().cloned());
     }
 
     fn run_js_action(
@@ -899,7 +902,8 @@ impl TorcularDocument {
                 || !self.pending_page_boxes.is_empty()
                 || !self.pending_page_edits.is_empty()
                 || !self.pending_annotation_edits.is_empty()
-                || !self.pending_document_actions.is_empty(),
+                || !self.pending_document_actions.is_empty()
+                || !self.pending_document_scripts.is_empty(),
             page_labels: torcular_content::document_page_labels(document)
                 .into_iter()
                 .map(|label| label.label)
