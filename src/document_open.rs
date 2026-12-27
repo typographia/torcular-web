@@ -328,6 +328,7 @@ impl TorcularDocument {
             pending_page_boxes: Vec::new(),
             pending_page_edits: Vec::new(),
             pending_annotation_edits: Vec::new(),
+            pending_document_actions: Vec::new(),
         })
     }
 }

@@ -1087,7 +1087,8 @@ impl TorcularDocument {
         let page_boxes = self.pending_page_boxes.clone();
         let page_edits = self.pending_page_edits.clone();
         let annotation_edits = self.pending_annotation_edits.clone();
-        let bytes = self.with_editable_source(|source| {
+        let document_actions = self.pending_document_actions.clone();
+        let mut bytes = self.with_editable_source(|source| {
             write_with_document_state_and_info(
                 source,
                 &merged,
@@ -1101,11 +1102,9 @@ impl TorcularDocument {
             )
             .map_err(|error| error.to_string())
         })?;
-        if annotation_edits.is_empty() {
-            return Ok(bytes);
-        }
+        if !annotation_edits.is_empty() {
         let input = torcular_syntax::PdfFile::from_bytes(bytes);
-        torcular_write::annotation::write_with_edit(&input, incremental, |document| {
+        bytes = torcular_write::annotation::write_with_edit(&input, incremental, |document| {
             for edit in &annotation_edits {
                 if let Some(create) = &edit.create {
                     use torcular_write::annot_model::{AnnotSubtype, NewAnnotation};
@@ -1240,7 +1239,18 @@ impl TorcularDocument {
             }
             Ok(())
         })
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        }
+        if !document_actions.is_empty() {
+            let input = torcular_syntax::PdfFile::from_bytes(bytes);
+            bytes = torcular_write::document_edit::write_with_document_actions(
+                &input,
+                &document_actions,
+                incremental,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(bytes)
     }
 
     /// Shared "edit the document and save" path for annotation authoring: the
