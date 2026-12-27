@@ -21,6 +21,11 @@ fn script_uses_page_text(script: &str) -> bool {
 
 fn script_uses_annotations(script: &str) -> bool {
     script.contains("getAnnots")
+        || script.contains("getAnnot")
+        || script.contains("getLinks")
+        || script.contains("removeLinks")
+        || script.contains("addAnnot")
+        || script.contains("addLink")
 }
 
 pub(crate) fn field_annotation_flags(document: &Document, field: &FormField) -> Option<u32> {

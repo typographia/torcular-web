@@ -3244,8 +3244,18 @@ fn script_context_includes_annotations_for_get_annots() {
     assert!(!annotations.is_empty());
     assert!(annotations.iter().any(|annotation| annotation.subtype == "Highlight"));
     let event = js::FieldEvent::document(js::ActionKind::DocumentEvent, "test");
-    let with_scripts = document.with_script_context(event, "doc.getAnnots(0);");
-    assert!(with_scripts.annotations.is_some());
+    for script in [
+        "doc.getAnnots(0);",
+        "doc.getAnnot(0, 'n1');",
+        "doc.getLinks(0);",
+        "doc.removeLinks(0);",
+        "doc.addAnnot({ page: 0, type: 'Text', rect: [0, 0, 10, 10] });",
+        "doc.addLink({ page: 0, rect: [0, 0, 10, 10], URL: 'https://example.invalid' });",
+    ] {
+        let event = js::FieldEvent::document(js::ActionKind::DocumentEvent, "test");
+        let context = document.with_script_context(event, script);
+        assert!(context.annotations.is_some(), "{script}");
+    }
     let event = js::FieldEvent::document(js::ActionKind::DocumentEvent, "test");
     let without_scripts = document.with_script_context(event, "event.value = 1;");
     assert!(without_scripts.annotations.is_none());
