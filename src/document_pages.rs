@@ -915,6 +915,12 @@ impl TorcularDocument {
                 .iter()
                 .map(|info| page_rect_top_bottom(&info.page_box.crop))
                 .collect(),
+            page_transitions: torcular_content::document_page_transitions(document)
+                .into_iter()
+                .map(|transition| {
+                    (transition.duration, transition.transition, transition.trans_duration)
+                })
+                .collect(),
         };
         for (key, value) in &self.pending_document_info {
             match key.as_str() {
