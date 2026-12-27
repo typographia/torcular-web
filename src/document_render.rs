@@ -296,6 +296,70 @@ impl TorcularDocument {
         .map_err(js_error)
     }
 
+    /// [`render_region`](Self::render_region) with a wall-clock deadline and
+    /// a cross-thread cancellation flag.
+    ///
+    /// `cancel` is an `Int32Array` view over a `SharedArrayBuffer` (length at
+    /// least one).  A non-zero slot aborts the raster with the same
+    /// `render cancelled` error as the deadline, so the main thread can stop
+    /// a synchronous worker render without waiting for its message queue.
+    #[wasm_bindgen(js_name = renderRegionWithCancel)]
+    pub fn render_region_with_cancel(
+        &mut self,
+        page: u32,
+        dpi: f32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        max_ms: f64,
+        cancel: js_sys::Int32Array,
+    ) -> Result<Vec<u8>, JsValue> {
+        if !max_ms.is_finite() || max_ms <= 0.0 {
+            return Err(js_error("max_ms must be a positive finite number"));
+        }
+        if cancel.length() == 0 {
+            return Err(js_error("cancel flag must have at least one element"));
+        }
+        let deadline = Instant::now() + Duration::from_secs_f64(max_ms / 1000.0);
+        with_render_deadline(Some(deadline), || {
+            with_cancel_probe(
+                move || js_sys::Atomics::load(&cancel, 0).is_ok_and(|value| value != 0),
+                || self.render_region_impl(page, dpi, x, y, width, height),
+            )
+        })
+        .map_err(js_error)
+    }
+
+    /// [`render_tile`](Self::render_tile) with a wall-clock deadline and a
+    /// cross-thread cancellation flag; see [`Self::render_region_with_cancel`].
+    #[wasm_bindgen(js_name = renderTileWithCancel)]
+    pub fn render_tile_with_cancel(
+        &mut self,
+        page: u32,
+        dpi: f32,
+        tx: u32,
+        ty: u32,
+        tile: u32,
+        max_ms: f64,
+        cancel: js_sys::Int32Array,
+    ) -> Result<Vec<u8>, JsValue> {
+        if !max_ms.is_finite() || max_ms <= 0.0 {
+            return Err(js_error("max_ms must be a positive finite number"));
+        }
+        if cancel.length() == 0 {
+            return Err(js_error("cancel flag must have at least one element"));
+        }
+        let deadline = Instant::now() + Duration::from_secs_f64(max_ms / 1000.0);
+        with_render_deadline(Some(deadline), || {
+            with_cancel_probe(
+                move || js_sys::Atomics::load(&cancel, 0).is_ok_and(|value| value != 0),
+                || self.render_tile_impl(page, dpi, tx, ty, tile),
+            )
+        })
+        .map_err(js_error)
+    }
+
     /// Rasterises a device-pixel region without touching the full-page cache.
     pub(crate) fn render_region_impl(
         &mut self,

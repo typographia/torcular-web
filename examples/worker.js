@@ -706,15 +706,34 @@ async function renderTiles(id, document, message) {
     Number.isFinite(message.deadlineMs) && message.deadlineMs > 0
       ? message.deadlineMs
       : 30000;
-  const renderRegion = (page, dpi, x, y, width, height) =>
-    typeof document.renderRegionWithDeadline === 'function'
-      ? document.renderRegionWithDeadline(page, dpi, x, y, width, height, deadlineMs)
-      : document.renderRegion(page, dpi, x, y, width, height);
-  const renderTile = (page, dpi, tx, ty, tile) =>
-    typeof document.renderTileWithDeadline === 'function'
-      ? document.renderTileWithDeadline(page, dpi, tx, ty, tile, deadlineMs)
-      : document.render_tile(page, dpi, tx, ty, tile);
+  const cancelView =
+    message.cancel && typeof SharedArrayBuffer !== 'undefined'
+      ? new Int32Array(message.cancel)
+      : null;
   const key = `${id}:${message.page}`;
+  const cancelRequested = () =>
+    (cancelView !== null && Atomics.load(cancelView, 0) !== 0) || cancelled.has(key);
+  const renderRegion = (page, dpi, x, y, width, height) =>
+    cancelView !== null && typeof document.renderRegionWithCancel === 'function'
+      ? document.renderRegionWithCancel(
+          page,
+          dpi,
+          x,
+          y,
+          width,
+          height,
+          deadlineMs,
+          cancelView,
+        )
+      : typeof document.renderRegionWithDeadline === 'function'
+        ? document.renderRegionWithDeadline(page, dpi, x, y, width, height, deadlineMs)
+        : document.renderRegion(page, dpi, x, y, width, height);
+  const renderTile = (page, dpi, tx, ty, tile) =>
+    cancelView !== null && typeof document.renderTileWithCancel === 'function'
+      ? document.renderTileWithCancel(page, dpi, tx, ty, tile, deadlineMs, cancelView)
+      : typeof document.renderTileWithDeadline === 'function'
+        ? document.renderTileWithDeadline(page, dpi, tx, ty, tile, deadlineMs)
+        : document.render_tile(page, dpi, tx, ty, tile);
   if (message.canvas) {
     canvases.set(key, message.canvas);
   }
@@ -760,8 +779,25 @@ async function renderTiles(id, document, message) {
     canvas.height = 0;
     releaseGpuSurface(gpu);
     workerCounters.renderCancelled += 1;
-    self.postMessage({ type: 'cancelled', id, page: message.page });
+    self.postMessage({ type: 'cancelled', id, page: message.page, seq: message.seq });
   };
+  const runRender = (render) => {
+    if (cancelRequested()) {
+      cancel();
+      return null;
+    }
+    try {
+      return render();
+    } catch (error) {
+      if (cancelRequested() || String(error?.message ?? error).includes('render cancelled')) {
+        cancel();
+        return null;
+      }
+      throw error;
+    }
+  };
+  const renderRegionChecked = (...args) => runRender(() => renderRegion(...args));
+  const renderTileChecked = (...args) => runRender(() => renderTile(...args));
 
   // One render + one upload for ordinary pages: fewer wasm boundary crossings
   // and, on WebGL, one texture upload instead of one per tile (which also
@@ -776,7 +812,7 @@ async function renderTiles(id, document, message) {
         const previewDpi = message.dpi * 0.25;
         const [previewWidth, previewHeight] = document.page_size(message.page, previewDpi);
         if (previewWidth > 0 && previewHeight > 0) {
-          const preview = renderRegion(
+          const preview = renderRegionChecked(
             message.page,
             previewDpi,
             0,
@@ -784,6 +820,9 @@ async function renderTiles(id, document, message) {
             previewWidth,
             previewHeight,
           );
+          if (preview === null) {
+            return;
+          }
           if (cancelled.has(key)) {
             cancel();
             return;
@@ -806,7 +845,7 @@ async function renderTiles(id, document, message) {
           cancel();
           return;
         }
-        const pixels = renderRegion(
+        const pixels = renderRegionChecked(
           message.page,
           message.dpi,
           0,
@@ -814,12 +853,18 @@ async function renderTiles(id, document, message) {
           width,
           band.h,
         );
+        if (pixels === null) {
+          return;
+        }
         uploadBlock(surface, context, 0, band.y, height - band.y - band.h, width, band.h, pixels);
         done += 1;
         self.postMessage({ type: 'progress', id, done, total });
       }
     } else {
-      const pixels = renderTile(message.page, message.dpi, 0, 0, MAX_TILE);
+      const pixels = renderTileChecked(message.page, message.dpi, 0, 0, MAX_TILE);
+      if (pixels === null) {
+        return;
+      }
       if (cancelled.has(key)) {
         cancel();
         return;
@@ -859,7 +904,10 @@ async function renderTiles(id, document, message) {
         cancel();
         return;
       }
-      const pixels = renderTile(message.page, message.dpi, tx, ty, tile);
+      const pixels = renderTileChecked(message.page, message.dpi, tx, ty, tile);
+      if (pixels === null) {
+        return;
+      }
       const tw = Math.min(tile, width - tx * tile);
       const th = Math.min(tile, height - ty * tile);
       uploadBlock(
@@ -884,13 +932,13 @@ async function renderTiles(id, document, message) {
       }
     }
   }
-  if (cancelled.has(key)) {
+  if (cancelRequested()) {
     cancelled.delete(key);
     canvas.width = 0;
     canvas.height = 0;
     releaseGpuSurface(gpu);
     workerCounters.renderCancelled += 1;
-    self.postMessage({ type: 'cancelled', id, page: message.page });
+    self.postMessage({ type: 'cancelled', id, page: message.page, seq: message.seq });
     return;
   }
   if (surface?.kind === 'webgl') {
@@ -917,6 +965,7 @@ async function renderTiles(id, document, message) {
     type: 'done',
     id,
     page: message.page,
+    seq: message.seq,
     version: document.page_version(message.page),
     width,
     height,
@@ -1154,6 +1203,9 @@ self.onmessage = async (event) => {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
         const key = `${message.id}:${message.page}`;
+        // A cancel message is delivered before a newer render request; drop
+        // the stale tombstone so the fresh request is not cancelled again.
+        cancelled.delete(key);
         const token = (renderTokens.get(key) || 0) + 1;
         renderTokens.set(key, token);
         const priority = Number.isFinite(message.priority) ? message.priority : 5;

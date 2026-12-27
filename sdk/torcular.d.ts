@@ -840,6 +840,20 @@ export class TorcularDocument {
     maxMs: number,
   ): Uint8Array;
   /**
+   * `renderTileWithDeadline` plus a cross-thread cancellation flag: pass an
+   * `Int32Array` view over a `SharedArrayBuffer` (length >= 1); a non-zero
+   * slot aborts the raster with `render cancelled` before the deadline.
+   */
+  renderTileWithCancel(
+    page: number,
+    dpi: number,
+    tx: number,
+    ty: number,
+    tile: number,
+    maxMs: number,
+    cancel: Int32Array,
+  ): Uint8Array;
+  /**
    * Rasterises an arbitrary device-pixel region of the page without
    * populating the full-page raster cache (used for progressive bands).
    */
@@ -860,6 +874,17 @@ export class TorcularDocument {
     width: number,
     height: number,
     maxMs: number,
+  ): Uint8Array;
+  /** `renderRegionWithDeadline` plus a cross-thread cancellation flag. */
+  renderRegionWithCancel(
+    page: number,
+    dpi: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    maxMs: number,
+    cancel: Int32Array,
   ): Uint8Array;
   /**
    * Rasterises a whole page with a viewport rotation override (a multiple

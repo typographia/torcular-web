@@ -99,6 +99,8 @@ const state = {
   geometries: [],
   rendered: new Set(),
   pending: new Set(),
+  renderCancels: new Map(),
+  renderSeqs: new Map(),
   visiblePages: new Set(),
   drawnThumbs: [],
   printing: false,
@@ -325,7 +327,15 @@ function handleMessage(message) {
       // The worker stopped a render the viewer no longer needs (it scrolled
       // out of the window).  The page stays unrendered and is re-requested on
       // return.
+      if (
+        typeof message.seq === 'number' &&
+        state.renderSeqs.get(message.page) !== message.seq
+      ) {
+        break;
+      }
       state.pending.delete(message.page);
+      state.renderCancels.delete(message.page);
+      state.renderSeqs.delete(message.page);
       state.counters.renderCancelled += 1;
       const entry = state.pageEls[message.page - 1];
       if (entry) {
@@ -390,6 +400,9 @@ function onReady(message) {
   updatePageDisplay();
   state.rendered.clear();
   state.pending.clear();
+  for (const page of [...state.renderCancels.keys()]) requestRenderCancel(page);
+  state.renderCancels.clear();
+  state.renderSeqs.clear();
   state.visiblePages.clear();
   state.drawnThumbs = [];
   state.waiters.clear();
@@ -478,6 +491,7 @@ function buildPages() {
     post({ type: 'release', id: state.docId, pages: stale });
   }
   state.renderGeneration += 1;
+  for (const page of [...state.renderCancels.keys()]) requestRenderCancel(page);
   state.psPath?.pipeline?.cancelPending();
   state.rendered.clear();
   state.pending.clear();
@@ -996,15 +1010,22 @@ function ensureRenderedWorker(page, generation, { priority = 5, force = false, s
       canvas = null;
     }
   }
+  requestRenderCancel(page);
+  const cancelControl = createRenderCancel();
+  if (cancelControl) state.renderCancels.set(page, cancelControl.view);
+  const seq = (state.renderSeqs.get(page) || 0) + 1;
+  state.renderSeqs.set(page, seq);
   const render = {
     type: 'render',
     id: state.docId,
     page,
+    seq,
     dpi: state.dpi,
     renderer: state.renderer,
     priority,
     deadlineMs: state.debug.renderDeadlineMs,
   };
+  if (cancelControl) render.cancel = cancelControl.buffer;
   state.counters.renderRequested += 1;
   const viewport = visiblePageSlice(entry);
   if (viewport) render.viewport = viewport;
@@ -1036,7 +1057,15 @@ function onPageDone(message) {
   // A cancelled or superseded render may finish after its page was dropped
   // from the queue; ignore it instead of resurrecting the page.
   if (!state.pending.has(message.page)) return;
+  if (
+    typeof message.seq === 'number' &&
+    state.renderSeqs.get(message.page) !== message.seq
+  ) {
+    return;
+  }
   state.pending.delete(message.page);
+  state.renderCancels.delete(message.page);
+  state.renderSeqs.delete(message.page);
   armWatchdog();
   const waiters = state.waiters.get(message.page);
   if (waiters) {
@@ -1115,8 +1144,29 @@ function scheduleTrim() {
   });
 }
 
+function createRenderCancel() {
+  try {
+    if (typeof SharedArrayBuffer === 'function') {
+      const buffer = new SharedArrayBuffer(4);
+      return { buffer, view: new Int32Array(buffer) };
+    }
+  } catch {
+    // SharedArrayBuffer needs cross-origin isolation; fall back to deadlines.
+  }
+  return null;
+}
+
+function requestRenderCancel(page) {
+  const view = state.renderCancels.get(page);
+  if (!view) return false;
+  Atomics.store(view, 0, 1);
+  state.renderCancels.delete(page);
+  return true;
+}
+
 function cancelPendingPage(page) {
   if (!state.pending.has(page)) return false;
+  requestRenderCancel(page);
   state.pending.delete(page);
   state.psPath?.pipeline?.cancelPending((task) => task.page === page);
   const entry = state.pageEls[page - 1];

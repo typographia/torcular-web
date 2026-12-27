@@ -25,7 +25,9 @@ use torcular_content::{
     FontCache, FontSearch, HostFont, ImageCache, Interpreter, LinkTarget, OutlineItem, PageInfo,
 };
 use torcular_js as js;
-use torcular_render::{render, render_tile, with_render_deadline, DisplayList, Viewport};
+use torcular_render::{
+    render, render_tile, with_cancel_probe, with_render_deadline, DisplayList, Viewport,
+};
 use torcular_syntax::{
     lopdf::{Document, LoadOptions, Object as LopdfObject, Reader},
     PdfFile, DEFAULT_MAX_DECOMPRESSED_SIZE,

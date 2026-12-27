@@ -65,6 +65,26 @@ decoders only instantiate their vector kernels when the target feature is on.
 Raster output can differ by one 8-bit step on antialiased edges; layout and
 text extraction are unchanged.
 
+## Cross-thread render cancellation
+
+A worker render is synchronous wasm, so a queued `cancel` message alone cannot
+interrupt it.  The viewer creates a 4-byte `SharedArrayBuffer` per render,
+sends it with the request, and the worker passes it to
+`renderTileWithCancel` / `renderRegionWithCancel` as an `Int32Array` view.
+`CancelHandle`/deadline checks in `torcular-render` also poll that flag through
+`with_cancel_probe`, so writing `1` from the main thread aborts the active
+raster within the next cancellation check (`render cancelled`).  When
+`SharedArrayBuffer` is unavailable (no cross-origin isolation), the viewer
+falls back to the deadline path; the same `renderTileWithDeadline` API keeps
+working unchanged.
+
+```js
+const sab = new SharedArrayBuffer(4);
+const view = new Int32Array(sab);
+const pixels = doc.renderTileWithCancel(page, dpi, tx, ty, tile, 30000, view);
+// main thread: Atomics.store(view, 0, 1);
+```
+
 ## Viewer cache policy (browser host)
 
 The reference viewer keeps page bitmaps until the document is closed by
