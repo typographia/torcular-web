@@ -906,6 +906,7 @@ fn export_xfdf_lists_both_fields_and_current_values() {
     let document = TorcularDocument::open(&bytes).unwrap();
     let xml = document.export_xfdf().unwrap();
     assert!(xml.contains("<fields>"), "{xml}");
+    assert!(!xml.contains("<annots"), "{xml}");
     assert!(xml.contains("name=\"first\""), "{xml}");
     assert!(xml.contains("name=\"second\""), "{xml}");
     assert!(xml.contains("<value>alpha</value>"), "{xml}");
@@ -2698,44 +2699,73 @@ fn edit_annotation_on_a_rotated_page_round_trips_display_geometry() {
 
 #[cfg(feature = "edit")]
 #[test]
-fn xfdf_remains_fields_only_and_ignores_annots() {
+fn xfdf_round_trips_fields_and_annotations_incrementally() {
     let bytes = two_field_form_pdf();
     let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
-    let with_highlight = editing
-        .add_highlight_impl(1, &[[50.0, 100.0, 200.0, 20.0]], Some("keep"), false)
+    let annotated_bytes = editing
+        .save_with_annotation_edit(false, |document| {
+            use torcular_write::annot_model::{
+                create_annotation, AnnotSubtype, NewAnnotation,
+            };
+            create_annotation(
+                document,
+                &NewAnnotation {
+                    page: 1,
+                    subtype: AnnotSubtype::Highlight,
+                    rect: [50.0, 100.0, 250.0, 120.0],
+                    rects: vec![[50.0, 100.0, 250.0, 120.0]],
+                    colour: [1.0, 0.0, 0.0],
+                    opacity: 0.5,
+                    flags: 4,
+                    contents: Some("keep".to_string()),
+                    author: Some("Ada".to_string()),
+                    subject: Some("Review".to_string()),
+                    nm: Some("hl-1".to_string()),
+                    ..NewAnnotation::default()
+                },
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        })
         .unwrap();
-    let annotated = TorcularDocument::open_for_editing(&with_highlight).unwrap();
+    let annotated = TorcularDocument::open_for_editing(&annotated_bytes).unwrap();
     let xml = annotated.export_xfdf().unwrap();
     assert!(xml.contains("<fields>"), "{xml}");
-    assert!(!xml.contains("<annots"), "{xml}");
+    assert!(xml.contains("<annots>"), "{xml}");
+    assert!(xml.contains("<highlight "), "{xml}");
+    assert!(xml.contains("name=\"hl-1\""), "{xml}");
+    assert!(xml.contains("title=\"Ada\""), "{xml}");
+    assert!(xml.contains("subject=\"Review\""), "{xml}");
+    assert!(xml.contains("<contents>keep</contents>"), "{xml}");
+    assert!(xml.contains("color=\"#ff0000\""), "{xml}");
+    assert!(xml.contains("opacity=\"0.5\""), "{xml}");
     let before = annotated.annotations_impl(Some(1)).len();
-    assert!(annotated
-        .annotations_impl(Some(1))
-        .iter()
-        .any(|annotation| annotation.subtype == "Highlight"));
-    let import = r##"<?xml version="1.0"?>
-        <xfdf xmlns="http://ns.adobe.com/xfdf/">
-          <fields>
-            <field name="first"><value>gamma</value></field>
-          </fields>
-          <annots>
-            <highlight page="0" rect="10,20,30,40" color="#ff0000">
-              <contents>ignored annotation</contents>
-            </highlight>
-          </annots>
-        </xfdf>"##;
-    let saved = annotated.import_xfdf(import).unwrap();
+    let changed = xml
+        .replace("<value>alpha</value>", "<value>gamma</value>")
+        .replace("<contents>keep</contents>", "<contents>updated</contents>")
+        .replace("color=\"#ff0000\"", "color=\"#00ff00\"");
+    assert_ne!(changed, xml);
+    let saved = annotated.import_xfdf(&changed).unwrap();
+    assert!(
+        saved.starts_with(&annotated_bytes),
+        "XFDF import must append an incremental revision"
+    );
     let after = TorcularDocument::open(&saved).unwrap();
     let fields = torcular_content::document_form_fields(&after.document);
     let first = fields.iter().find(|field| field.name == "first").unwrap();
     assert_eq!(first.value.as_deref(), Some("gamma"));
     let second = fields.iter().find(|field| field.name == "second").unwrap();
     assert_eq!(second.value.as_deref(), Some("beta"));
-    assert_eq!(after.annotations_impl(Some(1)).len(), before);
-    assert!(!after
-        .annotations_impl(Some(1))
+    let annotations = after.annotations_impl(Some(1));
+    assert_eq!(annotations.len(), before);
+    let highlight = annotations
         .iter()
-        .any(|annotation| annotation.contents.as_deref() == Some("ignored annotation")));
+        .find(|annotation| annotation.name.as_deref() == Some("hl-1"))
+        .expect("highlight survives");
+    assert_eq!(highlight.contents.as_deref(), Some("updated"));
+    assert_eq!(highlight.author.as_deref(), Some("Ada"));
+    assert_eq!(highlight.subject.as_deref(), Some("Review"));
+    assert_eq!(highlight.color, Some([0.0, 1.0, 0.0]));
 }
 
 /// Two text fields with `/AA` validate/format actions on the second field.

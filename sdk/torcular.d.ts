@@ -1284,11 +1284,13 @@ export class TorcularDocument {
   // @requires edit
   editDocumentJavaScript(spec: string, incremental?: boolean): Uint8Array;
   /**
-   * Serialises the current AcroForm field values as XFDF (the XML form of
-   * an AcroForm value set).  Fields without a value are omitted; read-only
-   * fields are kept.  Fields only: `<annots>` is intentionally not exported.
-   * Uses the same field pass as `form_fields()`, so the JS view and the XML
-   * cannot drift.  Does not require editing mode.
+   * Serialises the current AcroForm field values and supported annotations as
+   * XFDF.  Fields without a value are omitted; read-only fields are kept.
+   * `<annots>` is emitted only when the document has supported annotations
+   * (`Text`, `Link`, `Highlight`, `Underline`, `StrikeOut`, `Squiggly`,
+   * `Square`, `Circle`, `Line`, `Polygon`, `PolyLine`, `Ink`, `Caret`,
+   * `Stamp`, `FreeText`).  Uses the same field pass as `form_fields()`, so the
+   * JS view and the XML cannot drift.  Does not require editing mode.
    */
   /**
    * Updates `/Info` and, when `sync_xmp` is set, regenerates the XMP packet so
@@ -1348,19 +1350,26 @@ export class TorcularDocument {
     incremental: boolean,
   ): { bytes: Uint8Array; report: EditReport };
   /**
-   * Serialises the current AcroForm field values as XFDF.  Fields only:
-   * annotations (`<annots>`) are intentionally not exported; use
-   * `annotations()`/`annotate_spec()` and `edit_annotation()` for annotations.
+   * Serialises the current AcroForm field values and supported annotations as
+   * XFDF.  `<annots>` holds the standard annotation elements with PDF
+   * user-space geometry (0-based `page`, `rect`, `name`, `title`, `subject`,
+   * `color`, `opacity`, `flags`, markup `coords`/`quadpoints`, line/vertices/
+   * inklist geometry, link `url`, and FreeText `da`/`font-size`/`alignment`).
+   * `<annots>` is omitted when the document has no supported annotations, so
+   * field-only output is unchanged.  Does not require editing mode.
    */
   // @requires edit
   export_xfdf(): string;
   /**
-   * Parses an XFDF field set, applies its values, and returns the saved
-   * PDF bytes.  Unknown field names and `<annots>` elements are ignored;
-   * malformed XML throws.  The document must be opened for editing
-   * (`open_for_editing` or `open_for_editing_with_password`) — the same
-   * requirement as `save_with_form_values`.  The save appends an incremental
-   * revision where the source allows it.
+   * Parses an XFDF document, applies its field values and supported
+   * annotations in one incremental saved revision, and returns the PDF bytes.
+   * Unknown field names and unsupported annotation elements are ignored;
+   * malformed XML throws.  Existing annotations are matched by `/NM` name and
+   * page; annotations without a name create new ones.  The document must be
+   * opened for editing (`open_for_editing` or
+   * `open_for_editing_with_password`) — the same requirement as
+   * `save_with_form_values`.  The save appends an incremental revision where
+   * the source allows it.
    */
   // @requires edit
   import_xfdf(xml: string): Uint8Array;

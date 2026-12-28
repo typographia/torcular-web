@@ -519,23 +519,26 @@ impl TorcularDocument {
             .map_err(js_error)
     }
 
-    /// Serialises the same AcroForm field list `form_fields()` exposes as
-    /// XFDF.  Fields without a value are omitted; read-only fields are kept.
-    ///
-    /// XFDF support is intentionally **fields-only**: annotations (`<annots>`)
-    /// are not exported, so this XML round-trips AcroForm values without
-    /// flattening or re-encoding annotation geometry/appearances.  Use
-    /// `annotations()` and `edit_annotation()`/`annotate_spec()` for annotations.
+    /// Serialises the current AcroForm field values and supported annotations
+    /// as XFDF.  Fields without a value are omitted; read-only fields are kept.
+    /// `<annots>` is emitted only when the document has supported annotations
+    /// (`Text`, `Link`, markup, shapes, `Line`, `Polygon`, `PolyLine`, `Ink`,
+    /// `Caret`, `Stamp`, `FreeText`), so field-only documents are unchanged.
+    /// Uses the same field pass as `form_fields()` and the document's
+    /// annotation list.  Does not require editing mode.
     #[cfg(feature = "edit")]
     pub fn export_xfdf(&self) -> Result<String, JsValue> {
-        Ok(torcular_write::xfdf::export(&self.collected_form_fields()))
+        let fields = self.collected_form_fields();
+        let annotations = self.with_action_document(document_annotations);
+        Ok(torcular_write::xfdf::export_document(&fields, &annotations))
     }
 
-    /// Parses an XFDF field set, applies its values and returns the saved
-    /// PDF bytes.  Unknown field names and `<annots>` elements are ignored.
-    /// Malformed XML is a typed error.  Requires
+    /// Parses an XFDF document, applies its field values and annotations in
+    /// one incremental saved revision, and returns the PDF bytes.  Unknown
+    /// field names and unsupported annotation elements are ignored; malformed
+    /// XML is a typed error.  Requires
     /// `open_for_editing`/`open_for_editing_with_password`, like
-    /// `save_with_form_values`; the save is incremental.
+    /// `save_with_form_values`.
     #[cfg(feature = "edit")]
     pub fn import_xfdf(&self, xml: &str) -> Result<Vec<u8>, JsValue> {
         self.import_xfdf_impl(xml).map_err(js_error)
@@ -1029,7 +1032,7 @@ impl TorcularDocument {
     }
     #[cfg(feature = "edit")]
     pub(crate) fn import_xfdf_impl(&self, xml: &str) -> Result<Vec<u8>, String> {
-        let parsed = torcular_write::xfdf::parse(xml)
+        let parsed = torcular_write::xfdf::parse_document(xml)
             .map_err(|error| format!("XFDF parse error: {error}"))?;
         let known: HashSet<String> = self
             .collected_form_fields()
@@ -1038,10 +1041,16 @@ impl TorcularDocument {
             .collect();
         // Unknown field names are ignored rather than failing the import.
         let assignments: Vec<FieldValue> = parsed
+            .fields
             .into_iter()
             .filter(|value| known.contains(&value.name))
             .collect();
-        self.save_with_values_impl(&assignments, false, true)
+        self.save_with_values_and_annotations_impl(
+            &assignments,
+            &parsed.annotations,
+            false,
+            true,
+        )
     }
 
     /// One field-collection pass shared by `form_fields()` and XFDF export so
@@ -1157,6 +1166,17 @@ impl TorcularDocument {
         flatten: bool,
         incremental: bool,
     ) -> Result<Vec<u8>, String> {
+        self.save_with_values_and_annotations_impl(values, &[], flatten, incremental)
+    }
+
+    #[cfg(feature = "edit")]
+    pub(crate) fn save_with_values_and_annotations_impl(
+        &self,
+        values: &[FieldValue],
+        annotations: &[torcular_write::xfdf::XfdfAnnotation],
+        flatten: bool,
+        incremental: bool,
+    ) -> Result<Vec<u8>, String> {
         let explicit: HashSet<&str> = values.iter().map(|value| value.name.as_str()).collect();
         let mut merged: Vec<FieldValue> = self
             .pending_form_values
@@ -1194,7 +1214,7 @@ impl TorcularDocument {
         let image_watermarks = self.pending_image_watermarks.clone();
         let icon_edits = self.pending_icon_edits.clone();
         let mut bytes = self.with_editable_source(|source| {
-            write_with_document_state_and_info(
+            write_with_document_state_info_and_annotations(
                 source,
                 &merged,
                 &mutations,
@@ -1202,6 +1222,7 @@ impl TorcularDocument {
                 &info_edits,
                 &page_boxes,
                 &page_edits,
+                annotations,
                 flatten,
                 incremental,
             )
@@ -1761,6 +1782,7 @@ impl TorcularDocument {
                 strokes: user_strokes,
                 regenerate_appearance: request.regenerate_appearance
                     || (appearance_supported && styled),
+                ..AnnotEdit::default()
             };
             update_annotation(document, id, edit).map_err(|error| error.to_string())
         })

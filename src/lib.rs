@@ -43,7 +43,7 @@ use torcular_write::annotation::{
     CaretAnnotation, FreeTextAnnotation, HighlightAnnotation, InkAnnotation, TextStampAnnotation,
 };
 #[cfg(feature = "edit")]
-use torcular_write::form_mutate::write_with_document_state_and_info;
+use torcular_write::form_mutate::write_with_document_state_info_and_annotations;
 #[cfg(feature = "edit")]
 use torcular_write::formfill::FieldValue;
 #[cfg(feature = "edit")]
