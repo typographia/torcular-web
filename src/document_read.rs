@@ -3,6 +3,13 @@
 use super::*;
 
 impl TorcularDocument {
+    pub(crate) fn audit_redactions_impl(
+        &self,
+    ) -> Result<Vec<torcular_content::audit::RedactionFinding>, String> {
+        torcular_content::audit::audit_redactions(&self.document)
+            .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn page_content_impl(&self, page: u32) -> Result<Vec<u8>, String> {
         let info = self.page_info(page)?;
         let mut context = torcular_content::ps_vm::ContextRegisters::default();
@@ -47,6 +54,33 @@ impl TorcularDocument {
     /// Number of pages in the document.
     pub fn page_count(&self) -> u32 {
         self.pages.len() as u32
+    }
+
+    /// Faux-redaction audit: opaque covers over still-extractable text and
+    /// unapplied `/Redact` annotations.  Read-only; returns an array of
+    /// `{ page, kind, rect, coveredText }` where page is 1-based and rect is
+    /// `[left, bottom, right, top]` in PDF user-space points.
+    #[wasm_bindgen(js_name = auditRedactions)]
+    pub fn audit_redactions(&self) -> Result<js_sys::Array, JsValue> {
+        let findings = self.audit_redactions_impl().map_err(js_error)?;
+        let array = js_sys::Array::new();
+        for finding in findings {
+            let item = js_sys::Object::new();
+            set_property(&item, "page", &JsValue::from_f64(f64::from(finding.page)));
+            set_property(&item, "kind", &JsValue::from_str(finding.kind.id()));
+            let rect = js_sys::Array::new();
+            for value in finding.rect {
+                rect.push(&JsValue::from_f64(value));
+            }
+            set_property(&item, "rect", &rect);
+            set_property(
+                &item,
+                "coveredText",
+                &JsValue::from_str(&finding.covered_text),
+            );
+            array.push(&item);
+        }
+        Ok(array)
     }
 
     /// Serialized minimal PSPC page content for a 1-based page: PDF content

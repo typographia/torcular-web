@@ -548,6 +548,20 @@ export interface PreflightReport {
   findings: PreflightFinding[];
 }
 
+/** Result kind of a faux-redaction audit finding. */
+export type RedactionFindingKind = 'covered-text' | 'unapplied-mark';
+
+/** One faux-redaction audit finding. */
+export interface RedactionFinding {
+  /** 1-based page number. */
+  page: number;
+  kind: RedactionFindingKind;
+  /** Cover rectangle `[left, bottom, right, top]` in PDF user-space points. */
+  rect: [number, number, number, number];
+  /** Extractable text hidden under the cover. */
+  coveredText: string;
+}
+
 /** Result of `flattenAnnotations()`. */
 export interface FlattenResult {
   bytes: Uint8Array;
@@ -1569,6 +1583,11 @@ export class TorcularDocument {
    */
   // @requires edit
   preflight(profile?: PreflightProfile): PreflightReport;
+  /**
+   * Audits the document for faux redactions: opaque covers over text that is
+   * still extractable and unapplied `/Redact` annotations.  Read-only.
+   */
+  auditRedactions(): RedactionFinding[];
   /**
    * Burns visible annotation appearances into page content and removes them.
    * `spec` is a 1-based page spec (`1-3,7`); omitted flattens every page.
