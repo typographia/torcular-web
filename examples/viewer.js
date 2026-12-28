@@ -178,10 +178,13 @@ const state = {
   watchdog: null,
   watchdogMs: Math.max(1, Number(new URLSearchParams(location.search).get('watchdog')) || 20000),
   // `webgpu` / `auto` ask for the GPU path (WebGPU, then WebGL2, then
-  // Canvas2D); the worker reports what it actually used.
+  // Canvas2D); `windfoil` opts into the WebGL2 windfoil bridge with CPU
+  // fallback.  The worker reports what it actually used.
   renderer: (() => {
     const value = new URLSearchParams(location.search).get('renderer');
-    return value === 'webgl' || value === 'canvas2d' ? value : 'auto';
+    return value === 'webgl' || value === 'canvas2d' || value === 'windfoil'
+      ? value
+      : 'auto';
   })(),
 };
 

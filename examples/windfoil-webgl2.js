@@ -505,6 +505,15 @@ export function createWindfoilWebGL2(targetOrGl, options = {}) {
     }
     const curveDims = windfoilTextureDims(Math.max(1, curveData.length / 4));
     const rowDims = windfoilTextureDims(Math.max(1, rowData.length / 4));
+    const maxSide = gl.getParameter(gl.MAX_TEXTURE_SIZE) || WINDIFOIL_MAX_TEXTURE_SIDE;
+    if (
+      curveDims.width > maxSide ||
+      curveDims.height > maxSide ||
+      rowDims.width > maxSide ||
+      rowDims.height > maxSide
+    ) {
+      throw new RangeError('windfoil-webgl2: table exceeds WebGL2 texture limits');
+    }
     const paddedCurves = new Float32Array(curveDims.width * curveDims.height * 4);
     paddedCurves.set(curveData);
     const paddedRows = new Uint32Array(rowDims.width * rowDims.height * 4);
@@ -568,6 +577,10 @@ export function createWindfoilWebGL2(targetOrGl, options = {}) {
     if (!(w > 0 && h > 0)) {
       throw new RangeError('windfoil-webgl2: target size must be positive');
     }
+    const maxSide = gl.getParameter(gl.MAX_TEXTURE_SIZE) || WINDIFOIL_MAX_TEXTURE_SIDE;
+    if (w > maxSide || h > maxSide) {
+      throw new RangeError('windfoil-webgl2: target exceeds WebGL2 texture limits');
+    }
     const texture = gl.createTexture();
     const framebuffer = gl.createFramebuffer();
     if (!texture || !framebuffer) {
@@ -608,6 +621,9 @@ export function createWindfoilWebGL2(targetOrGl, options = {}) {
 
   function render(renderOptions = {}) {
     assertLive();
+    if (typeof gl.isContextLost === 'function' && gl.isContextLost()) {
+      throw new Error('windfoil-webgl2: WebGL2 context lost');
+    }
     const hasCurves = renderOptions.curves !== undefined;
     const hasRows = renderOptions.rows !== undefined;
     if (hasCurves || hasRows) {

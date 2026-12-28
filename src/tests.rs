@@ -5199,6 +5199,100 @@ fn quickjs_fixed_print_image_watermark_saves_annotation_and_renders() {
 
 #[cfg(feature = "js-qjs")]
 #[test]
+fn quickjs_named_icons_import_save_reopen_and_alias() {
+    const PNG_4X4_RGB: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26,
+        0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x14, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x47, 0x0C, 0x28, 0x1C, 0x34, 0x2E, 0x82, 0x03, 0x00, 0x9E, 0xA3, 0x0F,
+        0xF1, 0x0C, 0x98, 0xEA, 0xE5, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42,
+        0x60, 0x82,
+    ];
+    let bytes = single_validate_form_pdf(
+        r#"
+if (doc.icons === null) {
+  event.value = "import:" + doc.importIcon("logo", "/icons/logo.png");
+} else {
+  var list = doc.icons || [];
+  var names = [];
+  for (var index = 0; index < list.length; index++) {
+    names.push(list[index].name + ":" + list[index].format + ":" +
+      list[index].width + "x" + list[index].height);
+  }
+  var icon = doc.getIcon("logo");
+  var alias = doc.addIcon("alias", icon);
+  var removed = doc.removeIcon("alias");
+  event.value = ["read", names.join(","), icon ? icon.name : "none",
+    alias, removed, doc.icons.length].join(":");
+}
+"#,
+    );
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    editing
+        .register_js_file_impl("/icons/logo.png", PNG_4X4_RGB, None)
+        .unwrap();
+    let first = editing
+        .run_field_action_impl("slow", "validate", None)
+        .unwrap();
+    assert!(first.accepted);
+    assert_eq!(first.value_string().as_deref(), Some("import:0"));
+    assert_eq!(editing.pending_icon_edits.len(), 1);
+    assert_eq!(editing.pending_icon_edits[0].name, "logo");
+    assert!(!editing.pending_icon_edits[0].remove);
+
+    let saved = editing.save_with_values_impl(&[], false, true).unwrap();
+    assert!(saved.starts_with(&bytes));
+    let reopened = TorcularDocument::open(&saved).unwrap();
+    let icons = torcular_content::document_icons(&reopened.document);
+    assert_eq!(icons.len(), 1);
+    assert_eq!(icons[0].name, "logo");
+    assert_eq!(icons[0].format, "png");
+    assert_eq!(icons[0].width, Some(4));
+    assert_eq!(icons[0].height, Some(4));
+    let catalog = reopened.document.catalog().unwrap();
+    let names = catalog
+        .get_deref(b"Names", &reopened.document)
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    assert!(names
+        .get(b"TorcularIcons")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"Names")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len()
+        == 2);
+
+    let mut second = TorcularDocument::open_for_editing(&saved).unwrap();
+    let result = second
+        .run_field_action_impl("slow", "validate", None)
+        .unwrap();
+    assert!(result.accepted);
+    assert_eq!(
+        result.value_string().as_deref(),
+        Some("read:logo:png:4x4:logo:true:true:1")
+    );
+    assert_eq!(second.pending_icon_edits.len(), 2);
+    assert_eq!(second.pending_icon_edits[0].name, "alias");
+    assert_eq!(
+        second.pending_icon_edits[0].source_icon.as_deref(),
+        Some("logo")
+    );
+    assert_eq!(second.pending_icon_edits[1].name, "alias");
+    assert!(second.pending_icon_edits[1].remove);
+    let saved_again = second.save_with_values_impl(&[], false, true).unwrap();
+    let reopened_again = TorcularDocument::open(&saved_again).unwrap();
+    let icons = torcular_content::document_icons(&reopened_again.document);
+    assert_eq!(icons.len(), 1);
+    assert_eq!(icons[0].name, "logo");
+}
+
+#[cfg(feature = "js-qjs")]
+#[test]
 fn quickjs_event_rich_value_and_widget_geometry_pending_state_persist() {
     let bytes = single_validate_form_pdf(
         "var w = this.getWidget(0); w.rect = [5, 10, 105, 40]; w.rotation = 90; event.richValue = [\"<b>event</b>\"];",
@@ -5241,4 +5335,60 @@ fn quickjs_event_rich_value_and_widget_geometry_pending_state_persist() {
     assert_eq!(rect[2].as_float().unwrap(), 105.0);
     let mk = dict.get(b"MK").unwrap().as_dict().unwrap();
     assert_eq!(mk.get(b"R").unwrap().as_i64().unwrap(), 90);
+}
+
+fn windfoil_fixture_pdf(content: &[u8]) -> Vec<u8> {
+    let mut document = LopdfDocument::new();
+    let pages_id = document.new_object_id();
+    let content_id = document.add_object(Stream::new(dictionary! {}, content.to_vec()));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 100.into()],
+        "Contents" => content_id,
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn windfoil_scene_exports_supported_rect_and_warns_on_clip() {
+    let mut rect_doc =
+        TorcularDocument::open(&windfoil_fixture_pdf(b"10 20 60 40 re f")).unwrap();
+    let (width, height, scene) = rect_doc.windfoil_scene_impl(1, 72.0).unwrap();
+    assert_eq!((width, height), (200, 100));
+    assert!(scene.warnings.is_empty(), "{:?}", scene.warnings);
+    assert_eq!(scene.instance_count(), 1);
+    assert_eq!(scene.instances.len(), 16);
+    assert!(!scene.curves.is_empty());
+    assert!(!scene.rows.is_empty());
+
+    let mut clip_doc = TorcularDocument::open(&windfoil_fixture_pdf(
+        b"q 10 10 50 50 re W n 0 0 100 100 re f Q",
+    ))
+    .unwrap();
+    let (_, _, clipped) = clip_doc.windfoil_scene_impl(1, 72.0).unwrap();
+    assert!(
+        clipped
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("clips unsupported")),
+        "expected clip fallback warning, got {:?}",
+        clipped.warnings
+    );
+    assert!(!clipped.is_supported());
 }

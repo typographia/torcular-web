@@ -118,6 +118,7 @@ impl TorcularDocument {
             pending_ocg_order: None,
             pending_watermarks: Vec::new(),
             pending_image_watermarks: Vec::new(),
+            pending_icon_edits: Vec::new(),
         })
     }
 
@@ -860,6 +861,8 @@ impl TorcularDocument {
             .extend(result.watermarks.iter().cloned());
         self.pending_image_watermarks
             .extend(result.image_watermarks.iter().cloned());
+        self.pending_icon_edits
+            .extend(result.icon_edits.iter().cloned());
     }
 
     fn run_js_action(
@@ -965,7 +968,8 @@ impl TorcularDocument {
                 || !self.pending_annotation_edits.is_empty()
                 || !self.pending_document_actions.is_empty()
                 || !self.pending_document_scripts.is_empty()
-                || self.pending_ocg_order.is_some(),
+                || self.pending_ocg_order.is_some()
+                || !self.pending_icon_edits.is_empty(),
             page_labels: torcular_content::document_page_labels(document)
                 .into_iter()
                 .map(|label| label.label)
@@ -991,6 +995,7 @@ impl TorcularDocument {
                     (transition.duration, transition.transition, transition.trans_duration)
                 })
                 .collect(),
+            icons: document_icons_with_pending(document, &self.pending_icon_edits),
         };
         for (key, value) in &self.pending_document_info {
             match key.as_str() {
@@ -1662,6 +1667,52 @@ fn form_field_entry(
         }
     }
     entry
+}
+
+fn document_icons_with_pending(
+    document: &Document,
+    pending: &[js::DocumentIconEdit],
+) -> Vec<js::IconInfo> {
+    let mut icons: std::collections::BTreeMap<String, js::IconInfo> =
+        torcular_content::document_icons(document)
+            .into_iter()
+            .map(|icon| {
+                let info = js::IconInfo {
+                    name: icon.name.clone(),
+                    format: icon.format,
+                    width: icon.width,
+                    height: icon.height,
+                    data: None,
+                };
+                (icon.name, info)
+            })
+            .collect();
+    for edit in pending {
+        if edit.remove {
+            icons.remove(&edit.name);
+            continue;
+        }
+        if let Some(artwork) = &edit.artwork {
+            icons.insert(
+                edit.name.clone(),
+                js::IconInfo {
+                    name: edit.name.clone(),
+                    format: artwork.format.clone(),
+                    width: artwork.width,
+                    height: artwork.height,
+                    data: artwork.data_uri(),
+                },
+            );
+            continue;
+        }
+        if let Some(source) = &edit.source_icon {
+            if let Some(mut info) = icons.get(source).cloned() {
+                info.name = edit.name.clone();
+                icons.insert(edit.name.clone(), info);
+            }
+        }
+    }
+    icons.into_values().collect()
 }
 
 fn page_rect_top_bottom(rect: &torcular_layout::Rect) -> [f64; 4] {

@@ -14,7 +14,10 @@
 //   {type: 'open',   id, bytes}                      ArrayBuffer, transferred
 //   {type: 'open-file', id, file[, password, editing, ranged]} File/Blob
 //   {type: 'open-url',  id, url[, password, editing, ranged]}  fetched here
-//   {type: 'render', id, page, dpi[, canvas]}        canvas only on first render
+//   {type: 'render', id, page, dpi[, canvas][, renderer]}
+//                                                    canvas only on first render;
+//                                                    renderer='windfoil' opts into
+//                                                    the WebGL2 windfoil bridge
 //   {type: 'page-content', id, page}                  PSPC bytes + crop geometry
 //   {type: 'text',   id, page}                        selectable line geometry
 //   {type: 'release', id, pages}                      free page bitmaps/caches
@@ -56,6 +59,7 @@ import init, {
 } from './pkg/torcular_web.js';
 import { PdfFileRangeReader, PdfStreamLoader, PdfUrlRangeReader } from './loader.js';
 import { PriorityQueue } from './render-queue.js';
+import { createWindfoilWebGL2 } from './windfoil-webgl2.js';
 
 installPsJitHost();
 let ready = null;
@@ -127,6 +131,8 @@ const workerCounters = {
   thumbnailStarted: 0,
   thumbnailDone: 0,
   gpuCopies: 0,
+  windfoilRenders: 0,
+  windfoilFallbacks: 0,
 };
 function queueCpu(task, priority = 5) {
   return cpuQueue.enqueue(task, priority);
@@ -701,6 +707,117 @@ async function pickSurface(canvas, requested) {
   }
   return gl;
 }
+
+// Opt-in WebGL2 windfoil bridge (`renderer: 'windfoil'` or `windfoil: true`).
+// A display list with only fill-only normal-blend paths/glyphs is converted
+// by wasm into windfoil tables and rasterised in its own WebGL2 context; any
+// warning/GL error falls back to the canonical CPU tile path below.
+let windfoilRenderer = null;
+let windfoilTarget = null;
+let windfoilUnavailable = false;
+
+function windfoilSurfaceRenderer() {
+  if (windfoilRenderer) return windfoilRenderer;
+  if (windfoilUnavailable || typeof OffscreenCanvas !== 'function') {
+    windfoilUnavailable = true;
+    return null;
+  }
+  try {
+    windfoilRenderer = createWindfoilWebGL2(new OffscreenCanvas(1, 1));
+    return windfoilRenderer;
+  } catch (error) {
+    windfoilUnavailable = true;
+    console.warn('windfoil WebGL2 unavailable, using CPU fallback:', error);
+    return null;
+  }
+}
+
+function resetWindfoilSurface(markUnavailable = false) {
+  if (windfoilRenderer && windfoilTarget) {
+    try {
+      windfoilRenderer.disposeTarget(windfoilTarget);
+    } catch {
+      // context is already gone
+    }
+  }
+  windfoilTarget = null;
+  if (windfoilRenderer) {
+    try {
+      windfoilRenderer.dispose();
+    } catch {
+      // context is already gone
+    }
+    windfoilRenderer = null;
+  }
+  if (markUnavailable) windfoilUnavailable = true;
+}
+
+function renderWindfoilScene(scene, width, height) {
+  const renderer = windfoilSurfaceRenderer();
+  if (!renderer) return null;
+  if (
+    !windfoilTarget ||
+    windfoilTarget.width !== width ||
+    windfoilTarget.height !== height
+  ) {
+    if (windfoilTarget) renderer.disposeTarget(windfoilTarget);
+    windfoilTarget = renderer.createTarget(width, height);
+  }
+  const frame = renderer.render({
+    width,
+    height,
+    target: windfoilTarget,
+    curves: scene.curves,
+    rows: scene.rows,
+    instances: scene.instances,
+    clearColor: [1, 1, 1, 1],
+    readback: true,
+    flipY: true,
+  });
+  return frame.rgba;
+}
+
+// The windfoil FBO clears to opaque white and composites source-over, so alpha
+// stays 255; convert defensively if a driver returns a translucent frame.
+function premultipliedToStraight(pixels) {
+  let opaque = true;
+  for (let index = 3; index < pixels.length; index += 4) {
+    if (pixels[index] !== 255) {
+      opaque = false;
+      break;
+    }
+  }
+  if (opaque) return pixels;
+  const out = new Uint8Array(pixels.length);
+  for (let index = 0; index < pixels.length; index += 4) {
+    const alpha = pixels[index + 3];
+    if (alpha === 0 || alpha === 255) {
+      out.set(pixels.subarray(index, index + 4), index);
+      continue;
+    }
+    const scale = 255 / alpha;
+    out[index] = Math.min(255, Math.round(pixels[index] * scale));
+    out[index + 1] = Math.min(255, Math.round(pixels[index + 1] * scale));
+    out[index + 2] = Math.min(255, Math.round(pixels[index + 2] * scale));
+    out[index + 3] = alpha;
+  }
+  return out;
+}
+
+function putWindfoilFrame(canvas, width, height, pixels) {
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('page canvas has no 2d context');
+  const straight = premultipliedToStraight(pixels);
+  const clamped = new Uint8ClampedArray(
+    straight.buffer,
+    straight.byteOffset,
+    straight.length,
+  );
+  context.putImageData(new ImageData(clamped, width, height), 0, 0);
+}
+
 async function renderTiles(id, document, message) {
   const deadlineMs =
     Number.isFinite(message.deadlineMs) && message.deadlineMs > 0
@@ -750,29 +867,10 @@ async function renderTiles(id, document, message) {
     return;
   }
   cancelled.delete(key);
-  const gpu = await acquireGpuSurface(message.renderer || 'auto');
-  const surface = gpu?.surface ?? null;
-  const gpuCanvas = gpu?.canvas ?? null;
   const [width, height] = document.page_size(message.page, message.dpi);
-  // Size the page bitmap before creating its 2D context: the viewer keeps
-  // every placeholder at 1x1 until it renders.  GPU pages are rendered into
-  // the pooled surface and copied into this 2D canvas at the end.
-  canvas.width = width;
-  canvas.height = height;
-  const context = surface ? null : canvas.getContext('2d');
-  if (surface?.kind === 'webgpu') {
-    gpuCanvas.width = width;
-    gpuCanvas.height = height;
-    webgpuResize(surface, width, height);
-  } else if (surface) {
-    gpuCanvas.width = width;
-    gpuCanvas.height = height;
-    releaseWebglTextures(surface, width, height);
-    surface.gl.viewport(0, 0, width, height);
-    surface.gl.clearColor(0, 0, 0, 0);
-    surface.gl.clear(surface.gl.COLOR_BUFFER_BIT);
-  }
-
+  const wantsWindfoil =
+    message.renderer === 'windfoil' || message.windfoil === true;
+  let gpu = null;
   const cancel = () => {
     cancelled.delete(key);
     canvas.width = 0;
@@ -798,6 +896,121 @@ async function renderTiles(id, document, message) {
   };
   const renderRegionChecked = (...args) => runRender(() => renderRegion(...args));
   const renderTileChecked = (...args) => runRender(() => renderTile(...args));
+
+  let windfoilWarnings = [];
+  let windfoilFallbackReason = null;
+  let windfoilUsed = false;
+  if (wantsWindfoil) {
+    if (cancelRequested()) {
+      cancel();
+      return;
+    }
+    if (!canRenderWholePage(width, height)) {
+      windfoilFallbackReason = `page ${width}x${height} exceeds windfoil raster budget`;
+    } else if (typeof document.windfoilScene !== 'function') {
+      windfoilFallbackReason = 'windfoil scene API unavailable';
+    } else {
+      try {
+        const scene = document.windfoilScene(message.page, message.dpi);
+        windfoilWarnings = Array.isArray(scene?.warnings)
+          ? Array.from(scene.warnings)
+          : [];
+        if (windfoilWarnings.length > 0) {
+          windfoilFallbackReason = windfoilWarnings.join('; ');
+        } else if (cancelRequested()) {
+          cancel();
+          return;
+        } else {
+          const pixels = renderWindfoilScene(scene, width, height);
+          if (!pixels) {
+            windfoilFallbackReason = 'WebGL2 windfoil renderer unavailable';
+          } else if (cancelRequested()) {
+            cancel();
+            return;
+          } else {
+            putWindfoilFrame(canvas, width, height, pixels);
+            windfoilUsed = true;
+          }
+        }
+      } catch (error) {
+        windfoilFallbackReason = String(error?.message ?? error);
+        resetWindfoilSurface();
+      }
+    }
+    if (windfoilUsed) {
+      if (cancelRequested()) {
+        cancel();
+        return;
+      }
+      self.postMessage({ type: 'progress', id, done: 1, total: 1 });
+      workerCounters.windfoilRenders += 1;
+      workerCounters.renderDone += 1;
+      const profile =
+        typeof document.renderProfile === 'function' ? document.renderProfile() : null;
+      const finishedAt = performance.now();
+      const startedAt = Number.isFinite(message.startedAt)
+        ? message.startedAt
+        : Number.isFinite(message.queuedAt)
+          ? message.queuedAt
+          : finishedAt;
+      const queuedAt = Number.isFinite(message.queuedAt) ? message.queuedAt : startedAt;
+      self.postMessage({
+        type: 'done',
+        id,
+        page: message.page,
+        seq: message.seq,
+        version: document.page_version(message.page),
+        width,
+        height,
+        renderer: 'windfoil',
+        windfoil: true,
+        windfoilWarnings: [],
+        profile,
+        timing: {
+          queueWaitMs: startedAt - queuedAt,
+          renderMs: finishedAt - startedAt,
+          totalMs: finishedAt - queuedAt,
+        },
+      });
+      return;
+    }
+    workerCounters.windfoilFallbacks += 1;
+  }
+
+  if (wantsWindfoil) {
+    const fallbackRenderer = ['webgl', 'webgpu', 'canvas2d'].includes(message.renderer)
+      ? message.renderer
+      : 'auto';
+    try {
+      gpu = await acquireGpuSurface(fallbackRenderer);
+    } catch (error) {
+      windfoilFallbackReason =
+        windfoilFallbackReason || String(error?.message ?? error);
+      gpu = null;
+    }
+  } else {
+    gpu = await acquireGpuSurface(message.renderer || 'auto');
+  }
+  const surface = gpu?.surface ?? null;
+  const gpuCanvas = gpu?.canvas ?? null;
+  // Size the page bitmap before creating its 2D context: the viewer keeps
+  // every placeholder at 1x1 until it renders.  GPU pages are rendered into
+  // the pooled surface and copied into this 2D canvas at the end.
+  canvas.width = width;
+  canvas.height = height;
+  const context = surface ? null : canvas.getContext('2d');
+  if (surface?.kind === 'webgpu') {
+    gpuCanvas.width = width;
+    gpuCanvas.height = height;
+    webgpuResize(surface, width, height);
+  } else if (surface) {
+    gpuCanvas.width = width;
+    gpuCanvas.height = height;
+    releaseWebglTextures(surface, width, height);
+    surface.gl.viewport(0, 0, width, height);
+    surface.gl.clearColor(0, 0, 0, 0);
+    surface.gl.clear(surface.gl.COLOR_BUFFER_BIT);
+  }
 
   // One render + one upload for ordinary pages: fewer wasm boundary crossings
   // and, on WebGL, one texture upload instead of one per tile (which also
@@ -970,6 +1183,13 @@ async function renderTiles(id, document, message) {
     width,
     height,
     renderer: surface ? surface.kind : 'canvas2d',
+    ...(wantsWindfoil
+      ? {
+          windfoil: false,
+          windfoilWarnings,
+          windfoilFallback: windfoilFallbackReason,
+        }
+      : {}),
     profile,
     timing: {
       queueWaitMs: startedAt - queuedAt,

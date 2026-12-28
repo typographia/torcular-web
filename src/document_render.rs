@@ -485,7 +485,7 @@ impl TorcularDocument {
     /// The parsed display list for `info`, from the cache or freshly built.
     /// Evicts whole pages (and their decoded images) to respect the display
     /// budget.
-    fn display_for_page(&mut self, info: &PageInfo) -> Result<(Arc<DisplayList>, usize), String> {
+    pub(crate) fn display_for_page(&mut self, info: &PageInfo) -> Result<(Arc<DisplayList>, usize), String> {
         if let Some(position) = self.cache.iter().position(|cache| cache.page == info.index) {
             // Touch the entry so eviction always drops the least recently
             // rendered page.

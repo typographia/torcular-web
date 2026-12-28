@@ -1092,6 +1092,7 @@ impl TorcularDocument {
         let ocg_order = self.pending_ocg_order.clone();
         let watermarks = self.pending_watermarks.clone();
         let image_watermarks = self.pending_image_watermarks.clone();
+        let icon_edits = self.pending_icon_edits.clone();
         let mut bytes = self.with_editable_source(|source| {
             write_with_document_state_and_info(
                 source,
@@ -1294,6 +1295,15 @@ impl TorcularDocument {
                 }
                 Ok(())
             })
+            .map_err(|error| error.to_string())?;
+        }
+        if !icon_edits.is_empty() {
+            let input = torcular_syntax::PdfFile::from_bytes(bytes);
+            bytes = torcular_write::icons::write_with_icons(
+                &input,
+                &icon_edits,
+                incremental,
+            )
             .map_err(|error| error.to_string())?;
         }
         Ok(bytes)

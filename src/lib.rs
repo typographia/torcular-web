@@ -123,6 +123,9 @@ pub struct TorcularDocument {
     pub(crate) pending_watermarks: Vec<js::TextWatermarkEdit>,
     /// Image watermarks queued by Acrobat `doc.addWatermarkFromFile`.
     pub(crate) pending_image_watermarks: Vec<js::ImageWatermarkEdit>,
+    /// Document-level named-icon edits queued by `doc.importIcon`/`addIcon`/
+    /// `removeIcon`.
+    pub(crate) pending_icon_edits: Vec<js::DocumentIconEdit>,
 }
 
 /// Annotation data in display space, before JS marshalling.
@@ -160,6 +163,9 @@ mod document_pages;
 mod document_read;
 mod document_render;
 mod document_text;
+#[path = "../../torcular-gpu/src/windfoil_scene.rs"]
+pub mod windfoil_scene;
+mod document_windfoil;
 mod geometry;
 mod js_context;
 mod loader;

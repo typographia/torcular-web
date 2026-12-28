@@ -463,6 +463,22 @@ export interface Thumbnail {
 }
 
 /** A rotated whole-page raster from `renderPageRotated`. */
+/** Windfoil WebGL2 fill-table scene exported for a page at `dpi`. */
+export interface WindfoilScene {
+  width: number;
+  height: number;
+  /** RGBA32F texels: two texels per curve piece. */
+  curves: Float32Array;
+  /** RGBA32UI texels: two texels per band row. */
+  rows: Uint32Array;
+  /** 16 floats per fill instance (bbox/color/band/flags). */
+  instances: Float32Array;
+  /** Unsupported display ops that require the CPU fallback. */
+  warnings: string[];
+  /** True when no warning requires falling back. */
+  supported: boolean;
+}
+
 export interface RenderedPage {
   width: number;
   height: number;
@@ -742,6 +758,12 @@ export class TorcularDocument {
   /**
    * Drops the cached raster of a page and bumps its damage token.
    */
+  /**
+   * Converts a page display list into windfoil WebGL2 tables at `dpi`.
+   * Fill-only normal-blend pages return `supported: true`; unsupported ops
+   * populate `warnings` so the caller can fall back to the CPU tile path.
+   */
+  windfoilScene(page: number, dpi: number): WindfoilScene;
   invalidate(page: number): void;
   /**
    * Releases the display list and full-page raster of a page without
