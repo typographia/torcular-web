@@ -522,6 +522,7 @@ export interface EditReport {
   thumbnailsRemoved: number;
   vectorPathsRemoved: number;
   vectorPathsClipped: number;
+  imagePixelsRedacted: number;
   objectsRemoved: number;
   savedIncrementally: boolean;
 }

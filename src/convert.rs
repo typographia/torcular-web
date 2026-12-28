@@ -246,6 +246,11 @@ pub(crate) fn redaction_report_js(report: &RedactionReport) -> JsValue {
     );
     set_property(
         &object,
+        "imagePixelsRedacted",
+        &JsValue::from_f64(report.image_pixels_redacted as f64),
+    );
+    set_property(
+        &object,
         "objectsRemoved",
         &JsValue::from_f64(report.objects_removed as f64),
     );
