@@ -202,6 +202,56 @@ fn page_insert_import_labels_and_properties_round_trip() {
     assert!(page.get(b"Dur").is_err());
 }
 
+#[cfg(feature = "edit")]
+#[test]
+fn page_box_edit_round_trips() {
+    let source = pages_pdf(3);
+    let document = TorcularDocument::open(&source).unwrap();
+    let trimmed = document
+        .set_page_box_impl("Trim", Some("1-2"), [10.0, 10.0, 600.0, 780.0])
+        .expect("sets trim box");
+    let parsed = LopdfDocument::load_mem(&trimmed).unwrap();
+    for page in 1..=2 {
+        let id = parsed.get_pages()[&page];
+        let dict = parsed.get_dictionary(id).unwrap();
+        let values: Vec<f32> = dict
+            .get(b"TrimBox")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_float().unwrap())
+            .collect();
+        assert_eq!(values, vec![10.0, 10.0, 600.0, 780.0]);
+    }
+    let page_three = parsed.get_pages()[&3];
+    assert!(parsed
+        .get_dictionary(page_three)
+        .unwrap()
+        .get(b"TrimBox")
+        .is_err());
+
+    let media = document
+        .set_page_box_impl("media", None, [0.0, 0.0, 500.0, 700.0])
+        .expect("sets media box");
+    let parsed = LopdfDocument::load_mem(&media).unwrap();
+    for page in 1..=3 {
+        let id = parsed.get_pages()[&page];
+        let rect = parsed
+            .get_dictionary(id)
+            .unwrap()
+            .get(b"MediaBox")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(rect[2].as_float().unwrap(), 500.0);
+        assert_eq!(rect[3].as_float().unwrap(), 700.0);
+    }
+    assert!(document
+        .set_page_box_impl("bogus", None, [0.0, 0.0, 10.0, 10.0])
+        .is_err());
+}
+
 /// One page showing two Helvetica runs on one baseline.
 fn text_pdf_runs(first: &str, gap: f64, second: &str) -> Vec<u8> {
     let mut document = LopdfDocument::new();

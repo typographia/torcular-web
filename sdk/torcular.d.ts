@@ -1034,6 +1034,18 @@ export class TorcularDocument {
     duration?: number | null,
     transDuration?: number | null,
   ): Uint8Array;
+  /**
+   * Sets one page box (`"media"`, `"crop"`, `"trim"`, `"bleed"`, `"art"` or
+   * the long `*Box` name) to `[left, bottom, right, top]` in PDF user space
+   * over a contiguous 1-based `spec` range (omit/null for all pages).
+   * Returns the edited PDF bytes.  This handle is unchanged.
+   */
+  // @requires edit
+  setPageBox(
+    box: string,
+    spec: string | null,
+    rect: [number, number, number, number],
+  ): Uint8Array;
   /** Raster size `[width, height]` of a page (1-based) at `dpi`. */
   page_size(page: number, dpi: number): PixelSize;
   /**
