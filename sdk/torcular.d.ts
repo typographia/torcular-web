@@ -449,6 +449,8 @@ export interface OptimizeOptions {
   compressStreams?: boolean;
   /** Write object streams and xref streams (default true). */
   objectStreams?: boolean;
+  /** Emit a linearized (fast-web-view) layout (default false; may grow size). */
+  linearize?: boolean;
   /** Return the original bytes when the rewrite would be larger (default true). */
   keepOriginalIfLarger?: boolean;
 }
@@ -462,6 +464,7 @@ export interface OptimizeReport {
   compressedStreams: number;
   linearizedInput: boolean;
   objectStreams: boolean;
+  linearizedOutput: boolean;
 }
 
 export interface OptimizeResult {

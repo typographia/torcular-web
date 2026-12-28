@@ -69,6 +69,9 @@ fn parse_optimize_options(
     if let Some(value) = read("objectStreams")? {
         options.object_streams = value;
     }
+    if let Some(value) = read("linearize")? {
+        options.linearize = value;
+    }
     if let Some(value) = read("keepOriginalIfLarger")? {
         options.keep_original_if_larger = value;
     }
@@ -1776,7 +1779,7 @@ impl TorcularDocument {
     /// Rewrites and compacts the document.  Returns `{ bytes, report }`; the
     /// source handle is unchanged.  Options: `garbageCollect`,
     /// `deduplicateStreams`, `compressStreams`, `objectStreams`,
-    /// `keepOriginalIfLarger` (all default true).  Requires an editing open
+    /// `keepOriginalIfLarger` (all default true), `linearize` (default false).  Requires an editing open
     /// (`open_for_editing*`) so the full source is available.
     #[cfg(feature = "edit")]
     #[wasm_bindgen(js_name = optimize)]

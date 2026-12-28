@@ -620,6 +620,25 @@ fn preflight_and_optimize_round_trip_through_the_handle() {
     assert_eq!(optimize_report.output_bytes, optimized.len());
     let reloaded = TorcularDocument::open(&optimized).unwrap();
     assert_eq!(reloaded.document.get_pages().len(), 2);
+
+    let linearized_options = torcular_write::optimize::OptimizeOptions {
+        linearize: true,
+        keep_original_if_larger: false,
+        ..torcular_write::optimize::OptimizeOptions::default()
+    };
+    let (linearized, linearized_report) = document
+        .optimize_impl(&linearized_options)
+        .expect("linearize");
+    assert!(linearized_report.linearized_output);
+    assert!(torcular_syntax::linearization(&linearized).is_some());
+    assert_eq!(
+        TorcularDocument::open(&linearized)
+            .unwrap()
+            .document
+            .get_pages()
+            .len(),
+        2
+    );
 }
 
 #[cfg(feature = "edit")]
