@@ -855,6 +855,15 @@ export interface RenderProfile {
   lastBytes: number;
 }
 
+/** Optional signature widget/dictionary fields for `sign()`. */
+export interface SignFieldOptions {
+  contact?: string;
+  /** Name for a newly created signature field (`/Name` in `/Sig`). */
+  name?: string;
+  /** Visible widget rectangle `[left, bottom, right, top]` in PDF points. */
+  rect?: [number, number, number, number];
+}
+
 export class TorcularDocument {
   /** Canonical manifest: file hash, per-page content hashes, root hash. */
   manifest(): Manifest;
@@ -865,7 +874,11 @@ export class TorcularDocument {
   /** Image XObjects on a page, decoded to RGBA8 through the one codec path. */
   page_images(page: number): ExtractedImage[];
 
-  /** Signs with a PEM key + certificate (PAdES-Basic); returns the saved PDF. */
+  /**
+   * Signs with a PEM key + certificate (PAdES-Basic); returns the saved PDF.
+   * `options` may carry `contact`, `name` (new signature field name) and
+   * `rect` (`[left, bottom, right, top]`, creating a visible widget).
+   */
   // @requires edit
   sign(
     key_pem: string,
@@ -873,6 +886,7 @@ export class TorcularDocument {
     reason: string | null,
     location: string | null,
     field: string | null,
+    options?: SignFieldOptions,
   ): Uint8Array;
 
   /**

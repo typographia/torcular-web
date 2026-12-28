@@ -959,15 +959,48 @@ impl TorcularDocument {
         reason: Option<String>,
         location: Option<String>,
         field: Option<String>,
+        options: Option<js_sys::Object>,
     ) -> Result<Vec<u8>, JsValue> {
         let key = SigningKey::from_pkcs8_pem(key_pem).map_err(js_error)?;
+        let text_option = |key: &str| -> Result<Option<String>, JsValue> {
+            match options
+                .as_ref()
+                .and_then(|object| js_optional_property(object, key))
+            {
+                None => Ok(None),
+                Some(value) => value
+                    .as_string()
+                    .map(Some)
+                    .ok_or_else(|| js_error(format!("{key} must be a string"))),
+            }
+        };
+        let rect = match options
+            .as_ref()
+            .and_then(|object| js_optional_property(object, "rect"))
+        {
+            None => None,
+            Some(value) => {
+                let array = value
+                    .dyn_into::<js_sys::Array>()
+                    .map_err(|_| js_error("rect must be an array"))?;
+                let values = parse_js_numbers(&array, 4, "rect")?;
+                let rect = [values[0], values[1], values[2], values[3]];
+                if !rect.iter().all(|value| value.is_finite())
+                    || rect[2] <= rect[0]
+                    || rect[3] <= rect[1]
+                {
+                    return Err(js_error("rect must have right > left and top > bottom"));
+                }
+                Some(rect)
+            }
+        };
         let options = SignOptions {
             reason,
             location,
-            contact: None,
+            contact: text_option("contact")?,
             field,
-            rect: None,
-            name: None,
+            rect,
+            name: text_option("name")?,
             cert_pem: Some(cert_pem.to_string()),
         };
         self.with_editable_source(|source| {
