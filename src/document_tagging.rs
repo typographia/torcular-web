@@ -68,3 +68,25 @@ impl TorcularDocument {
             .map_err(js_error)
     }
 }
+
+#[wasm_bindgen]
+impl TorcularDocument {
+    #[cfg(feature = "edit")]
+    pub(crate) fn auto_tag_impl(&self, incremental: bool) -> Result<Vec<u8>, String> {
+        self.with_editable_source(|source| {
+            let (bytes, _) = torcular_write::tagging::write_with_auto_tag(source, incremental)
+                .map_err(|error| error.to_string())?;
+            Ok(bytes)
+        })
+    }
+
+    /// Adds a coarse structure tree to an untagged document (one Document
+    /// element containing one P per page around the page content).  Documents
+    /// that are already tagged are returned unchanged.  Requires an editing
+    /// open.
+    #[wasm_bindgen(js_name = autoTag)]
+    #[cfg(feature = "edit")]
+    pub fn auto_tag(&self, incremental: bool) -> Result<Vec<u8>, JsValue> {
+        self.auto_tag_impl(incremental).map_err(js_error)
+    }
+}
