@@ -412,6 +412,63 @@ export interface EditReport {
   savedIncrementally: boolean;
 }
 
+export type PreflightProfile = 'audit' | 'pdfa-1' | 'pdfa-2' | 'pdfa-3';
+
+export interface PreflightFinding {
+  code: string;
+  severity: 'error' | 'warning' | 'info';
+  message: string;
+  /** 1-based page when the finding is page-scoped. */
+  page: number | null;
+  /** Indirect object `[object, generation]` when known. */
+  object: [number, number] | null;
+}
+
+export interface PreflightReport {
+  profile: PreflightProfile;
+  status: 'pass' | 'warn' | 'fail';
+  version: string;
+  pageCount: number;
+  objectCount: number;
+  fileSize: number;
+  encrypted: boolean;
+  linearized: boolean;
+  tagged: boolean;
+  hasXfa: boolean;
+  errors: number;
+  warnings: number;
+  findings: PreflightFinding[];
+}
+
+export interface OptimizeOptions {
+  /** Remove unreachable objects (default true). */
+  garbageCollect?: boolean;
+  /** Collapse identical indirect streams (default true). */
+  deduplicateStreams?: boolean;
+  /** Flate-compress unfiltered streams when smaller (default true). */
+  compressStreams?: boolean;
+  /** Write object streams and xref streams (default true). */
+  objectStreams?: boolean;
+  /** Return the original bytes when the rewrite would be larger (default true). */
+  keepOriginalIfLarger?: boolean;
+}
+
+export interface OptimizeReport {
+  inputBytes: number;
+  outputBytes: number;
+  keptOriginal: boolean;
+  removedObjects: number;
+  deduplicatedObjects: number;
+  compressedStreams: number;
+  linearizedInput: boolean;
+  objectStreams: boolean;
+}
+
+export interface OptimizeResult {
+  bytes: Uint8Array;
+  report: OptimizeReport;
+}
+
 /** A redaction region: `[page, left, bottom, right, top]` in PDF user space. */
 export type RedactionRegion = [number, number, number, number, number];
 
@@ -1192,6 +1249,20 @@ export class TorcularDocument {
     edits: AnnotationEdit,
     incremental: boolean,
   ): Uint8Array;
+  /**
+   * Runs the PDF/A-lite preflight or structural audit; the profile defaults
+   * to `pdfa-2`.  The document is not modified.
+   */
+  // @requires edit
+  preflight(profile?: PreflightProfile): PreflightReport;
+  /**
+   * Rewrites and compacts the document and returns `{ bytes, report }`.
+   * Options default to every optimization enabled and never return bytes
+   * larger than the source unless `keepOriginalIfLarger` is false.
+   * Requires `open_for_editing`/`open_for_editing_with_password`.
+   */
+  // @requires edit
+  optimize(options?: OptimizeOptions): OptimizeResult;
   /** Returns the current edited document bytes without a new mutation. */
   current_bytes(): Uint8Array;
   /**

@@ -36,6 +36,46 @@ fn js_optional_property(object: &js_sys::Object, key: &str) -> Option<JsValue> {
 }
 
 #[cfg(feature = "edit")]
+fn json_parse_text(text: &str) -> Result<JsValue, JsValue> {
+    js_sys::JSON::parse(text).map_err(|error| js_error(format!("JSON conversion failed: {error:?}")))
+}
+
+#[cfg(feature = "edit")]
+fn parse_optimize_options(
+    object: Option<&js_sys::Object>,
+) -> Result<torcular_write::optimize::OptimizeOptions, JsValue> {
+    let mut options = torcular_write::optimize::OptimizeOptions::default();
+    let Some(object) = object else {
+        return Ok(options);
+    };
+    let read = |key: &str| -> Result<Option<bool>, JsValue> {
+        match js_optional_property(object, key) {
+            None => Ok(None),
+            Some(value) => value
+                .as_bool()
+                .map(Some)
+                .ok_or_else(|| js_error(format!("optimize option {key} must be a boolean"))),
+        }
+    };
+    if let Some(value) = read("garbageCollect")? {
+        options.garbage_collect = value;
+    }
+    if let Some(value) = read("deduplicateStreams")? {
+        options.deduplicate_streams = value;
+    }
+    if let Some(value) = read("compressStreams")? {
+        options.compress_streams = value;
+    }
+    if let Some(value) = read("objectStreams")? {
+        options.object_streams = value;
+    }
+    if let Some(value) = read("keepOriginalIfLarger")? {
+        options.keep_original_if_larger = value;
+    }
+    Ok(options)
+}
+
+#[cfg(feature = "edit")]
 fn parse_annotation_edit(
     id: &js_sys::Array,
     page: u32,
@@ -1688,6 +1728,70 @@ impl TorcularDocument {
             };
             update_annotation(document, id, edit).map_err(|error| error.to_string())
         })
+    }
+
+    #[cfg(feature = "edit")]
+    pub(crate) fn preflight_impl(
+        &self,
+        profile: torcular_write::preflight::PreflightProfile,
+    ) -> Result<torcular_write::preflight::PreflightReport, String> {
+        let linearized = self
+            .source
+            .as_ref()
+            .is_some_and(|source| torcular_syntax::linearization(&source.bytes).is_some());
+        Ok(torcular_write::preflight::preflight_document(
+            &self.document,
+            &self.document.version,
+            self.source_size,
+            linearized,
+            profile,
+        ))
+    }
+
+    #[cfg(feature = "edit")]
+    pub(crate) fn optimize_impl(
+        &self,
+        options: &torcular_write::optimize::OptimizeOptions,
+    ) -> Result<(Vec<u8>, torcular_write::optimize::OptimizeReport), String> {
+        self.with_editable_source(|source| {
+            torcular_write::optimize::optimize(source, options).map_err(|error| error.to_string())
+        })
+    }
+
+    /// Runs the PDF/A-lite preflight / structural audit.  `profile` is
+    /// `audit`, `pdfa-1`, `pdfa-2` (default) or `pdfa-3`.
+    #[cfg(feature = "edit")]
+    #[wasm_bindgen(js_name = preflight)]
+    pub fn preflight(&self, profile: Option<String>) -> Result<JsValue, JsValue> {
+        let profile = match profile.as_deref() {
+            None => torcular_write::preflight::PreflightProfile::PdfA2,
+            Some(value) => torcular_write::preflight::PreflightProfile::parse(value)
+                .ok_or_else(|| js_error(format!("unknown preflight profile {value:?}")))?,
+        };
+        let report = self.preflight_impl(profile).map_err(js_error)?;
+        let text = serde_json::to_string(&report).map_err(js_error)?;
+        json_parse_text(&text)
+    }
+
+    /// Rewrites and compacts the document.  Returns `{ bytes, report }`; the
+    /// source handle is unchanged.  Options: `garbageCollect`,
+    /// `deduplicateStreams`, `compressStreams`, `objectStreams`,
+    /// `keepOriginalIfLarger` (all default true).  Requires an editing open
+    /// (`open_for_editing*`) so the full source is available.
+    #[cfg(feature = "edit")]
+    #[wasm_bindgen(js_name = optimize)]
+    pub fn optimize(&self, options: Option<js_sys::Object>) -> Result<js_sys::Object, JsValue> {
+        let options = parse_optimize_options(options.as_ref())?;
+        let (bytes, report) = self.optimize_impl(&options).map_err(js_error)?;
+        let object = js_sys::Object::new();
+        set_property(
+            &object,
+            "bytes",
+            &js_sys::Uint8Array::from(bytes.as_slice()).into(),
+        );
+        let report_text = serde_json::to_string(&report).map_err(js_error)?;
+        set_property(&object, "report", &json_parse_text(&report_text)?);
+        Ok(object)
     }
 
     pub(crate) fn current_bytes_impl(&self) -> Result<Vec<u8>, String> {

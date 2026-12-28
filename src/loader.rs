@@ -242,12 +242,13 @@ impl PdfLoader {
                 "PDF loader is missing bytes {start}..{end}; feed the remaining ranges before finish"
             ));
         }
+        let source_size = self.bytes.len();
         let file = PdfFile::from_bytes(std::mem::take(&mut self.bytes));
         let document = match password {
             Some(password) => file.document_with_password(Some(password)),
             None => file.document(),
         }
         .map_err(|error| error.to_string())?;
-        TorcularDocument::from_document(document, editing.then_some(file))
+        TorcularDocument::from_document(document, editing.then_some(file), source_size)
     }
 }

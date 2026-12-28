@@ -9,7 +9,7 @@ impl TorcularDocument {
     pub fn open(bytes: &[u8]) -> Result<TorcularDocument, JsValue> {
         let file = PdfFile::from_bytes(bytes.to_vec());
         let document = file.document().map_err(js_error)?;
-        Self::from_document(document, None).map_err(js_error)
+        Self::from_document(document, None, bytes.len()).map_err(js_error)
     }
 
     /// Like `open`, but keeps the original bytes so form values can be
@@ -19,7 +19,7 @@ impl TorcularDocument {
     pub fn open_for_editing(bytes: &[u8]) -> Result<TorcularDocument, JsValue> {
         let file = PdfFile::from_bytes(bytes.to_vec());
         let document = file.document().map_err(js_error)?;
-        Self::from_document(document, Some(file)).map_err(js_error)
+        Self::from_document(document, Some(file), bytes.len()).map_err(js_error)
     }
 
     /// Parses a password-protected PDF with the user or owner password.
@@ -32,7 +32,7 @@ impl TorcularDocument {
         let document = file
             .document_with_password(Some(password))
             .map_err(js_error)?;
-        Self::from_document(document, None).map_err(js_error)
+        Self::from_document(document, None, bytes.len()).map_err(js_error)
     }
 
     /// `open_for_editing` for a password-protected document.
@@ -45,7 +45,7 @@ impl TorcularDocument {
         let document = file
             .document_with_password(Some(password))
             .map_err(js_error)?;
-        Self::from_document(document, Some(file)).map_err(js_error)
+        Self::from_document(document, Some(file), bytes.len()).map_err(js_error)
     }
 
     /// Opens a document lazily: only the catalog, page tree and page
@@ -298,11 +298,13 @@ impl TorcularDocument {
     pub(crate) fn from_shell_reader(reader: Reader<'static>) -> Result<TorcularDocument, JsValue> {
         crate::ps_jit::ensure_registered();
         let document = reader.document.clone();
+        let source_size = reader.buffer.len();
         let info = document_info(&document).map_err(|error| js_error(error.to_string()))?;
         let count = info.pages.len();
         Ok(Self {
             document,
             source: None,
+            source_size,
             pages: info.pages,
             cache: Vec::new(),
             preview_cache: Vec::new(),

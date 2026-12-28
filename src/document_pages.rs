@@ -85,6 +85,7 @@ impl TorcularDocument {
     pub(crate) fn from_document(
         document: Document,
         source: Option<PdfFile>,
+        source_size: usize,
     ) -> Result<Self, String> {
         crate::ps_jit::ensure_registered();
         let info = document_info(&document).map_err(|error| error.to_string())?;
@@ -92,6 +93,7 @@ impl TorcularDocument {
         Ok(Self {
             document,
             source,
+            source_size,
             pages: info.pages,
             cache: Vec::new(),
             preview_cache: Vec::new(),

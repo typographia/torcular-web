@@ -64,6 +64,8 @@ pub struct TorcularDocument {
     /// Original bytes, kept only by `open_for_editing` (form fill/save needs
     /// the source revision for an incremental update).
     pub(crate) source: Option<PdfFile>,
+    /// Original byte length even when read-only handles drop the source bytes.
+    pub(crate) source_size: usize,
     pub(crate) pages: Vec<PageInfo>,
     /// Parsed pages, least-recently-used first.
     pub(crate) cache: Vec<DisplayCache>,

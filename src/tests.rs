@@ -603,6 +603,27 @@ fn form_values_round_trip_through_save() {
 
 #[cfg(feature = "edit")]
 #[test]
+fn preflight_and_optimize_round_trip_through_the_handle() {
+    let bytes = pages_pdf(2);
+    let reading = TorcularDocument::open(&bytes).unwrap();
+    let report = reading
+        .preflight_impl(torcular_write::preflight::PreflightProfile::Audit)
+        .expect("preflight");
+    let document = TorcularDocument::open_for_editing(&bytes).unwrap();
+    assert_eq!(report.page_count, 2);
+    assert_eq!(report.status, "pass");
+
+    let (optimized, optimize_report) = document
+        .optimize_impl(&torcular_write::optimize::OptimizeOptions::default())
+        .expect("optimize");
+    assert!(optimized.len() <= bytes.len());
+    assert_eq!(optimize_report.output_bytes, optimized.len());
+    let reloaded = TorcularDocument::open(&optimized).unwrap();
+    assert_eq!(reloaded.document.get_pages().len(), 2);
+}
+
+#[cfg(feature = "edit")]
+#[test]
 fn export_xfdf_lists_both_fields_and_current_values() {
     let bytes = two_field_form_pdf();
     let document = TorcularDocument::open(&bytes).unwrap();
