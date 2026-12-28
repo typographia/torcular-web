@@ -675,6 +675,49 @@ fn form_values_round_trip_through_save() {
 
 #[cfg(feature = "edit")]
 #[test]
+fn form_spec_edits_fields_and_values_through_the_handle() {
+    let bytes = form_pdf();
+    let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let spec = serde_json::json!({
+        "fields": [
+            {"name": "name", "flags": 0, "user_name": "Full name"},
+            {"name": "fresh", "add_field": {"field_type": "text", "page": 0,
+                "rect": [20, 40, 220, 70]}, "flags": 0}
+        ],
+        "values": {"name": "updated"}
+    });
+    let (saved, report) = editing
+        .edit_form_spec_impl(&spec, false, true)
+        .expect("edits form");
+    assert_eq!(report.fields, 2);
+    assert_eq!(report.added, 1);
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.values, 1);
+    assert!(saved.starts_with(&bytes));
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let fields = torcular_content::document_form_fields(&reloaded.document);
+    let name = fields.iter().find(|field| field.name == "name").unwrap();
+    assert_eq!(name.value.as_deref(), Some("updated"));
+    assert_eq!(name.user_name.as_deref(), Some("Full name"));
+    assert!(fields.iter().any(|field| field.name == "fresh"));
+
+    let remove = serde_json::json!([{"name": "name", "remove_field": true}]);
+    let (saved, report) = TorcularDocument::open_for_editing(&saved)
+        .unwrap()
+        .edit_form_spec_impl(&remove, false, false)
+        .expect("removes field");
+    assert_eq!(report.removed, 1);
+    let remaining = torcular_content::document_form_fields(
+        &TorcularDocument::open(&saved).unwrap().document,
+    );
+    assert!(remaining.iter().all(|field| field.name != "name"));
+
+    let read_only = TorcularDocument::open(&bytes).unwrap();
+    assert!(read_only.edit_form_spec_impl(&spec, false, false).is_err());
+}
+
+#[cfg(feature = "edit")]
+#[test]
 fn outline_edit_round_trip_through_the_handle() {
     let bytes = pages_pdf(2);
     let document = TorcularDocument::open_for_editing(&bytes).unwrap();

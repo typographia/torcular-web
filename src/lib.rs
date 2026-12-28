@@ -172,6 +172,7 @@ mod document_edit;
 mod document_misc;
 mod document_open;
 mod document_pages;
+mod document_form_spec;
 mod document_read;
 mod document_render;
 mod document_text;

@@ -396,6 +396,20 @@ export interface FormAssignment {
   value: string;
 }
 
+/** Summary of a form edit spec write (`editFormSpec`). */
+export interface FormEditReport {
+  fields: number;
+  added: number;
+  removed: number;
+  values: number;
+  names: string[];
+}
+
+export interface FormEditResult {
+  bytes: Uint8Array;
+  report: FormEditReport;
+}
+
 /**
  * Optional edits to one existing annotation (`edit_annotation`).
  *
@@ -1219,6 +1233,20 @@ export class TorcularDocument {
     flatten: boolean,
     incremental: boolean,
   ): Uint8Array;
+  /**
+   * Applies a JSON form edit spec (QuickJS mutation schema: `fields` array of
+   * `{name, add_field?, remove_field?, flags?, user_name?, submit_name?,
+   * line_width?, border_style?, annotation_flags?, max_len?, alignment?,
+   * default_value?, default_appearance?, text_font?, text_size?, text_color?,
+   * fill_color?, stroke_color?, border_color?, rich_value?, clear_rich_text?,
+   * items?, selected_indices?, export_values?, captions?, icons?,
+   * icon_artworks?, actions?, widgets?}` plus optional `values` map/array).
+   * `add_field.page` is zero-based.  Bakes appearances in the same
+   * transaction; `flatten` bakes fields into page content.  Requires an
+   * editing open; returns the saved bytes and counts.
+   */
+  // @requires edit
+  editFormSpec(spec: string, flatten?: boolean, incremental?: boolean): FormEditResult;
   /**
    * Serialises the current AcroForm field values as XFDF (the XML form of
    * an AcroForm value set).  Fields without a value are omitted; read-only
