@@ -974,6 +974,10 @@ export interface SignFieldOptions {
   name?: string;
   /** Visible widget rectangle `[left, bottom, right, top]` in PDF points. */
   rect?: [number, number, number, number];
+  /** PAdES B-T local timestamp authority PKCS#8 PEM key (requires `tsaCert`). */
+  tsaKey?: string;
+  /** PAdES B-T local timestamp authority PEM certificate (requires `tsaKey`). */
+  tsaCert?: string;
 }
 
 export class TorcularDocument {

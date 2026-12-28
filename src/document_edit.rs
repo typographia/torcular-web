@@ -1066,8 +1066,26 @@ impl TorcularDocument {
             name: text_option("name")?,
             cert_pem: Some(cert_pem.to_string()),
         };
-        self.with_editable_source(|source| {
-            sign_document(&source.bytes, &key, &options).map_err(|error| error.to_string())
+        let tsa_key = text_option("tsaKey")?;
+        let tsa_cert = text_option("tsaCert")?;
+        let timestamp_key = match (&tsa_key, &tsa_cert) {
+            (Some(key), Some(_)) => Some(
+                SigningKey::from_pkcs8_pem(key)
+                    .map_err(|error| js_error(format!("tsa key: {error}")))?,
+            ),
+            (None, None) => None,
+            _ => return Err(js_error("tsaKey and tsaCert must be supplied together")),
+        };
+        self.with_editable_source(|source| match (&timestamp_key, &tsa_cert) {
+            (Some(timestamp_key), Some(tsa_cert)) => sign_with_timestamp(
+                &source.bytes,
+                &key,
+                &options,
+                timestamp_key,
+                tsa_cert,
+            )
+            .map_err(|error| error.to_string()),
+            _ => sign_document(&source.bytes, &key, &options).map_err(|error| error.to_string()),
         })
         .map_err(js_error)
     }

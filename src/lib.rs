@@ -51,7 +51,9 @@ use torcular_write::metadata::InfoEdits;
 #[cfg(feature = "edit")]
 use torcular_write::redact::{RedactionPlan, RedactionRegion, RedactionReport};
 #[cfg(feature = "edit")]
-use torcular_write::sign::{sign as sign_document, SignOptions, SigningKey};
+use torcular_write::sign::{
+    sign as sign_document, sign_with_timestamp, SignOptions, SigningKey,
+};
 use web_time::{Duration, Instant};
 
 pub mod range_plan;
