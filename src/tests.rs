@@ -1724,6 +1724,61 @@ fn annotate_spec_creates_freetext_and_link_destinations() {
 
 #[cfg(feature = "edit")]
 #[test]
+fn edit_document_javascript_applies_actions_and_scripts() {
+    let bytes = pages_pdf(2);
+    let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let saved = editing
+        .edit_document_javascript_impl(
+            r#"{"actions":[{"trigger":"WillSave","script":"app.alert(1)"}],
+                "scripts":[{"name":"init","script":"app.alert(2)"}]}"#,
+            true,
+        )
+        .expect("document js");
+    assert!(saved.starts_with(&bytes));
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let actions = torcular_content::document_actions(&reloaded.document);
+    assert_eq!(
+        actions.events.get("WS").map(String::as_str),
+        Some("app.alert(1)")
+    );
+    let names = reloaded
+        .document
+        .catalog()
+        .unwrap()
+        .get_deref(b"Names", &reloaded.document)
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let js = names
+        .get_deref(b"JavaScript", &reloaded.document)
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let pairs = js.get(b"Names").unwrap().as_array().unwrap();
+    assert_eq!(pairs[0].as_str().unwrap(), b"init");
+
+    let removed = TorcularDocument::open_for_editing(&saved)
+        .unwrap()
+        .edit_document_javascript_impl(r#"{"scripts":[{"name":"init","remove":true}]}"#, false)
+        .expect("removes script");
+    let reloaded = TorcularDocument::open(&removed).unwrap();
+    let names = reloaded
+        .document
+        .catalog()
+        .unwrap()
+        .get_deref(b"Names", &reloaded.document)
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    assert!(names.get(b"JavaScript").is_err());
+    let read_only = TorcularDocument::open(&bytes).unwrap();
+    assert!(read_only
+        .edit_document_javascript_impl(r#"{"scripts":[{"name":"x","script":"1"}]}"#, false)
+        .is_err());
+}
+
+#[cfg(feature = "edit")]
+#[test]
 fn annotation_helpers_add_highlight_ink_and_free_text_in_display_space() {
     let bytes = sample_pdf();
     let editing = TorcularDocument::open_for_editing(&bytes).unwrap();

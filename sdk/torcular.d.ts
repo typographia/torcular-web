@@ -1274,6 +1274,16 @@ export class TorcularDocument {
   // @requires edit
   editFormSpec(spec: string, flatten?: boolean, incremental?: boolean): FormEditResult;
   /**
+   * Applies document-level JavaScript edits and returns the saved PDF bytes.
+   * Spec: `{ "actions": [{ "trigger": "WillSave" | "WillClose" | "DidSave" |
+   * "WillPrint" | "DidPrint", "script": string, "remove"?: boolean }],
+   * "scripts": [{ "name": string, "script": string, "remove"?: boolean }] }`.
+   * Actions write catalog `/AA`; scripts write `/Names /JavaScript`.  Requires
+   * an editing open.
+   */
+  // @requires edit
+  editDocumentJavaScript(spec: string, incremental?: boolean): Uint8Array;
+  /**
    * Serialises the current AcroForm field values as XFDF (the XML form of
    * an AcroForm value set).  Fields without a value are omitted; read-only
    * fields are kept.  Fields only: `<annots>` is intentionally not exported.

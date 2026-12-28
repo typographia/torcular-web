@@ -174,6 +174,7 @@ mod document_open;
 mod document_pages;
 mod document_box;
 mod document_form_spec;
+mod document_js_edit;
 mod document_read;
 mod document_render;
 mod document_text;
