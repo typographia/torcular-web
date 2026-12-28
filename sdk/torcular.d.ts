@@ -977,6 +977,49 @@ export class TorcularDocument {
    */
   // @requires edit
   movePage(from: number, to: number): Uint8Array;
+  /**
+   * Inserts a blank page before the 1-based `before` page (omit to append)
+   * with `width` x `height` points (default 612x792) and returns the edited
+   * PDF bytes.  This handle is unchanged.
+   */
+  // @requires edit
+  insertBlankPage(before?: number | null, width?: number | null, height?: number | null): Uint8Array;
+  /**
+   * Appends pages from `other` (all pages, or a contiguous 1-based `spec`
+   * such as `"1-2"`) and returns the edited PDF bytes.  This handle is unchanged.
+   */
+  // @requires edit
+  importPages(other: Uint8Array, spec?: string | null): Uint8Array;
+  /**
+   * Replaces `/PageLabels` with explicit per-page labels (an empty array
+   * removes the tree) and returns the edited PDF bytes.  This handle is unchanged.
+   */
+  // @requires edit
+  setPageLabels(labels: string[]): Uint8Array;
+  /**
+   * Sets a page's `/Tabs` order (`"R"`, `"C"`, `"S"`, or long names) and
+   * returns the edited PDF bytes.  This handle is unchanged.
+   */
+  // @requires edit
+  setPageTabOrder(page: number, order: string): Uint8Array;
+  /**
+   * Sets a page `/AA` JavaScript action (`trigger`: `"open"` or `"close"`).
+   * Pass `null`/empty `script` to remove; returns the edited PDF bytes.
+   */
+  // @requires edit
+  setPageAction(page: number, trigger: string, script: string | null): Uint8Array;
+  /**
+   * Sets or removes `/Trans`/`/Dur` over a contiguous 1-based `spec` range
+   * (omit for all pages).  `transition` null/`"none"` removes transitions;
+   * defaults are `duration` 3 and `transDuration` 1.  Returns edited bytes.
+   */
+  // @requires edit
+  setPageTransitions(
+    spec: string | null,
+    transition: string | null,
+    duration?: number | null,
+    transDuration?: number | null,
+  ): Uint8Array;
   /** Raster size `[width, height]` of a page (1-based) at `dpi`. */
   page_size(page: number, dpi: number): PixelSize;
   /**

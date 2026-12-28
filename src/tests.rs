@@ -130,6 +130,78 @@ fn page_operations_round_trip() {
     assert!(merged_contents[3].ends_with(b"(Page 1) Tj ET"));
 }
 
+#[cfg(feature = "edit")]
+#[test]
+fn page_insert_import_labels_and_properties_round_trip() {
+    let source = pages_pdf(3);
+    let document = TorcularDocument::open(&source).unwrap();
+
+    let inserted = document.insert_blank_page(Some(2), None, None).unwrap();
+    let contents = page_contents(&inserted);
+    assert_eq!(contents.len(), 4);
+    assert!(contents[0].ends_with(b"(Page 1) Tj ET"));
+    assert!(contents[1].is_empty());
+    assert!(contents[2].ends_with(b"(Page 2) Tj ET"));
+
+    let imported = document
+        .import_pages(&pages_pdf(1), Some("1".to_string()))
+        .unwrap();
+    let contents = page_contents(&imported);
+    assert_eq!(contents.len(), 4);
+    assert!(contents[3].ends_with(b"(Page 1) Tj ET"));
+
+    let labels = document
+        .set_page_labels_impl(&["Cover".into(), "a".into(), "b".into()])
+        .unwrap();
+    let parsed = LopdfDocument::load_mem(&labels).unwrap();
+    let page_labels = torcular_content::document_page_labels(&parsed);
+    assert_eq!(page_labels[0].label, "Cover");
+    assert_eq!(page_labels.len(), 3);
+
+    let tabbed = document.set_page_tab_order(2, "R").unwrap();
+    let parsed = LopdfDocument::load_mem(&tabbed).unwrap();
+    let page_two = parsed.get_pages()[&2];
+    assert_eq!(
+        parsed.get_dictionary(page_two).unwrap().get(b"Tabs").unwrap().as_name().unwrap(),
+        b"R"
+    );
+
+    let acted = document
+        .set_page_action(1, "open", Some("app.alert(1)".into()))
+        .unwrap();
+    let parsed = LopdfDocument::load_mem(&acted).unwrap();
+    let page_one = parsed.get_pages()[&1];
+    let page = parsed.get_dictionary(page_one).unwrap().clone();
+    let aa = page.get_deref(b"AA", &parsed).unwrap().as_dict().unwrap().clone();
+    let open = aa.get_deref(b"O", &parsed).unwrap().as_dict().unwrap();
+    assert_eq!(open.get(b"S").unwrap().as_name().unwrap(), b"JavaScript");
+    let cleared = document.set_page_action(1, "open", None).unwrap();
+    let parsed = LopdfDocument::load_mem(&cleared).unwrap();
+    let page_one = parsed.get_pages()[&1];
+    assert!(parsed
+        .get_dictionary(page_one)
+        .unwrap()
+        .get(b"AA")
+        .is_err());
+
+    let transitioned = document
+        .set_page_transitions(None, Some("Dissolve".into()), Some(4.0), Some(0.5))
+        .unwrap();
+    let parsed = LopdfDocument::load_mem(&transitioned).unwrap();
+    let page_one = parsed.get_pages()[&1];
+    let page = parsed.get_dictionary(page_one).unwrap().clone();
+    assert!(page.get(b"Trans").is_ok());
+    assert_eq!(page.get(b"Dur").unwrap().as_float().unwrap(), 4.0);
+    let removed = document
+        .set_page_transitions(None, Some("none".into()), None, None)
+        .unwrap();
+    let parsed = LopdfDocument::load_mem(&removed).unwrap();
+    let page_one = parsed.get_pages()[&1];
+    let page = parsed.get_dictionary(page_one).unwrap().clone();
+    assert!(page.get(b"Trans").is_err());
+    assert!(page.get(b"Dur").is_err());
+}
+
 /// One page showing two Helvetica runs on one baseline.
 fn text_pdf_runs(first: &str, gap: f64, second: &str) -> Vec<u8> {
     let mut document = LopdfDocument::new();

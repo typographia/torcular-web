@@ -82,6 +82,183 @@ impl TorcularDocument {
         save_document_bytes(document).map_err(js_error)
     }
 
+    /// Inserts a blank page before the 1-based `before` page (omitted
+    /// appends) and returns the edited PDF bytes.  The handle is unchanged.
+    #[wasm_bindgen(js_name = insertBlankPage)]
+    #[cfg(feature = "edit")]
+    pub fn insert_blank_page(
+        &self,
+        before: Option<u32>,
+        width: Option<f64>,
+        height: Option<f64>,
+    ) -> Result<Vec<u8>, JsValue> {
+        let before = match before {
+            Some(page) if page >= 1 => page as i32 - 1,
+            Some(_) => return Err(js_error("before must be a 1-based page number")),
+            None => -1,
+        };
+        let width = width.unwrap_or(612.0);
+        let height = height.unwrap_or(792.0);
+        if !width.is_finite() || width <= 0.0 || !height.is_finite() || height <= 0.0 {
+            return Err(js_error("page width and height must be positive"));
+        }
+        let mut document = self.structural_document().map_err(js_error)?;
+        torcular_write::pages::insert_blank_page(&mut document, before, width, height)
+            .map_err(|error| js_error(error.to_string()))?;
+        save_document_bytes(document).map_err(js_error)
+    }
+
+    /// Appends pages from `other` (all pages, or the 1-based `spec` range)
+    /// and returns the edited PDF bytes.  The handle is unchanged.
+    #[wasm_bindgen(js_name = importPages)]
+    #[cfg(feature = "edit")]
+    pub fn import_pages(
+        &self,
+        other: &[u8],
+        spec: Option<String>,
+    ) -> Result<Vec<u8>, JsValue> {
+        let selection = match spec {
+            Some(spec) => {
+                let pages = parse_page_spec(&spec).map_err(js_error)?;
+                if pages.is_empty() {
+                    return Err(js_error("page spec is empty"));
+                }
+                if !pages
+                    .iter()
+                    .enumerate()
+                    .all(|(position, page)| *page == pages[0] + position as u32)
+                {
+                    return Err(js_error("importPages needs a contiguous page range"));
+                }
+                torcular_write::pages::PageSelection::Indices(pages)
+            }
+            None => torcular_write::pages::PageSelection::All,
+        };
+        let other_file = PdfFile::from_bytes(other.to_vec());
+        let other = other_file.document().map_err(js_error)?;
+        let mut document = self.structural_document().map_err(js_error)?;
+        torcular_write::pages::import_pages(&mut document, &other, selection)
+            .map_err(|error| js_error(error.to_string()))?;
+        save_document_bytes(document).map_err(js_error)
+    }
+
+    #[cfg(feature = "edit")]
+    pub(crate) fn set_page_labels_impl(&self, values: &[String]) -> Result<Vec<u8>, String> {
+        let mut document = self.structural_document()?;
+        torcular_write::pages::set_page_labels(&mut document, values)
+            .map_err(|error| error.to_string())?;
+        save_document_bytes(document)
+    }
+
+    /// Replaces `/PageLabels` with explicit labels (one per page; an empty
+    /// array removes the tree) and returns the edited PDF bytes.
+    #[wasm_bindgen(js_name = setPageLabels)]
+    #[cfg(feature = "edit")]
+    pub fn set_page_labels(&self, labels: js_sys::Array) -> Result<Vec<u8>, JsValue> {
+        let mut values = Vec::with_capacity(labels.length() as usize);
+        for value in labels.iter() {
+            let Some(label) = value.as_string() else {
+                return Err(js_error("page labels must be strings"));
+            };
+            values.push(label);
+        }
+        self.set_page_labels_impl(&values).map_err(js_error)
+    }
+
+    /// Sets a page's `/Tabs` order (`R`, `C`, `S` or long names).
+    #[wasm_bindgen(js_name = setPageTabOrder)]
+    #[cfg(feature = "edit")]
+    pub fn set_page_tab_order(&self, page: u32, order: &str) -> Result<Vec<u8>, JsValue> {
+        let mut document = self.structural_document().map_err(js_error)?;
+        torcular_write::pages::set_page_tab_order(&mut document, page, order)
+            .map_err(|error| js_error(error.to_string()))?;
+        save_document_bytes(document).map_err(js_error)
+    }
+
+    /// Sets a page `/AA` JavaScript action (`open`/`close`); pass `None` for
+    /// `script` to remove the action.
+    #[wasm_bindgen(js_name = setPageAction)]
+    #[cfg(feature = "edit")]
+    pub fn set_page_action(
+        &self,
+        page: u32,
+        trigger: &str,
+        script: Option<String>,
+    ) -> Result<Vec<u8>, JsValue> {
+        let index = page
+            .checked_sub(1)
+            .ok_or_else(|| js_error("page must be 1-based"))?;
+        let remove = script.as_deref().map(str::is_empty).unwrap_or(true);
+        let script = script.unwrap_or_default();
+        let mut document = self.structural_document().map_err(js_error)?;
+        torcular_write::pages::set_page_action(&mut document, index, trigger, &script, remove)
+            .map_err(|error| js_error(error.to_string()))?;
+        save_document_bytes(document).map_err(js_error)
+    }
+
+    /// Sets or removes `/Trans`/`/Dur` over a contiguous 1-based page range
+    /// (omitted spec = all pages).
+    #[wasm_bindgen(js_name = setPageTransitions)]
+    #[cfg(feature = "edit")]
+    pub fn set_page_transitions(
+        &self,
+        spec: Option<String>,
+        transition: Option<String>,
+        duration: Option<f64>,
+        trans_duration: Option<f64>,
+    ) -> Result<Vec<u8>, JsValue> {
+        let document = self.structural_document().map_err(js_error)?;
+        let (start, end) = match spec {
+            Some(spec) => {
+                let pages = parse_page_spec(&spec).map_err(js_error)?;
+                if pages.is_empty() {
+                    return Err(js_error("page spec is empty"));
+                }
+                if !pages
+                    .iter()
+                    .enumerate()
+                    .all(|(position, page)| *page == pages[0] + position as u32)
+                {
+                    return Err(js_error(
+                        "setPageTransitions needs a contiguous page range",
+                    ));
+                }
+                (pages[0] - 1, pages[pages.len() - 1] - 1)
+            }
+            None => (
+                0,
+                document
+                    .get_pages()
+                    .len()
+                    .saturating_sub(1) as u32,
+            ),
+        };
+        let transition = transition.unwrap_or_else(|| "none".to_string());
+        let remove = matches!(transition.as_str(), "none" | "Replace");
+        let duration = duration.unwrap_or(3.0);
+        let trans_duration = trans_duration.unwrap_or(1.0);
+        if !duration.is_finite()
+            || !trans_duration.is_finite()
+            || trans_duration < 0.0
+        {
+            return Err(js_error(
+                "duration must be finite and transDuration non-negative",
+            ));
+        }
+        let mut document = document;
+        torcular_write::pages::set_page_transitions(
+            &mut document,
+            start,
+            end,
+            remove,
+            if remove { -1.0 } else { duration },
+            &transition,
+            trans_duration,
+        )
+        .map_err(|error| js_error(error.to_string()))?;
+        save_document_bytes(document).map_err(js_error)
+    }
+
     pub(crate) fn from_document(
         document: Document,
         source: Option<PdfFile>,
