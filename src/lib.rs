@@ -173,6 +173,8 @@ mod document_edit;
 mod document_misc;
 mod document_open;
 mod document_pages;
+mod document_protect;
+mod document_sanitize;
 mod document_box;
 mod document_form_spec;
 mod document_js_edit;

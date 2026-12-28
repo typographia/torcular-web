@@ -543,6 +543,12 @@ export interface OptimizeOptions {
   linearize?: boolean;
   /** Return the original bytes when the rewrite would be larger (default true). */
   keepOriginalIfLarger?: boolean;
+  /** Re-encode eligible embedded images as JPEG when strictly smaller (default false). */
+  compressImages?: boolean;
+  /** JPEG quality 25..=95 for `compressImages` (default 75). */
+  imageQuality?: number;
+  /** Longest-side pixel cap for recompressed images (optional). */
+  maxImageDimension?: number;
 }
 
 export interface OptimizeReport {
@@ -555,6 +561,71 @@ export interface OptimizeReport {
   linearizedInput: boolean;
   objectStreams: boolean;
   linearizedOutput: boolean;
+  /** Image streams re-encoded as smaller JPEGs. */
+  imagesRecompressed: number;
+}
+
+/** Advisory viewer permissions for `protect()`; all default true. */
+export interface ProtectPermissions {
+  allowPrinting?: boolean;
+  allowHighQualityPrinting?: boolean;
+  allowCopying?: boolean;
+  allowModifying?: boolean;
+  allowAnnotations?: boolean;
+  allowFormFilling?: boolean;
+  allowDocumentAssembly?: boolean;
+}
+
+/** Options for `protect()` (PDF 2.0 Standard AES-256). */
+export interface ProtectOptions {
+  /** User password; empty is allowed only with an owner password. */
+  userPassword?: string;
+  /** Owner password; defaults to `userPassword`. */
+  ownerPassword?: string;
+  /** Encrypt the metadata stream too (default true). */
+  encryptMetadata?: boolean;
+  permissions?: ProtectPermissions;
+}
+
+export interface ProtectReport {
+  inputBytes: number;
+  outputBytes: number;
+  version: number;
+  revision: number;
+  keyBits: number;
+  algorithm: string;
+  encryptMetadata: boolean;
+  permissions: Required<ProtectPermissions>;
+}
+
+export interface ProtectResult {
+  bytes: Uint8Array;
+  report: ProtectReport;
+}
+
+/** What `sanitize()` removes; defaults: metadata/embeddedFiles/xfa/javascript true, annotations false. */
+export interface SanitizeOptions {
+  metadata?: boolean;
+  embeddedFiles?: boolean;
+  xfa?: boolean;
+  javascript?: boolean;
+  annotations?: boolean;
+}
+
+export interface SanitizeReport {
+  inputBytes: number;
+  outputBytes: number;
+  removedMetadata: number;
+  removedEmbeddedFiles: number;
+  removedXfa: number;
+  removedJavascript: number;
+  removedAnnotations: number;
+  removedObjects: number;
+}
+
+export interface SanitizeResult {
+  bytes: Uint8Array;
+  report: SanitizeReport;
 }
 
 export interface OptimizeResult {
@@ -1479,6 +1550,21 @@ export class TorcularDocument {
    */
   // @requires edit
   optimize(options?: OptimizeOptions): OptimizeResult;
+  /**
+   * Encrypts the document with the PDF 2.0 Standard handler (AES-256) and
+   * returns `{ bytes, report }`.  Passwords and permissions come from the
+   * caller; the wasm handle never opens dialogs or reads credential stores.
+   * Requires `open_for_editing`/`open_for_editing_with_password`.
+   */
+  // @requires edit
+  protect(options: ProtectOptions): ProtectResult;
+  /**
+   * Removes metadata and optional hidden data (embedded files, XFA,
+   * JavaScript, annotations) and returns `{ bytes, report }`.
+   * Requires `open_for_editing`/`open_for_editing_with_password`.
+   */
+  // @requires edit
+  sanitize(options?: SanitizeOptions): SanitizeResult;
   /** Returns the current edited document bytes without a new mutation. */
   current_bytes(): Uint8Array;
   /**

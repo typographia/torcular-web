@@ -75,6 +75,39 @@ fn parse_optimize_options(
     if let Some(value) = read("keepOriginalIfLarger")? {
         options.keep_original_if_larger = value;
     }
+    if let Some(value) = read("compressImages")? {
+        options.compress_images = value;
+    }
+    let number = |key: &str| -> Result<Option<f64>, JsValue> {
+        match js_optional_property(object, key) {
+            None => Ok(None),
+            Some(value) => {
+                let number = value
+                    .as_f64()
+                    .ok_or_else(|| js_error(format!("optimize option {key} must be a number")))?;
+                if !number.is_finite() {
+                    return Err(js_error(format!("optimize option {key} must be finite")));
+                }
+                Ok(Some(number))
+            }
+        }
+    };
+    if let Some(value) = number("imageQuality")? {
+        if value.fract() != 0.0 || !(25.0..=95.0).contains(&value) {
+            return Err(js_error(
+                "optimize option imageQuality must be an integer in 25..=95",
+            ));
+        }
+        options.image_quality = value as u8;
+    }
+    if let Some(value) = number("maxImageDimension")? {
+        if value.fract() != 0.0 || value < 1.0 || value > f64::from(u32::MAX) {
+            return Err(js_error(
+                "optimize option maxImageDimension must be a positive integer",
+            ));
+        }
+        options.max_image_dimension = Some(value as u32);
+    }
     Ok(options)
 }
 
@@ -1834,8 +1867,10 @@ impl TorcularDocument {
     /// Rewrites and compacts the document.  Returns `{ bytes, report }`; the
     /// source handle is unchanged.  Options: `garbageCollect`,
     /// `deduplicateStreams`, `compressStreams`, `objectStreams`,
-    /// `keepOriginalIfLarger` (all default true), `linearize` (default false).  Requires an editing open
-    /// (`open_for_editing*`) so the full source is available.
+    /// `keepOriginalIfLarger` (all default true), `linearize` (default false),
+    /// `compressImages` (default false), `imageQuality` (25..=95, default 75)
+    /// and `maxImageDimension` (optional longest-side cap).  Requires an
+    /// editing open (`open_for_editing*`) so the full source is available.
     #[cfg(feature = "edit")]
     #[wasm_bindgen(js_name = optimize)]
     pub fn optimize(&self, options: Option<js_sys::Object>) -> Result<js_sys::Object, JsValue> {

@@ -901,6 +901,55 @@ fn preflight_and_optimize_round_trip_through_the_handle() {
 
 #[cfg(feature = "edit")]
 #[test]
+fn protect_round_trips_through_the_handle() {
+    let bytes = sample_pdf();
+    let document = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let options = torcular_write::protect::ProtectOptions {
+        user_password: "reader".to_string(),
+        owner_password: Some("owner".to_string()),
+        permissions: torcular_write::protect::ProtectPermissions {
+            allow_copying: false,
+            allow_printing: true,
+            allow_high_quality_printing: false,
+            ..torcular_write::protect::ProtectPermissions::default()
+        },
+        encrypt_metadata: true,
+    };
+    let (protected, report) = document.protect_impl(&options).expect("protect");
+    assert_eq!(report.version, 5);
+    assert_eq!(report.revision, 6);
+    assert_eq!(report.algorithm, "AES-256");
+    assert_eq!(report.output_bytes, protected.len());
+    assert!(PdfFile::from_bytes(protected.clone())
+        .document_with_password(None)
+        .is_err());
+    let unlocked = TorcularDocument::open_with_password(&protected, "reader").unwrap();
+    assert_eq!(unlocked.document.get_pages().len(), 1);
+    assert!(unlocked.document.was_encrypted());
+    let read_only = TorcularDocument::open(&bytes).unwrap();
+    assert!(read_only.protect_impl(&options).is_err());
+    let protected_editing =
+        TorcularDocument::open_for_editing_with_password(&protected, "reader").unwrap();
+    assert!(protected_editing.protect_impl(&options).is_err());
+}
+
+#[cfg(feature = "edit")]
+#[test]
+fn sanitize_round_trips_through_the_handle() {
+    let bytes = sample_pdf();
+    let document = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let options = torcular_write::sanitize::SanitizeOptions::default();
+    let (cleaned, report) = document.sanitize_impl(&options).expect("sanitize");
+    assert_eq!(report.output_bytes, cleaned.len());
+    assert_eq!(report.removed_annotations, 0);
+    let reloaded = TorcularDocument::open(&cleaned).unwrap();
+    assert_eq!(reloaded.document.get_pages().len(), 1);
+    let read_only = TorcularDocument::open(&bytes).unwrap();
+    assert!(read_only.sanitize_impl(&options).is_err());
+}
+
+#[cfg(feature = "edit")]
+#[test]
 fn export_xfdf_lists_both_fields_and_current_values() {
     let bytes = two_field_form_pdf();
     let document = TorcularDocument::open(&bytes).unwrap();
