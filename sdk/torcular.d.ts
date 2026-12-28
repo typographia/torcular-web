@@ -1266,7 +1266,11 @@ export class TorcularDocument {
   /**
    * Applies an annotation spec (creations, edits, deletes) and returns the
    * saved bytes.  Schema: `torcular_write::annot_spec` (`annotations`,
-   * `edits` with an `id` pair, `deletes`).
+   * `edits` with an `id` pair, `deletes`).  Creations include markup/shapes/
+   * ink/caret/stamp/`freetext` and `link` (`uri` or 1-based `destPage`);
+   * FreeText edits accept `fontSize`/`background`/`borderColor`/`align` and
+   * rebuild `/AP /N`, and other style/geometry edits regenerate supported
+   * appearances automatically.
    */
   // @requires edit
   annotate_spec(spec: string, incremental?: boolean): Uint8Array;

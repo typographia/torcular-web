@@ -1641,6 +1641,39 @@ fn user_rect_round_trips_display_rect_for_all_rotations() {
 
 #[cfg(feature = "edit")]
 #[test]
+fn annotate_spec_creates_freetext_and_link_destinations() {
+    let bytes = pages_pdf(2);
+    let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let saved = editing
+        .annotate_spec(
+            r#"{"annotations":[
+                {"type":"freetext","page":1,"rect":[72,600,272,650],"text":"Note",
+                 "fontSize":14,"background":[1,1,0],"align":1},
+                {"type":"link","page":1,"rect":[72,500,172,520],"uri":"https://example.org"},
+                {"type":"link","page":1,"rect":[72,450,172,470],"destPage":2}
+            ]}"#,
+            true,
+        )
+        .expect("annotations");
+    assert!(saved.starts_with(&bytes));
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let annotations = torcular_content::document_annotations(&reloaded.document);
+    let free = annotations
+        .iter()
+        .find(|annotation| annotation.subtype == "FreeText")
+        .expect("freetext");
+    assert_eq!(free.contents.as_deref(), Some("Note"));
+    let links = torcular_content::document_links(&reloaded.document);
+    assert!(links
+        .iter()
+        .any(|link| link.target == torcular_content::LinkTarget::Page(2)));
+    assert!(links
+        .iter()
+        .any(|link| link.target == torcular_content::LinkTarget::Uri("https://example.org".into())));
+}
+
+#[cfg(feature = "edit")]
+#[test]
 fn annotation_helpers_add_highlight_ink_and_free_text_in_display_space() {
     let bytes = sample_pdf();
     let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
