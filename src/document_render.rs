@@ -265,7 +265,9 @@ impl TorcularDocument {
         }
         let deadline = Instant::now() + Duration::from_secs_f64(max_ms / 1000.0);
         with_render_deadline(Some(deadline), || {
-            self.render_region_impl(page, dpi, x, y, width, height)
+            torcular_content::with_content_deadline(Some(deadline), || {
+                self.render_region_impl(page, dpi, x, y, width, height)
+            })
         })
         .map_err(js_error)
     }
@@ -291,7 +293,9 @@ impl TorcularDocument {
         }
         let deadline = Instant::now() + Duration::from_secs_f64(max_ms / 1000.0);
         with_render_deadline(Some(deadline), || {
-            self.render_tile_impl(page, dpi, tx, ty, tile)
+            torcular_content::with_content_deadline(Some(deadline), || {
+                self.render_tile_impl(page, dpi, tx, ty, tile)
+            })
         })
         .map_err(js_error)
     }
@@ -323,10 +327,12 @@ impl TorcularDocument {
         }
         let deadline = Instant::now() + Duration::from_secs_f64(max_ms / 1000.0);
         with_render_deadline(Some(deadline), || {
-            with_cancel_probe(
-                move || js_sys::Atomics::load(&cancel, 0).is_ok_and(|value| value != 0),
-                || self.render_region_impl(page, dpi, x, y, width, height),
-            )
+            torcular_content::with_content_deadline(Some(deadline), || {
+                with_cancel_probe(
+                    move || js_sys::Atomics::load(&cancel, 0).is_ok_and(|value| value != 0),
+                    || self.render_region_impl(page, dpi, x, y, width, height),
+                )
+            })
         })
         .map_err(js_error)
     }
@@ -352,10 +358,12 @@ impl TorcularDocument {
         }
         let deadline = Instant::now() + Duration::from_secs_f64(max_ms / 1000.0);
         with_render_deadline(Some(deadline), || {
-            with_cancel_probe(
-                move || js_sys::Atomics::load(&cancel, 0).is_ok_and(|value| value != 0),
-                || self.render_tile_impl(page, dpi, tx, ty, tile),
-            )
+            torcular_content::with_content_deadline(Some(deadline), || {
+                with_cancel_probe(
+                    move || js_sys::Atomics::load(&cancel, 0).is_ok_and(|value| value != 0),
+                    || self.render_tile_impl(page, dpi, tx, ty, tile),
+                )
+            })
         })
         .map_err(js_error)
     }
