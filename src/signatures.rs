@@ -40,9 +40,43 @@ pub(crate) fn verify_signatures_with_policy(
     let file = PdfFile::from_bytes(bytes.to_vec());
     let document = file.document().map_err(js_error)?;
     let signatures = torcular_content::document_signatures(&document);
+    let archive_chain = torcular_content::archive_timestamp_chain(&document, bytes, trust);
+    let dss = torcular_content::dss::document_dss(&document);
+    let dss_present = !dss.is_empty();
+    let archive_valid = !archive_chain.timestamps.is_empty() && archive_chain.valid;
     let array = js_sys::Array::new();
     for signature in signatures {
         let verification = signature.verify_with_trust(bytes, trust);
+        let signature_end = if signature.byte_range.len() >= 4 {
+            let offset = signature.byte_range[signature.byte_range.len() - 2];
+            let length = signature.byte_range[signature.byte_range.len() - 1];
+            u64::try_from(offset.saturating_add(length)).unwrap_or(0)
+        } else {
+            0
+        };
+        let archive_covers = signature_end > 0
+            && archive_chain
+                .timestamps
+                .iter()
+                .any(|entry| entry.verified && entry.coverage_end >= signature_end);
+        let timestamped = signature.sub_filter.as_deref() == Some("ETSI.RFC3161")
+            || verification.signature_timestamp_verified == Some(true);
+        let level = if !verification.verified {
+            "invalid"
+        } else if timestamped && archive_valid && archive_covers {
+            "B-LTA"
+        } else if timestamped && dss_present {
+            "B-LT"
+        } else if timestamped {
+            "B-T"
+        } else {
+            "B-B"
+        };
+        let ready = verification.verified
+            && verification.certificate_trusted
+            && matches!(level, "B-LTA" | "B-LT")
+            && dss_present
+            && (level != "B-LTA" || (archive_valid && archive_covers));
         let object = js_sys::Object::new();
         let range = js_sys::Array::new();
         for value in &signature.byte_range {
@@ -126,6 +160,27 @@ pub(crate) fn verify_signatures_with_policy(
             &object,
             "signatureTimestampSignerSha256",
             verification.signature_timestamp_signer_sha256.as_deref(),
+        );
+        set_property(
+            &object,
+            "timestampTime",
+            &match verification.timestamp_time {
+                Some(time) => JsValue::from_f64(time as f64),
+                None => JsValue::NULL,
+            },
+        );
+        set_property(&object, "ltvLevel", &JsValue::from_str(level));
+        set_property(&object, "ltvReady", &JsValue::from_bool(ready));
+        set_property(&object, "dssPresent", &JsValue::from_bool(dss_present));
+        set_property(
+            &object,
+            "archiveChainValid",
+            &JsValue::from_bool(archive_valid),
+        );
+        set_property(
+            &object,
+            "archiveCoversSignature",
+            &JsValue::from_bool(archive_covers),
         );
         array.push(&object);
     }

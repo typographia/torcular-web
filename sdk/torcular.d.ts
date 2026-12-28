@@ -167,6 +167,14 @@ export interface SignatureInfo {
   signatureTimestampVerified?: boolean | null;
   signatureTimestampError?: string;
   signatureTimestampSignerSha256?: string;
+  /** Unix seconds from a document timestamp TSTInfo; null otherwise. */
+  timestampTime?: number | null;
+  /** PAdES level derived from timestamp, DSS, and archive-timestamp coverage. */
+  ltvLevel: 'B-B' | 'B-T' | 'B-LT' | 'B-LTA' | 'invalid';
+  ltvReady: boolean;
+  dssPresent: boolean;
+  archiveChainValid: boolean;
+  archiveCoversSignature: boolean;
 }
 
 /** One XFA packet (`template`, `datasets`, `config`, 鈥?; `bytes` is XML length. */
