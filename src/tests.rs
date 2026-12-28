@@ -603,6 +603,49 @@ fn form_values_round_trip_through_save() {
 
 #[cfg(feature = "edit")]
 #[test]
+fn outline_edit_round_trip_through_the_handle() {
+    let bytes = pages_pdf(2);
+    let document = TorcularDocument::open_for_editing(&bytes).unwrap();
+    assert!(document.outline_entries_impl().unwrap().is_empty());
+    let (saved, report) = document
+        .edit_outline_impl(
+            &[
+                torcular_write::outline::OutlineEdit::Add {
+                    parent: None,
+                    index: None,
+                    title: "Chapter".into(),
+                    page: Some(2),
+                    uri: None,
+                    style: Some(1),
+                    color: Some([0.0, 0.5, 1.0]),
+                    open: true,
+                },
+                torcular_write::outline::OutlineEdit::Add {
+                    parent: None,
+                    index: None,
+                    title: "Docs".into(),
+                    page: None,
+                    uri: Some("https://example.org".into()),
+                    style: None,
+                    color: None,
+                    open: true,
+                },
+            ],
+            true,
+        )
+        .expect("outline edit");
+    assert_eq!(report.added, 2);
+    assert!(saved.starts_with(&bytes));
+    let reopened = TorcularDocument::open(&saved).unwrap();
+    let entries = reopened.outline_entries_impl().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].title, "Chapter");
+    assert_eq!(entries[0].page, Some(2));
+    assert_eq!(entries[1].uri.as_deref(), Some("https://example.org"));
+}
+
+#[cfg(feature = "edit")]
+#[test]
 fn preflight_and_optimize_round_trip_through_the_handle() {
     let bytes = pages_pdf(2);
     let reading = TorcularDocument::open(&bytes).unwrap();

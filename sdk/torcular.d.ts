@@ -235,6 +235,59 @@ export interface OutlineNode {
   children: OutlineNode[];
 }
 
+/** Editable outline entry with its indirect object id. */
+export interface OutlineEntry {
+  id: [number, number];
+  title: string;
+  page: number | null;
+  open: boolean;
+  style: number | null;
+  color: [number, number, number] | null;
+  action: string | null;
+  uri: string | null;
+  children: OutlineEntry[];
+}
+
+export type OutlineEdit =
+  | {
+      op: 'add';
+      parent?: [number, number] | null;
+      index?: number;
+      title: string;
+      page?: number;
+      uri?: string;
+      style?: number;
+      color?: [number, number, number];
+      open?: boolean;
+    }
+  | {
+      op: 'update';
+      id: [number, number];
+      title?: string;
+      page?: number;
+      uri?: string;
+      clearDestination?: boolean;
+      style?: number;
+      color?: [number, number, number];
+      open?: boolean;
+    }
+  | { op: 'remove'; id: [number, number] }
+  | { op: 'move'; id: [number, number]; parent?: [number, number] | null; index?: number };
+
+export interface OutlineEditReport {
+  added: number;
+  updated: number;
+  removed: number;
+  moved: number;
+  total: number;
+  addedIds: [number, number][];
+}
+
+export interface OutlineEditResult {
+  bytes: Uint8Array;
+  report: OutlineEditReport;
+}
+
 /** Page label entry from `/PageLabels`. */
 export interface PageLabel {
   /** 1-based page. */
@@ -1046,6 +1099,12 @@ export class TorcularDocument {
   links(page?: number | null): LinkInfo[];
   /** Nested outline (bookmark) tree. */
   outline(): OutlineNode[];
+  /** Outline tree with object ids for editing. */
+  // @requires edit
+  outlineEntries(): OutlineEntry[];
+  /** Applies a JSON array of outline edits; requires an editing open. */
+  // @requires edit
+  editOutline(spec: string, incremental?: boolean): OutlineEditResult;
   /** Whether the catalog carries an explicit `/PageLabels` tree. */
   hasPageLabels(): boolean;
   /** Page labels (`/PageLabels`) with 1-based pages. */

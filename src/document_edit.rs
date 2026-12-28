@@ -1797,6 +1797,66 @@ impl TorcularDocument {
         Ok(object)
     }
 
+    #[cfg(feature = "edit")]
+    pub(crate) fn outline_entries_impl(
+        &self,
+    ) -> Result<Vec<torcular_write::outline::OutlineEntry>, String> {
+        torcular_write::outline::outline_entries(&self.document).map_err(|error| error.to_string())
+    }
+
+    #[cfg(feature = "edit")]
+    pub(crate) fn edit_outline_impl(
+        &self,
+        edits: &[torcular_write::outline::OutlineEdit],
+        incremental: bool,
+    ) -> Result<(Vec<u8>, torcular_write::outline::OutlineEditReport), String> {
+        self.with_editable_source(|source| {
+            let mut report = None;
+            let bytes = torcular_write::annotation::write_with_edit(
+                source,
+                incremental,
+                |document| {
+                    let result = torcular_write::outline::apply_outline_edits(document, edits)
+                        .map_err(|error| error.to_string())?;
+                    report = Some(result);
+                    Ok(())
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            Ok((bytes, report.unwrap_or_default()))
+        })
+    }
+
+    /// Outline tree with editable object ids (`[object, generation]`).
+    #[cfg(feature = "edit")]
+    #[wasm_bindgen(js_name = outlineEntries)]
+    pub fn outline_entries(&self) -> Result<JsValue, JsValue> {
+        let entries = self.outline_entries_impl().map_err(js_error)?;
+        let text = serde_json::to_string(&entries).map_err(js_error)?;
+        json_parse_text(&text)
+    }
+
+    /// Applies a JSON array of outline edits (`add`/`update`/`remove`/`move`)
+    /// and returns `{ bytes, report }`.  Requires an editing open.
+    #[cfg(feature = "edit")]
+    #[wasm_bindgen(js_name = editOutline)]
+    pub fn edit_outline(&self, spec: &str, incremental: bool) -> Result<js_sys::Object, JsValue> {
+        let edits: Vec<torcular_write::outline::OutlineEdit> =
+            serde_json::from_str(spec).map_err(js_error)?;
+        let (bytes, report) = self
+            .edit_outline_impl(&edits, incremental)
+            .map_err(js_error)?;
+        let object = js_sys::Object::new();
+        set_property(
+            &object,
+            "bytes",
+            &js_sys::Uint8Array::from(bytes.as_slice()).into(),
+        );
+        let report_text = serde_json::to_string(&report).map_err(js_error)?;
+        set_property(&object, "report", &json_parse_text(&report_text)?);
+        Ok(object)
+    }
+
     pub(crate) fn current_bytes_impl(&self) -> Result<Vec<u8>, String> {
         self.with_editable_source(|source| Ok(source.bytes.clone()))
     }
