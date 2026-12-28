@@ -521,6 +521,7 @@ export interface EditReport {
   annotationsRemoved: number;
   thumbnailsRemoved: number;
   vectorPathsRemoved: number;
+  vectorPathsClipped: number;
   objectsRemoved: number;
   savedIncrementally: boolean;
 }
