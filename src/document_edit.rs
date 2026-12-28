@@ -1857,6 +1857,115 @@ impl TorcularDocument {
         Ok(object)
     }
 
+    #[cfg(feature = "edit")]
+    pub(crate) fn edit_attachments_impl(
+        &self,
+        remove: &[String],
+        add: &[torcular_write::attachments::Attachment],
+        incremental: bool,
+    ) -> Result<(Vec<u8>, torcular_write::attachments::AttachmentEditReport), String> {
+        self.with_editable_source(|source| {
+            let mut report = None;
+            let bytes = torcular_write::annotation::write_with_edit(
+                source,
+                incremental,
+                |document| {
+                    let result = torcular_write::attachments::apply_attachment_edits(
+                        document, remove, add,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    report = Some(result);
+                    Ok(())
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            Ok((bytes, report.unwrap_or_default()))
+        })
+    }
+
+    /// Adds or replaces an embedded file (`/Names /EmbeddedFiles`) and returns
+    /// `{ bytes, report }`.  `data` accepts `Uint8Array` or `ArrayBuffer`;
+    /// `options` may carry `description`, `mimeType`, `created`, `modified`
+    /// and `afRelationship`.  Requires an editing open.
+    #[cfg(feature = "edit")]
+    #[wasm_bindgen(js_name = addAttachment)]
+    pub fn add_attachment(
+        &self,
+        name: &str,
+        data: JsValue,
+        options: Option<js_sys::Object>,
+        incremental: bool,
+    ) -> Result<js_sys::Object, JsValue> {
+        if name.trim().is_empty() {
+            return Err(js_error("attachment name must not be empty"));
+        }
+        let bytes = if data.is_instance_of::<js_sys::Uint8Array>()
+            || data.is_instance_of::<js_sys::ArrayBuffer>()
+        {
+            js_sys::Uint8Array::new(&data).to_vec()
+        } else {
+            return Err(js_error(
+                "attachment data must be a Uint8Array or ArrayBuffer",
+            ));
+        };
+        let text_option = |key: &str| -> Result<Option<String>, JsValue> {
+            match options
+                .as_ref()
+                .and_then(|object| js_optional_property(object, key))
+            {
+                None => Ok(None),
+                Some(value) => value
+                    .as_string()
+                    .map(Some)
+                    .ok_or_else(|| js_error(format!("{key} must be a string"))),
+            }
+        };
+        let attachment = torcular_write::attachments::Attachment {
+            name: name.to_string(),
+            description: text_option("description")?,
+            mime_type: text_option("mimeType")?,
+            created: text_option("created")?,
+            modified: text_option("modified")?,
+            af_relationship: text_option("afRelationship")?,
+            data: bytes,
+        };
+        let (bytes, report) = self
+            .edit_attachments_impl(&[], std::slice::from_ref(&attachment), incremental)
+            .map_err(js_error)?;
+        let object = js_sys::Object::new();
+        set_property(
+            &object,
+            "bytes",
+            &js_sys::Uint8Array::from(bytes.as_slice()).into(),
+        );
+        let report_text = serde_json::to_string(&report).map_err(js_error)?;
+        set_property(&object, "report", &json_parse_text(&report_text)?);
+        Ok(object)
+    }
+
+    /// Removes every embedded file with this display name and returns
+    /// `{ bytes, report }`.  Requires an editing open.
+    #[cfg(feature = "edit")]
+    #[wasm_bindgen(js_name = removeAttachment)]
+    pub fn remove_attachment(
+        &self,
+        name: &str,
+        incremental: bool,
+    ) -> Result<js_sys::Object, JsValue> {
+        let (bytes, report) = self
+            .edit_attachments_impl(&[name.to_string()], &[], incremental)
+            .map_err(js_error)?;
+        let object = js_sys::Object::new();
+        set_property(
+            &object,
+            "bytes",
+            &js_sys::Uint8Array::from(bytes.as_slice()).into(),
+        );
+        let report_text = serde_json::to_string(&report).map_err(js_error)?;
+        set_property(&object, "report", &json_parse_text(&report_text)?);
+        Ok(object)
+    }
+
     pub(crate) fn current_bytes_impl(&self) -> Result<Vec<u8>, String> {
         self.with_editable_source(|source| Ok(source.bytes.clone()))
     }

@@ -646,6 +646,56 @@ fn outline_edit_round_trip_through_the_handle() {
 
 #[cfg(feature = "edit")]
 #[test]
+fn attachment_edits_round_trip_through_the_handle() {
+    let bytes = pages_pdf(2);
+    let document = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let attachment = torcular_write::attachments::Attachment {
+        name: "data.json".into(),
+        description: Some("Payload".into()),
+        mime_type: Some("application/json".into()),
+        created: None,
+        modified: None,
+        af_relationship: Some("Data".into()),
+        data: b"{\"ok\":true}".to_vec(),
+    };
+    let (saved, report) = document
+        .edit_attachments_impl(&[], std::slice::from_ref(&attachment), true)
+        .expect("adds attachment");
+    assert_eq!(report.added, 1);
+    assert_eq!(report.total, 1);
+    assert!(saved.starts_with(&bytes));
+
+    let reopened = TorcularDocument::open(&saved).unwrap();
+    let attachments = torcular_content::document_attachments(&reopened.document);
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].name, "data.json");
+    let stream = reopened
+        .document
+        .get_object(attachments[0].stream.unwrap())
+        .unwrap()
+        .as_stream()
+        .unwrap();
+    assert_eq!(stream.get_plain_content().unwrap(), b"{\"ok\":true}");
+
+    let editing = TorcularDocument::open_for_editing(&saved).unwrap();
+    let (removed, report) = editing
+        .edit_attachments_impl(&["data.json".to_string()], &[], false)
+        .expect("removes attachment");
+    assert_eq!(report.removed, 1);
+    assert_eq!(report.total, 0);
+    assert!(torcular_content::document_attachments(
+        &TorcularDocument::open(&removed).unwrap().document
+    )
+    .is_empty());
+
+    let read_only = TorcularDocument::open(&bytes).unwrap();
+    assert!(read_only
+        .edit_attachments_impl(&[], std::slice::from_ref(&attachment), false)
+        .is_err());
+}
+
+#[cfg(feature = "edit")]
+#[test]
 fn preflight_and_optimize_round_trip_through_the_handle() {
     let bytes = pages_pdf(2);
     let reading = TorcularDocument::open(&bytes).unwrap();

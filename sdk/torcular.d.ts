@@ -305,6 +305,29 @@ export interface AttachmentInfo {
   mimeType: string | null;
 }
 
+/** Optional metadata when adding/replacing an embedded file. */
+export interface AttachmentEditOptions {
+  description?: string;
+  mimeType?: string;
+  created?: string;
+  modified?: string;
+  /** PDF 2.0 `/AFRelationship`: `Source` | `Data` | `Alternative` |
+   * `Supplement` | `EncryptedPayload` | `FormData` | `Schema` | `Unspecified`. */
+  afRelationship?: string;
+}
+
+export interface AttachmentEditReport {
+  added: number;
+  removed: number;
+  total: number;
+  names: string[];
+}
+
+export interface AttachmentEditResult {
+  bytes: Uint8Array;
+  report: AttachmentEditReport;
+}
+
 /** A form widget (a field may have several, one per page placement). */
 export interface WidgetInfo {
   rect: Rect;
@@ -1111,6 +1134,17 @@ export class TorcularDocument {
   page_labels(): PageLabel[];
   /** Embedded files (`/EmbeddedFiles`): metadata only, no payload bytes. */
   attachments(): AttachmentInfo[];
+  /** Adds or replaces an embedded file; requires an editing open. */
+  // @requires edit
+  addAttachment(
+    name: string,
+    data: Uint8Array | ArrayBuffer,
+    options?: AttachmentEditOptions,
+    incremental?: boolean,
+  ): AttachmentEditResult;
+  /** Removes embedded files by display name; requires an editing open. */
+  // @requires edit
+  removeAttachment(name: string, incremental?: boolean): AttachmentEditResult;
 /** Document metadata. */
   metadata(): MetadataInfo;
   /** Tagged-PDF structure tree, when present. */
