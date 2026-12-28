@@ -1090,6 +1090,23 @@ impl TorcularDocument {
         .map_err(js_error)
     }
 
+    /// Appends a PAdES document timestamp signed by the local TSA key/cert.
+    #[cfg(feature = "edit")]
+    #[wasm_bindgen(js_name = addDocumentTimestamp)]
+    pub fn add_document_timestamp(
+        &self,
+        tsa_key_pem: &str,
+        tsa_cert_pem: &str,
+    ) -> Result<Vec<u8>, JsValue> {
+        let key = SigningKey::from_pkcs8_pem(tsa_key_pem)
+            .map_err(|error| js_error(format!("tsa key: {error}")))?;
+        self.with_editable_source(|source| {
+            torcular_write::sign::add_document_timestamp(&source.bytes, &key, tsa_cert_pem)
+                .map_err(|error| error.to_string())
+        })
+        .map_err(js_error)
+    }
+
     pub(crate) fn manifest_impl(&self) -> Result<torcular_content::manifest::Manifest, String> {
         let bytes = self.source_bytes()?;
         Ok(torcular_content::manifest::document_manifest(

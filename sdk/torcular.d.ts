@@ -1006,6 +1006,13 @@ export class TorcularDocument {
   ): Uint8Array;
 
   /**
+   * Appends a PAdES B-LTA document timestamp (`ETSI.RFC3161`) signed by the
+   * supplied local TSA PKCS#8 key and certificate; returns the saved PDF.
+   */
+  // @requires edit
+  addDocumentTimestamp(tsaKey: string, tsaCert: string): Uint8Array;
+
+  /**
    * Parses the PDF once and keeps it for later tile renders (read-only).
    */
   constructor(bytes: Uint8Array);
