@@ -764,6 +764,12 @@ export class TorcularDocument {
    * populate `warnings` so the caller can fall back to the CPU tile path.
    */
   windfoilScene(page: number, dpi: number): WindfoilScene;
+  /**
+   * Diagnostics collected while building the page's display list (image
+   * decode limits, malformed resources, unsupported conversions).  Empty
+   * before the page is rendered or when nothing was reported.
+   */
+  pageDiagnostics(page: number): string[];
   invalidate(page: number): void;
   /**
    * Releases the display list and full-page raster of a page without

@@ -5392,3 +5392,13 @@ fn windfoil_scene_exports_supported_rect_and_warns_on_clip() {
     );
     assert!(!clipped.is_supported());
 }
+
+#[test]
+fn page_diagnostics_returns_display_list_diagnostics_array() {
+    let bytes = sample_pdf();
+    let mut document = TorcularDocument::open(&bytes).unwrap();
+    document.render_tile_impl(1, 72.0, 0, 0, 64).unwrap();
+    let diagnostics = document.page_diagnostics_impl(1).unwrap();
+    assert!(diagnostics.iter().all(|note| !note.is_empty()));
+    assert!(document.page_diagnostics_impl(99).is_err());
+}

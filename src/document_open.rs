@@ -335,6 +335,7 @@ impl TorcularDocument {
             pending_watermarks: Vec::new(),
             pending_image_watermarks: Vec::new(),
             pending_icon_edits: Vec::new(),
+            page_diagnostics: vec![Vec::new(); count],
         })
     }
 }

@@ -126,6 +126,9 @@ pub struct TorcularDocument {
     /// Document-level named-icon edits queued by `doc.importIcon`/`addIcon`/
     /// `removeIcon`.
     pub(crate) pending_icon_edits: Vec<js::DocumentIconEdit>,
+    /// Diagnostics collected while building each page's display list (e.g.
+    /// image decode limits, malformed resources).  Exposed as pageDiagnostics.
+    pub(crate) page_diagnostics: Vec<Vec<String>>,
 }
 
 /// Annotation data in display space, before JS marshalling.
