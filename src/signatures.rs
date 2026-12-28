@@ -109,6 +109,24 @@ pub(crate) fn verify_signatures_with_policy(
             "signerSha256",
             verification.signer_sha256.as_deref(),
         );
+        set_property(
+            &object,
+            "signatureTimestampVerified",
+            &match verification.signature_timestamp_verified {
+                Some(value) => JsValue::from_bool(value),
+                None => JsValue::NULL,
+            },
+        );
+        set_optional_string(
+            &object,
+            "signatureTimestampError",
+            verification.signature_timestamp_error.as_deref(),
+        );
+        set_optional_string(
+            &object,
+            "signatureTimestampSignerSha256",
+            verification.signature_timestamp_signer_sha256.as_deref(),
+        );
         array.push(&object);
     }
     Ok(array)

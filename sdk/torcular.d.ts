@@ -163,6 +163,10 @@ export interface SignatureInfo {
   trusted: boolean;
   trustError?: string;
   signerSha256?: string;
+  /** CMS signature-time-stamp result; null when the signature has none. */
+  signatureTimestampVerified?: boolean | null;
+  signatureTimestampError?: string;
+  signatureTimestampSignerSha256?: string;
 }
 
 /** One XFA packet (`template`, `datasets`, `config`, 鈥?; `bytes` is XML length. */
