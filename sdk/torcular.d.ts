@@ -15,6 +15,11 @@
  * ```
  *
  * @module torcular
+ *
+ * Editing methods marked `@requires edit` are compiled only when the Rust
+ * crate is built with the `edit` Cargo feature.  The default reader build
+ * omits these methods and the `edit` feature is off by default; `xfa` and
+ * `js-qjs` stay independent optional features.
  */
 
 // ---------------------------------------------------------------------------
@@ -660,8 +665,10 @@ export class PdfLoader {
   /** `finish` for a password-protected document. */
   finish_with_password(password: string): TorcularDocument;
   /** `finish` keeping the bytes so form values can be written back. */
+  // @requires edit
   finish_for_editing(): TorcularDocument;
   /** `finish_for_editing` for a password-protected document. */
+  // @requires edit
   finish_for_editing_with_password(password: string): TorcularDocument;
   /**
    * Parses only the shell (catalog + page tree); page objects are
@@ -709,6 +716,7 @@ export class TorcularDocument {
   page_images(page: number): ExtractedImage[];
 
   /** Signs with a PEM key + certificate (PAdES-Basic); returns the saved PDF. */
+  // @requires edit
   sign(
     key_pem: string,
     cert_pem: string,
@@ -734,8 +742,10 @@ export class TorcularDocument {
    * be written back with `save_with_form_values`.  Costs one extra copy of
    * the file in wasm memory; use the constructor for read-only viewing.
    */
+  // @requires edit
   static open_for_editing(bytes: Uint8Array): TorcularDocument;
   /** `open_for_editing` for a password-protected document. */
+  // @requires edit
   static open_for_editing_with_password(bytes: Uint8Array, password: string): TorcularDocument;
   /**
    * Opens a document lazily: only the catalog, page tree and page
@@ -805,26 +815,31 @@ export class TorcularDocument {
    * Extracts the 1-based pages in `spec` (e.g. `"1-3,7"`) into a new PDF
    * and returns its bytes.
    */
+  // @requires edit
   extractPages(spec: string): Uint8Array;
   /**
    * Merges `other` after this document into a new PDF and returns its
    * bytes.  `other` is parsed with an empty password.
    */
+  // @requires edit
   mergeWith(other: Uint8Array): Uint8Array;
   /**
    * Removes the 1-based pages in `spec` (e.g. `"4"` or `"1-3,7"`) and
    * returns the edited PDF bytes.  This handle is unchanged.
    */
+  // @requires edit
   removePages(spec: string): Uint8Array;
   /**
    * Adds `deg` (a multiple of 90) to the 1-based page's `/Rotate` and
    * returns the edited PDF bytes.  This handle is unchanged.
    */
+  // @requires edit
   rotatePage(page: number, deg: number): Uint8Array;
   /**
    * Moves the 1-based `from` page so it starts at `to` and returns the
    * edited PDF bytes.  This handle is unchanged.
    */
+  // @requires edit
   movePage(from: number, to: number): Uint8Array;
   /** Raster size `[width, height]` of a page (1-based) at `dpi`. */
   page_size(page: number, dpi: number): PixelSize;
@@ -1002,6 +1017,7 @@ export class TorcularDocument {
    * `open_for_editing`/`open_for_editing_with_password`; returns the PDF
    * bytes for download or storage.
    */
+  // @requires edit
   save_with_form_values(
     assignments: FormAssignment[],
     flatten: boolean,
@@ -1028,6 +1044,7 @@ export class TorcularDocument {
    * saved bytes.  Schema: `torcular_write::annot_spec` (`annotations`,
    * `edits` with an `id` pair, `deletes`).
    */
+  // @requires edit
   annotate_spec(spec: string, incremental?: boolean): Uint8Array;
   /** One [a, b, c, d, e, f] display->user matrix per page (ux = a*dx + b*dy + e). */
   page_display_to_user_matrices(): number[][];
@@ -1043,6 +1060,7 @@ export class TorcularDocument {
   xfa_values(): XfaValue[];
   xfa_page_count(): number | null;
 
+  // @requires edit
   add_markup(
     page: number,
     subtype: MarkupSubtype,
@@ -1052,12 +1070,14 @@ export class TorcularDocument {
     contents: string | null,
     incremental: boolean,
   ): Uint8Array;
+  // @requires edit
   set_metadata(edits: MetadataEdit, sync_xmp: boolean, incremental: boolean): Uint8Array;
 
   /**
    * Applies redaction destructively.  `regions` are user-space rows; with
    * `from_annotations` the document's `/Redact` marks are used instead.
    */
+  // @requires edit
   apply_redactions(
     regions: RedactionRegion[],
     from_annotations: boolean,
@@ -1068,6 +1088,7 @@ export class TorcularDocument {
    * annotations (`<annots>`) are intentionally not exported; use
    * `annotations()`/`annotate_spec()` and `edit_annotation()` for annotations.
    */
+  // @requires edit
   export_xfdf(): string;
   /**
    * Parses an XFDF field set, applies its values, and returns the saved
@@ -1077,6 +1098,7 @@ export class TorcularDocument {
    * requirement as `save_with_form_values`.  The save appends an incremental
    * revision where the source allows it.
    */
+  // @requires edit
   import_xfdf(xml: string): Uint8Array;
   /**
    * Adds a `/Highlight` annotation and returns the saved PDF bytes.
@@ -1089,6 +1111,7 @@ export class TorcularDocument {
    * it, otherwise a full rewrite).  Requires editing mode
    * (`open_for_editing`); this handle is unchanged.
    */
+  // @requires edit
   add_highlight(
     page: number,
     rects: DisplayQuad[],
@@ -1104,6 +1127,7 @@ export class TorcularDocument {
    * (incremental when `incremental` is true and possible, otherwise full).
    * Requires editing mode (`open_for_editing`); this handle is unchanged.
    */
+  // @requires edit
   add_ink(
     page: number,
     strokes: DisplayPoint[][],
@@ -1120,6 +1144,7 @@ export class TorcularDocument {
    * otherwise full).  Requires editing mode (`open_for_editing`); this
    * handle is unchanged.
    */
+  // @requires edit
   add_free_text(
     page: number,
     rect: DisplayQuad,
@@ -1128,6 +1153,7 @@ export class TorcularDocument {
     incremental: boolean,
   ): Uint8Array;
   /** Adds a `/FreeText` annotation with an explicit RGB text colour. */
+  // @requires edit
   add_free_text_styled(
     page: number,
     rect: DisplayQuad,
@@ -1137,6 +1163,7 @@ export class TorcularDocument {
     incremental: boolean,
   ): Uint8Array;
   /** Adds a `/Caret` annotation; `rect` is display-space and `color` 0..1 RGB. */
+  // @requires edit
   add_caret(
     page: number,
     rect: DisplayQuad,
@@ -1146,6 +1173,7 @@ export class TorcularDocument {
     incremental: boolean,
   ): Uint8Array;
   /** Adds a `/Stamp` annotation with a generated bordered text label. */
+  // @requires edit
   add_text_stamp(
     page: number,
     rect: DisplayQuad,
@@ -1157,6 +1185,7 @@ export class TorcularDocument {
     incremental: boolean,
   ): Uint8Array;
   /** Edits one existing annotation addressed by `[object, generation]`. */
+  // @requires edit
   edit_annotation(
     id: [number, number],
     page: number,

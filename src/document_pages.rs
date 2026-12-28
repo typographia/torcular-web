@@ -24,6 +24,7 @@ impl TorcularDocument {
     /// Extracts the pages in `spec` (`1-3,7`) into a new PDF and returns its
     /// bytes.
     #[wasm_bindgen(js_name = extractPages)]
+    #[cfg(feature = "edit")]
     pub fn extract_pages(&self, spec: &str) -> Result<Vec<u8>, JsValue> {
         let pages = parse_page_spec(spec).map_err(js_error)?;
         let document = self.structural_document().map_err(js_error)?;
@@ -34,6 +35,7 @@ impl TorcularDocument {
     /// Merges `other` after this document into a new PDF and returns its
     /// bytes.  The other document is parsed with an empty password.
     #[wasm_bindgen(js_name = mergeWith)]
+    #[cfg(feature = "edit")]
     pub fn merge_with(&self, other: &[u8]) -> Result<Vec<u8>, JsValue> {
         let other_file = PdfFile::from_bytes(other.to_vec());
         let other = other_file.document().map_err(js_error)?;
@@ -45,6 +47,7 @@ impl TorcularDocument {
     /// Removes the pages in `spec` (`1-3,7`) and returns the edited PDF
     /// bytes.  The handle itself is unchanged.
     #[wasm_bindgen(js_name = removePages)]
+    #[cfg(feature = "edit")]
     pub fn remove_pages(&self, spec: &str) -> Result<Vec<u8>, JsValue> {
         let pages = parse_page_spec(spec).map_err(js_error)?;
         let mut document = self.structural_document().map_err(js_error)?;
@@ -56,6 +59,7 @@ impl TorcularDocument {
     /// Adds `deg` (a multiple of 90) to the 1-based page's `/Rotate` and
     /// returns the edited PDF bytes.  The handle itself is unchanged.
     #[wasm_bindgen(js_name = rotatePage)]
+    #[cfg(feature = "edit")]
     pub fn rotate_page(&self, page: u32, deg: i32) -> Result<Vec<u8>, JsValue> {
         let mut document = self.structural_document().map_err(js_error)?;
         torcular_write::pages::rotate_page(&mut document, page, deg)
@@ -66,6 +70,7 @@ impl TorcularDocument {
     /// Moves the 1-based `from` page so it starts at `to` and returns the
     /// edited PDF bytes.  The handle itself is unchanged.
     #[wasm_bindgen(js_name = movePage)]
+    #[cfg(feature = "edit")]
     pub fn move_page(&self, from: u32, to: u32) -> Result<Vec<u8>, JsValue> {
         let mut document = self.structural_document().map_err(js_error)?;
         torcular_write::pages::move_pages(
@@ -843,7 +848,8 @@ impl TorcularDocument {
                 .insert(mutation.name.clone(), mutation.state);
         }
         for (key, value) in &result.info_edits {
-            self.pending_document_info.insert(key.clone(), value.clone());
+            self.pending_document_info
+                .insert(key.clone(), value.clone());
         }
         self.pending_page_boxes
             .extend(result.page_box_edits.iter().cloned());
@@ -993,7 +999,11 @@ impl TorcularDocument {
             page_transitions: torcular_content::document_page_transitions(document)
                 .into_iter()
                 .map(|transition| {
-                    (transition.duration, transition.transition, transition.trans_duration)
+                    (
+                        transition.duration,
+                        transition.transition,
+                        transition.trans_duration,
+                    )
                 })
                 .collect(),
             icons: document_icons_with_pending(document, &self.pending_icon_edits),
@@ -1818,7 +1828,11 @@ fn field_mutations_to_js(mutations: &[js::FieldMutation]) -> js_sys::Array {
             );
         }
         if let Some(line_width) = mutation.line_width {
-            set_property(&item, "line_width", &JsValue::from_f64(f64::from(line_width)));
+            set_property(
+                &item,
+                "line_width",
+                &JsValue::from_f64(f64::from(line_width)),
+            );
         }
         set_optional_string(&item, "border_style", mutation.border_style.as_deref());
         if let Some(max_len) = mutation.max_len {

@@ -3,6 +3,7 @@
 use super::*;
 
 /// Expands a 1-based page spec (`1-3,7`) preserving first-seen order.
+#[cfg(feature = "edit")]
 pub(crate) fn parse_page_spec(value: &str) -> Result<Vec<u32>, String> {
     let mut pages = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -43,6 +44,7 @@ pub(crate) fn parse_page_spec(value: &str) -> Result<Vec<u32>, String> {
     Ok(pages)
 }
 
+#[cfg(feature = "edit")]
 pub(crate) fn save_document_bytes(mut document: Document) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     document

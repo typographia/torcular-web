@@ -109,6 +109,7 @@ pub(crate) fn object_string_pairs(object: &js_sys::Object) -> Vec<(String, Strin
 
 /// Maps the JS metadata key set onto the writer's `InfoEdits`.  Unknown keys
 /// are ignored: the object is a partial update, not a schema.
+#[cfg(feature = "edit")]
 pub(crate) fn info_edits_from_pairs(pairs: &[(String, String)]) -> InfoEdits {
     let mut edits = InfoEdits::default();
     for (key, value) in pairs {
@@ -130,6 +131,7 @@ pub(crate) fn info_edits_from_pairs(pairs: &[(String, String)]) -> InfoEdits {
 }
 
 /// `[page, left, bottom, right, top]` rows in PDF user space.
+#[cfg(feature = "edit")]
 pub(crate) fn region_rows(rows: &[[f64; 5]]) -> Vec<RedactionRegion> {
     rows.iter()
         .map(|row| RedactionRegion {
@@ -139,6 +141,7 @@ pub(crate) fn region_rows(rows: &[[f64; 5]]) -> Vec<RedactionRegion> {
         .collect()
 }
 
+#[cfg(feature = "edit")]
 pub(crate) fn parse_region_rows(regions: &js_sys::Array) -> Result<Vec<[f64; 5]>, JsValue> {
     let mut rows = Vec::with_capacity(regions.length() as usize);
     for value in regions.iter() {
@@ -151,6 +154,7 @@ pub(crate) fn parse_region_rows(regions: &js_sys::Array) -> Result<Vec<[f64; 5]>
     Ok(rows)
 }
 
+#[cfg(feature = "edit")]
 pub(crate) fn redaction_report_js(report: &RedactionReport) -> JsValue {
     let object = js_sys::Object::new();
     set_property(

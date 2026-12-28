@@ -15,6 +15,7 @@ impl TorcularDocument {
     /// Like `open`, but keeps the original bytes so form values can be
     /// written back with `save_with_form_values`.  Costs one copy of the
     /// file in wasm memory; use plain `open` for read-only viewing.
+    #[cfg(feature = "edit")]
     pub fn open_for_editing(bytes: &[u8]) -> Result<TorcularDocument, JsValue> {
         let file = PdfFile::from_bytes(bytes.to_vec());
         let document = file.document().map_err(js_error)?;
@@ -35,6 +36,7 @@ impl TorcularDocument {
     }
 
     /// `open_for_editing` for a password-protected document.
+    #[cfg(feature = "edit")]
     pub fn open_for_editing_with_password(
         bytes: &[u8],
         password: &str,

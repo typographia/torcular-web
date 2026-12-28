@@ -172,10 +172,12 @@ impl PdfLoader {
     }
 
     /// Parses and keeps the source bytes so form values can be saved later.
+    #[cfg(feature = "edit")]
     pub fn finish_for_editing(self) -> Result<TorcularDocument, JsValue> {
         self.parse(None, true).map_err(js_error)
     }
 
+    #[cfg(feature = "edit")]
     pub fn finish_for_editing_with_password(
         self,
         password: &str,

@@ -722,6 +722,7 @@ mod tests {
         bytes
     }
 
+    #[cfg(feature = "edit")]
     #[test]
     fn script_updates_persist_into_template_and_datasets_for_save() {
         let bytes = xfa_pdf(FORMCALC_TEMPLATE);
@@ -756,6 +757,7 @@ mod tests {
             .contains("<text>clicked</text>"));
     }
 
+    #[cfg(feature = "edit")]
     #[test]
     fn script_updates_rewrite_repeated_datasets_and_template_defaults() {
         const TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">

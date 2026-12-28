@@ -32,18 +32,25 @@ use torcular_syntax::{
     lopdf::{Document, LoadOptions, Object as LopdfObject, Reader},
     PdfFile, DEFAULT_MAX_DECOMPRESSED_SIZE,
 };
+#[cfg(feature = "edit")]
 use torcular_write::annot_model::{
     create_annotation, update_annotation, AnnotEdit, AnnotSubtype, NewAnnotation,
 };
+#[cfg(feature = "edit")]
 use torcular_write::annotation::{
     create_caret_annotation, create_free_text_annotation, create_highlight_annotation,
     create_ink_annotation, create_text_stamp_annotation, update_free_text_annotation_with_style,
     CaretAnnotation, FreeTextAnnotation, HighlightAnnotation, InkAnnotation, TextStampAnnotation,
 };
+#[cfg(feature = "edit")]
 use torcular_write::form_mutate::write_with_document_state_and_info;
+#[cfg(feature = "edit")]
 use torcular_write::formfill::FieldValue;
+#[cfg(feature = "edit")]
 use torcular_write::metadata::InfoEdits;
+#[cfg(feature = "edit")]
 use torcular_write::redact::{RedactionPlan, RedactionRegion, RedactionReport};
+#[cfg(feature = "edit")]
 use torcular_write::sign::{sign as sign_document, SignOptions, SigningKey};
 use web_time::{Duration, Instant};
 

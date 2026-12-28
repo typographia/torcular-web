@@ -93,6 +93,7 @@ fn page_rotate(bytes: &[u8], page: u32) -> Option<i64> {
         .and_then(|value| value.as_i64().ok())
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn page_operations_round_trip() {
     let source = pages_pdf(3);
@@ -576,6 +577,7 @@ fn tiles_reassemble_the_full_raster() {
     assert_eq!(stitched, straight_alpha(pixmap.data()));
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn form_values_round_trip_through_save() {
     let bytes = form_pdf();
@@ -599,6 +601,7 @@ fn form_values_round_trip_through_save() {
     assert_eq!(field.widgets.len(), 1);
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn export_xfdf_lists_both_fields_and_current_values() {
     let bytes = two_field_form_pdf();
@@ -611,6 +614,7 @@ fn export_xfdf_lists_both_fields_and_current_values() {
     assert!(xml.contains("<value>beta</value>"), "{xml}");
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn import_xfdf_round_trips_a_changed_value() {
     let bytes = two_field_form_pdf();
@@ -627,6 +631,7 @@ fn import_xfdf_round_trips_a_changed_value() {
     assert_eq!(second.value.as_deref(), Some("beta"));
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn import_xfdf_ignores_unknown_fields() {
     let bytes = two_field_form_pdf();
@@ -647,6 +652,7 @@ fn import_xfdf_ignores_unknown_fields() {
     assert_eq!(second.value.as_deref(), Some("beta"));
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn import_xfdf_rejects_malformed_xml_without_panicking() {
     let bytes = two_field_form_pdf();
@@ -659,6 +665,7 @@ fn import_xfdf_rejects_malformed_xml_without_panicking() {
     assert!(error.contains("XFDF parse error"), "{error}");
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn import_xfdf_requires_editing_like_save() {
     let bytes = two_field_form_pdf();
@@ -807,6 +814,7 @@ fn graphics_pdf() -> Vec<u8> {
     bytes
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn lazy_open_can_fill_and_save() {
     let bytes = form_pdf();
@@ -958,6 +966,7 @@ fn lazy_outline_resolves_named_destinations_without_page_content() {
     assert!(!document.objects.contains_key(&content_id));
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn ranged_shell_renders_like_eager_and_refuses_saving_holes() {
     use torcular_syntax::lopdf::{LoadOptions, RangeSource, Reader};
@@ -1064,6 +1073,7 @@ fn streaming_loader_rejects_missing_bytes() {
     assert!(loader.parse(None, false).is_err());
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn editing_open_saves_and_read_only_open_refuses() {
     let bytes = sample_pdf();
@@ -1381,6 +1391,7 @@ fn user_rect_round_trips_display_rect_for_all_rotations() {
     }
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn annotation_helpers_add_highlight_ink_and_free_text_in_display_space() {
     let bytes = sample_pdf();
@@ -1437,6 +1448,7 @@ fn annotation_helpers_add_highlight_ink_and_free_text_in_display_space() {
     assert!((rect.3 - 40.0).abs() < 1e-3, "{rect:?}");
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn annotation_incremental_save_keeps_original_prefix() {
     let bytes = sample_pdf();
@@ -1454,6 +1466,7 @@ fn annotation_incremental_save_keeps_original_prefix() {
         .any(|annotation| annotation.subtype == "Highlight"));
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn annotation_saves_require_editing_like_form_save() {
     let bytes = sample_pdf();
@@ -1481,6 +1494,7 @@ fn annotation_saves_require_editing_like_form_save() {
     assert_eq!(free_text_error, form_error);
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn free_text_creation_and_edit_round_trip_contents_and_geometry() {
     let bytes = sample_pdf();
@@ -1553,6 +1567,7 @@ fn free_text_creation_and_edit_round_trip_contents_and_geometry() {
     assert!(content.contains("/Helv 14.00 Tf"), "{content}");
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn edit_annotation_updates_markup_and_ink_appearances() {
     let bytes = sample_pdf();
@@ -1670,6 +1685,7 @@ fn edit_annotation_updates_markup_and_ink_appearances() {
     assert!(content.contains("3.000 w"), "{content}");
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn add_caret_and_text_stamp_use_display_space_geometry() {
     let bytes = sample_pdf();
@@ -1722,6 +1738,7 @@ fn add_caret_and_text_stamp_use_display_space_geometry() {
     assert!((stamp_rect.3 - 50.0).abs() < 1e-3, "{stamp_rect:?}");
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn edit_annotation_refuses_missing_targets() {
     let bytes = sample_pdf();
@@ -1751,6 +1768,7 @@ fn edit_annotation_refuses_missing_targets() {
     assert!(error.contains("annotation"), "{error}");
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn current_bytes_returns_the_editing_source_and_refuses_read_only() {
     let bytes = sample_pdf();
@@ -1760,6 +1778,7 @@ fn current_bytes_returns_the_editing_source_and_refuses_read_only() {
     let error = read_only.current_bytes_impl().unwrap_err();
     assert!(error.contains("open_for_editing"), "{error}");
 }
+#[cfg(feature = "edit")]
 #[test]
 fn set_metadata_writes_only_the_given_keys_and_keeps_the_prefix() {
     let bytes = sample_pdf();
@@ -1776,6 +1795,7 @@ fn set_metadata_writes_only_the_given_keys_and_keeps_the_prefix() {
     assert_eq!(metadata.author, None);
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn set_metadata_ignores_unknown_keys() {
     let bytes = sample_pdf();
@@ -1788,6 +1808,7 @@ fn set_metadata_ignores_unknown_keys() {
     assert_eq!(metadata.title, None);
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn apply_redactions_removes_the_text_and_reports_work() {
     let bytes = text_pdf("SECRET");
@@ -1812,6 +1833,7 @@ fn apply_redactions_removes_the_text_and_reports_work() {
     );
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn apply_redactions_refuses_a_read_only_handle() {
     let bytes = text_pdf("SECRET");
@@ -1824,6 +1846,7 @@ fn apply_redactions_refuses_a_read_only_handle() {
         .unwrap_err();
     assert_eq!(error, form_error);
 }
+#[cfg(feature = "edit")]
 #[test]
 fn add_markup_creates_an_underline_and_keeps_the_prefix() {
     let bytes = text_pdf("under me");
@@ -1854,6 +1877,7 @@ fn add_markup_creates_an_underline_and_keeps_the_prefix() {
             .collect::<Vec<_>>()
     );
 }
+#[cfg(feature = "edit")]
 #[test]
 fn manifest_covers_the_file_and_every_page() {
     let bytes = text_pdf("manifest me");
@@ -1890,6 +1914,7 @@ fn rotated_sample_pdf(rotate: i64) -> Vec<u8> {
     bytes
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn edit_annotation_restyles_and_moves_a_caret() {
     let bytes = sample_pdf();
@@ -1964,6 +1989,7 @@ fn edit_annotation_restyles_and_moves_a_caret() {
     );
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn edit_annotation_rebuilds_a_text_stamp_and_preserves_raw_stamp_artwork() {
     let bytes = sample_pdf();
@@ -2082,6 +2108,7 @@ fn edit_annotation_rebuilds_a_text_stamp_and_preserves_raw_stamp_artwork() {
     assert_eq!(raw_stamp.contents.as_deref(), Some("raw edited"));
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn edit_annotation_replaces_ink_strokes_and_rect() {
     let bytes = sample_pdf();
@@ -2150,6 +2177,7 @@ fn edit_annotation_replaces_ink_strokes_and_rect() {
     assert!(content.contains("20.000"), "{content}");
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn edit_annotation_updates_freetext_styles_and_rebuilds_appearance() {
     let bytes = sample_pdf();
@@ -2228,6 +2256,7 @@ fn edit_annotation_updates_freetext_styles_and_rebuilds_appearance() {
     assert_eq!(free_text.contents.as_deref(), Some("styled text"));
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn edit_annotation_on_a_rotated_page_round_trips_display_geometry() {
     let bytes = rotated_sample_pdf(90);
@@ -2281,6 +2310,7 @@ fn edit_annotation_on_a_rotated_page_round_trips_display_geometry() {
     assert_eq!(free_text.contents.as_deref(), Some("rotated edit"));
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn xfdf_remains_fields_only_and_ignores_annots() {
     let bytes = two_field_form_pdf();
@@ -2420,6 +2450,7 @@ fn action_form_pdf() -> Vec<u8> {
     bytes
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn accepted_validate_value_and_field_writes_reach_form_state_and_save() {
     let bytes = action_form_pdf();
@@ -2468,6 +2499,7 @@ fn accepted_validate_value_and_field_writes_reach_form_state_and_save() {
     );
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn rejected_validate_leaves_pending_form_state_untouched() {
     let bytes = action_form_pdf();
@@ -2499,6 +2531,7 @@ fn rejected_validate_leaves_pending_form_state_untouched() {
     );
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn format_action_does_not_overwrite_the_stored_value() {
     let bytes = action_form_pdf();
@@ -2523,6 +2556,7 @@ fn format_action_does_not_overwrite_the_stored_value() {
     );
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn explicit_assignment_overrides_pending_validate_value_on_save() {
     let bytes = action_form_pdf();
@@ -2986,6 +3020,7 @@ fn js_context_pdf() -> Vec<u8> {
     bytes
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn field_and_document_actions_receive_page_words_ocgs_and_persist_annotation_flags() {
     let bytes = js_context_pdf();
@@ -3082,6 +3117,7 @@ fn field_and_document_actions_receive_page_words_ocgs_and_persist_annotation_fla
     );
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn add_field_mutation_synthesizes_pending_field_and_saves() {
     let bytes = js_context_pdf();
@@ -3110,6 +3146,7 @@ fn add_field_mutation_synthesizes_pending_field_and_saves() {
     assert_eq!(fresh.field_type, torcular_content::FieldType::Text);
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn pending_annotation_edits_overlay_and_save_through_set_props() {
     let bytes = include_bytes!("../tests/fixtures/annotation_highlight.pdf").to_vec();
@@ -3164,6 +3201,7 @@ fn pending_annotation_edits_overlay_and_save_through_set_props() {
     assert_eq!(annotation.border_style.as_deref(), Some("dashed"));
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn pending_new_annotations_save_through_add_annot() {
     let bytes = include_bytes!("../tests/fixtures/annotation_highlight.pdf").to_vec();
@@ -3215,12 +3253,17 @@ fn pending_new_annotations_save_through_add_annot() {
     assert_eq!(link.uri.as_deref(), Some("https://example.invalid"));
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn pending_annotation_removal_deletes_on_save() {
     let bytes = include_bytes!("../tests/fixtures/annotation_highlight.pdf").to_vec();
     let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
     let original = torcular_content::document_annotations(&editing.document);
-    let id = original.first().expect("highlight annotation").id.expect("id");
+    let id = original
+        .first()
+        .expect("highlight annotation")
+        .id
+        .expect("id");
     editing.pending_annotation_edits.push(js::AnnotationEdit {
         page: 0,
         id: Some(id),
@@ -3233,16 +3276,21 @@ fn pending_annotation_removal_deletes_on_save() {
     let reloaded = TorcularDocument::open(&saved).unwrap();
     let annotations = torcular_content::document_annotations(&reloaded.document);
     assert_eq!(annotations.len(), original.len() - 1);
-    assert!(annotations.iter().all(|annotation| annotation.id != Some(id)));
+    assert!(annotations
+        .iter()
+        .all(|annotation| annotation.id != Some(id)));
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn script_context_includes_annotations_for_get_annots() {
     let bytes = include_bytes!("../tests/fixtures/annotation_highlight.pdf").to_vec();
     let document = TorcularDocument::open(&bytes).unwrap();
     let annotations = document.action_annotations();
     assert!(!annotations.is_empty());
-    assert!(annotations.iter().any(|annotation| annotation.subtype == "Highlight"));
+    assert!(annotations
+        .iter()
+        .any(|annotation| annotation.subtype == "Highlight"));
     let event = js::FieldEvent::document(js::ActionKind::DocumentEvent, "test");
     for script in [
         "doc.getAnnots(0);",
@@ -3261,7 +3309,7 @@ fn script_context_includes_annotations_for_get_annots() {
     assert!(without_scripts.annotations.is_none());
 }
 
-#[cfg(feature = "js-qjs")]
+#[cfg(all(feature = "js-qjs", feature = "edit"))]
 #[test]
 fn quickjs_web_actions_read_page_words_and_ocgs() {
     let bytes = js_context_pdf();
@@ -3355,11 +3403,10 @@ fn quickjs_web_actions_read_page_words_and_ocgs() {
         .filter_map(|item| item.as_reference().ok())
         .collect();
     assert!(on.contains(&layer_b));
-    assert!(config
-        .get_deref(b"OFF", &reloaded.document)
-        .is_err());
+    assert!(config.get_deref(b"OFF", &reloaded.document).is_err());
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn document_and_page_actions_are_explicit_and_update_pending_state() {
     let bytes = js_actions_pdf();
@@ -3511,6 +3558,7 @@ fn document_and_page_actions_are_explicit_and_update_pending_state() {
     assert!(empty.document_actions_impl().is_empty());
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn field_action_context_exposes_rich_choice_button_and_default_metadata() {
     let bytes = js_actions_pdf();
@@ -3752,6 +3800,7 @@ fn single_validate_form_pdf(script: &str) -> Vec<u8> {
     bytes
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn calculation_chain_runs_in_co_order_validate_format_and_pending_state() {
     let bytes = calculation_chain_pdf();
@@ -3822,6 +3871,7 @@ fn calculation_chain_runs_in_co_order_validate_format_and_pending_state() {
     );
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn calculation_chain_with_provider_reports_validate_rejection_and_format() {
     let bytes = calculation_chain_pdf();
@@ -3876,6 +3926,7 @@ fn calculation_chain_with_provider_reports_validate_rejection_and_format() {
     );
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn rejected_keystroke_discards_pending_updates_and_value() {
     let bytes = action_form_pdf();
@@ -3908,6 +3959,7 @@ fn rejected_keystroke_discards_pending_updates_and_value() {
     );
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn document_actions_include_did_print_and_expose_document_metadata() {
     let bytes = js_actions_pdf();
@@ -3973,6 +4025,7 @@ fn document_actions_include_did_print_and_expose_document_metadata() {
     );
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn rich_text_keystroke_context_includes_rich_change_segments() {
     let bytes = js_actions_pdf();
@@ -4009,7 +4062,7 @@ fn rich_text_keystroke_context_includes_rich_change_segments() {
     assert!(result.accepted);
 }
 
-#[cfg(feature = "js-qjs")]
+#[cfg(all(feature = "js-qjs", feature = "edit"))]
 #[test]
 fn quickjs_web_actions_execute_effects_widgets_rich_text_and_surface_errors() {
     let bytes = js_actions_pdf();
@@ -4105,6 +4158,7 @@ fn quickjs_web_actions_execute_effects_widgets_rich_text_and_surface_errors() {
     assert!(error.contains("boom"), "{error}");
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn action_property_mutations_queue_apply_to_xfdf_and_save() {
     let bytes = js_actions_pdf();
@@ -4161,6 +4215,7 @@ fn action_property_mutations_queue_apply_to_xfdf_and_save() {
     assert!(mk.get(b"BG").is_ok());
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn rejected_validate_discards_property_mutations() {
     let bytes = js_actions_pdf();
@@ -4190,6 +4245,7 @@ fn rejected_validate_discards_property_mutations() {
     assert_eq!(choice.selected_indices, vec![1]);
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn page_action_property_mutations_queue_and_persist() {
     let bytes = js_actions_pdf();
@@ -4224,6 +4280,7 @@ fn page_action_property_mutations_queue_and_persist() {
     assert_eq!(choice.value.as_deref(), Some("x"));
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn multi_select_choice_mutation_persists_multiple_values() {
     let bytes = js_actions_pdf();
@@ -4256,6 +4313,7 @@ fn multi_select_choice_mutation_persists_multiple_values() {
     assert_eq!(choice.value.as_deref(), Some("x, z"));
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn rejected_validate_rolls_back_target_field_mutations_in_calculation_chain() {
     let bytes = calculation_chain_pdf();
@@ -4422,6 +4480,7 @@ fn saved_field_dict<'a>(
         .unwrap()
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn event_rich_value_mutation_queues_derives_value_and_saves() {
     let bytes = js_actions_pdf();
@@ -4467,6 +4526,7 @@ fn event_rich_value_mutation_queues_derives_value_and_saves() {
     assert_eq!(rich.rich_text.as_deref(), Some("<b>event</b>"));
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn widget_geometry_and_rotation_mutations_queue_pending_state_and_save() {
     let bytes = js_actions_pdf();
@@ -4598,6 +4658,7 @@ fn widget_geometry_and_rotation_mutations_queue_pending_state_and_save() {
     );
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn rejected_validate_rolls_back_geometry_rotation_and_icon_mutations() {
     let bytes = js_actions_pdf();
@@ -4642,6 +4703,7 @@ fn rejected_validate_rolls_back_geometry_rotation_and_icon_mutations() {
     assert_eq!(content, "1 g 0 0 30 30 re f");
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn readonly_field_ignores_geometry_and_rotation_mutations() {
     let bytes = readonly_validate_form_pdf("event.value = event.value;");
@@ -4672,6 +4734,7 @@ fn readonly_field_ignores_geometry_and_rotation_mutations() {
     assert!(dict.get(b"MK").is_err());
 }
 
+#[cfg(feature = "edit")]
 #[test]
 fn icon_artwork_mutation_queues_and_saves_embedded_streams() {
     let bytes = js_actions_pdf();
@@ -4741,7 +4804,7 @@ fn icon_artwork_mutation_queues_and_saves_embedded_streams() {
         .is_ok());
 }
 
-#[cfg(feature = "js-qjs")]
+#[cfg(all(feature = "js-qjs", feature = "edit"))]
 #[test]
 fn quickjs_button_import_icon_records_an_unsupported_web_effect() {
     let bytes = single_validate_form_pdf(
@@ -4761,7 +4824,7 @@ fn quickjs_button_import_icon_records_an_unsupported_web_effect() {
     assert_eq!(effect.detail.as_deref(), Some("unsupported"));
 }
 
-#[cfg(feature = "js-qjs")]
+#[cfg(all(feature = "js-qjs", feature = "edit"))]
 #[test]
 fn quickjs_button_import_icon_uses_registered_host_file_and_saves() {
     const PNG_4X4_RGB: &[u8] = &[
@@ -4779,16 +4842,14 @@ event.value = [this.buttonGetIcon(0), this.buttonGetIcon(1)].join(",");"#,
     );
     let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
     assert!(editing
-        .register_js_file_impl(
-            "/icons/logo.png",
-            PNG_4X4_RGB,
-            Some("png".to_string())
-        )
+        .register_js_file_impl("/icons/logo.png", PNG_4X4_RGB, Some("png".to_string()))
         .is_ok());
     assert!(editing
         .register_js_file_impl("", PNG_4X4_RGB, None)
         .is_err());
-    assert!(editing.register_js_file_impl("/empty.png", &[], None).is_err());
+    assert!(editing
+        .register_js_file_impl("/empty.png", &[], None)
+        .is_err());
     let result = editing
         .run_field_action_impl("slow", "validate", None)
         .unwrap();
@@ -4872,7 +4933,7 @@ event.value = [this.buttonGetIcon(0), this.buttonGetIcon(1)].join(",");"#,
     }));
 }
 
-#[cfg(feature = "js-qjs")]
+#[cfg(all(feature = "js-qjs", feature = "edit"))]
 #[test]
 fn quickjs_add_watermark_from_text_queues_and_saves_page_content() {
     let bytes = single_validate_form_pdf(
@@ -4951,12 +5012,16 @@ fn quickjs_add_watermark_from_text_queues_and_saves_page_content() {
             .unwrap(),
         b"OFF"
     );
-    assert!(resources.get(b"Properties").unwrap().as_dict().unwrap().iter().any(|(name, _)| {
-        name.starts_with(b"TorcularWatermarkOCG")
-    }));
+    assert!(resources
+        .get(b"Properties")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .iter()
+        .any(|(name, _)| { name.starts_with(b"TorcularWatermarkOCG") }));
 }
 
-#[cfg(feature = "js-qjs")]
+#[cfg(all(feature = "js-qjs", feature = "edit"))]
 #[test]
 fn quickjs_add_watermark_from_file_queues_and_saves_image_xobject() {
     const PNG_4X4_RGB: &[u8] = &[
@@ -4992,7 +5057,8 @@ fn quickjs_add_watermark_from_file_queues_and_saves_image_xobject() {
     assert!(xobjects
         .iter()
         .any(|(name, _)| name.starts_with(b"TorcularWatermarkImage")));
-    let content = String::from_utf8_lossy(&reloaded.document.get_page_content(page_id)).into_owned();
+    let content =
+        String::from_utf8_lossy(&reloaded.document.get_page_content(page_id)).into_owned();
     assert!(content.contains("/TorcularWatermarkImage"));
     assert!(content.contains(" Do"));
     assert!(content.contains("/OC /TorcularWatermarkOCG"));
@@ -5015,10 +5081,14 @@ fn render_saved_page_rgba(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     let display_list = document.page_display_list(&info).unwrap();
     let viewport = Viewport::from_page_box(&info.page_box, 72.0);
     let pixmap = render(&display_list, &viewport).unwrap();
-    (pixmap.width(), pixmap.height(), straight_alpha(pixmap.data()))
+    (
+        pixmap.width(),
+        pixmap.height(),
+        straight_alpha(pixmap.data()),
+    )
 }
 
-#[cfg(feature = "js-qjs")]
+#[cfg(all(feature = "js-qjs", feature = "edit"))]
 #[test]
 fn quickjs_fixed_print_text_watermark_saves_annotation_and_renders() {
     let bytes = single_validate_form_pdf(
@@ -5050,7 +5120,12 @@ fn quickjs_fixed_print_text_watermark_saves_annotation_and_renders() {
     let annots = page.get(b"Annots").unwrap().as_array().unwrap();
     let watermark = annots
         .iter()
-        .filter_map(|item| reloaded.document.get_dictionary(item.as_reference().ok()?).ok())
+        .filter_map(|item| {
+            reloaded
+                .document
+                .get_dictionary(item.as_reference().ok()?)
+                .ok()
+        })
         .find(|dict| {
             dict.get(b"Subtype")
                 .ok()
@@ -5058,10 +5133,7 @@ fn quickjs_fixed_print_text_watermark_saves_annotation_and_renders() {
                 == Some(b"Watermark".as_slice())
         })
         .expect("watermark annotation");
-    assert_eq!(
-        watermark.get(b"Type").unwrap().as_name().unwrap(),
-        b"Annot"
-    );
+    assert_eq!(watermark.get(b"Type").unwrap().as_name().unwrap(), b"Annot");
     let rect = watermark.get(b"Rect").unwrap().as_array().unwrap();
     let rect: Vec<f32> = rect.iter().map(|value| value.as_float().unwrap()).collect();
     assert_eq!(rect, vec![0.0, 0.0, 200.0, 200.0]);
@@ -5089,11 +5161,15 @@ fn quickjs_fixed_print_text_watermark_saves_annotation_and_renders() {
         .unwrap()
         .as_stream()
         .unwrap();
-    assert_eq!(form.dict.get(b"Subtype").unwrap().as_name().unwrap(), b"Form");
+    assert_eq!(
+        form.dict.get(b"Subtype").unwrap().as_name().unwrap(),
+        b"Form"
+    );
     let content = String::from_utf8(form.get_plain_content().unwrap()).unwrap();
     assert!(content.contains("/TorcularWatermark 36.000000 Tf"));
     assert!(content.contains("(FIXED) Tj"));
-    let page_content = String::from_utf8_lossy(&reloaded.document.get_page_content(page_id)).into_owned();
+    let page_content =
+        String::from_utf8_lossy(&reloaded.document.get_page_content(page_id)).into_owned();
     assert!(!page_content.contains("FIXED"));
 
     let (width, height, rgba) = render_saved_page_rgba(&saved);
@@ -5102,10 +5178,13 @@ fn quickjs_fixed_print_text_watermark_saves_annotation_and_renders() {
         .chunks_exact(4)
         .filter(|pixel| pixel[0] > 150 && pixel[1] < 100 && pixel[2] < 100)
         .count();
-    assert!(red_pixels > 0, "the saved watermark annotation should paint");
+    assert!(
+        red_pixels > 0,
+        "the saved watermark annotation should paint"
+    );
 }
 
-#[cfg(feature = "js-qjs")]
+#[cfg(all(feature = "js-qjs", feature = "edit"))]
 #[test]
 fn quickjs_fixed_print_image_watermark_saves_annotation_and_renders() {
     const PNG_4X4_RGB: &[u8] = &[
@@ -5150,7 +5229,12 @@ fn quickjs_fixed_print_image_watermark_saves_annotation_and_renders() {
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|item| reloaded.document.get_dictionary(item.as_reference().ok()?).ok())
+        .filter_map(|item| {
+            reloaded
+                .document
+                .get_dictionary(item.as_reference().ok()?)
+                .ok()
+        })
         .find(|dict| {
             dict.get(b"Subtype")
                 .ok()
@@ -5183,7 +5267,8 @@ fn quickjs_fixed_print_image_watermark_saves_annotation_and_renders() {
         .unwrap()
         .iter()
         .any(|(name, _)| name.starts_with(b"TorcularWatermarkImage")));
-    let page_content = String::from_utf8_lossy(&reloaded.document.get_page_content(page_id)).into_owned();
+    let page_content =
+        String::from_utf8_lossy(&reloaded.document.get_page_content(page_id)).into_owned();
     assert!(!page_content.contains("TorcularWatermarkImage"));
 
     let (_, _, original) = render_saved_page_rgba(&bytes);
@@ -5194,10 +5279,13 @@ fn quickjs_fixed_print_image_watermark_saves_annotation_and_renders() {
         .zip(saved_pixels.chunks_exact(4))
         .filter(|(left, right)| left != right)
         .count();
-    assert!(changed > 0, "the saved image watermark annotation should paint");
+    assert!(
+        changed > 0,
+        "the saved image watermark annotation should paint"
+    );
 }
 
-#[cfg(feature = "js-qjs")]
+#[cfg(all(feature = "js-qjs", feature = "edit"))]
 #[test]
 fn quickjs_named_icons_import_save_reopen_and_alias() {
     const PNG_4X4_RGB: &[u8] = &[
@@ -5255,17 +5343,19 @@ if (doc.icons === null) {
         .unwrap()
         .as_dict()
         .unwrap();
-    assert!(names
-        .get(b"TorcularIcons")
-        .unwrap()
-        .as_dict()
-        .unwrap()
-        .get(b"Names")
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .len()
-        == 2);
+    assert!(
+        names
+            .get(b"TorcularIcons")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"Names")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len()
+            == 2
+    );
 
     let mut second = TorcularDocument::open_for_editing(&saved).unwrap();
     let result = second
@@ -5291,7 +5381,7 @@ if (doc.icons === null) {
     assert_eq!(icons[0].name, "logo");
 }
 
-#[cfg(feature = "js-qjs")]
+#[cfg(all(feature = "js-qjs", feature = "edit"))]
 #[test]
 fn quickjs_event_rich_value_and_widget_geometry_pending_state_persist() {
     let bytes = single_validate_form_pdf(
@@ -5367,8 +5457,7 @@ fn windfoil_fixture_pdf(content: &[u8]) -> Vec<u8> {
 
 #[test]
 fn windfoil_scene_exports_supported_rect_and_warns_on_clip() {
-    let mut rect_doc =
-        TorcularDocument::open(&windfoil_fixture_pdf(b"10 20 60 40 re f")).unwrap();
+    let mut rect_doc = TorcularDocument::open(&windfoil_fixture_pdf(b"10 20 60 40 re f")).unwrap();
     let (width, height, scene) = rect_doc.windfoil_scene_impl(1, 72.0).unwrap();
     assert_eq!((width, height), (200, 100));
     assert!(scene.warnings.is_empty(), "{:?}", scene.warnings);

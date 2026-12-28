@@ -4,6 +4,7 @@ use super::*;
 
 /// Plain-Rust annotation edit request backing the wasm `edit_annotation` API
 /// so native tests can exercise the same path without building JS objects.
+#[cfg(feature = "edit")]
 #[derive(Clone, Debug)]
 pub(crate) struct AnnotationEditRequest {
     pub(crate) id: (u32, u16),
@@ -28,11 +29,13 @@ pub(crate) struct AnnotationEditRequest {
     pub(crate) regenerate_appearance: bool,
 }
 
+#[cfg(feature = "edit")]
 fn js_optional_property(object: &js_sys::Object, key: &str) -> Option<JsValue> {
     let value = js_sys::Reflect::get(object, &JsValue::from_str(key)).ok()?;
     (!value.is_undefined() && !value.is_null()).then_some(value)
 }
 
+#[cfg(feature = "edit")]
 fn parse_annotation_edit(
     id: &js_sys::Array,
     page: u32,
@@ -196,6 +199,7 @@ fn parse_annotation_edit(
     })
 }
 
+#[cfg(feature = "edit")]
 fn display_quad_to_user_rect(
     info: &PageInfo,
     rect: [f64; 4],
@@ -447,6 +451,7 @@ impl TorcularDocument {
     /// appends a revision instead of rewriting the whole file.  Requires
     /// `open_for_editing`/`open_for_editing_with_password`; returns the PDF
     /// bytes for download or storage.
+    #[cfg(feature = "edit")]
     pub fn save_with_form_values(
         &self,
         assignments: js_sys::Array,
@@ -478,6 +483,7 @@ impl TorcularDocument {
     /// are not exported, so this XML round-trips AcroForm values without
     /// flattening or re-encoding annotation geometry/appearances.  Use
     /// `annotations()` and `edit_annotation()`/`annotate_spec()` for annotations.
+    #[cfg(feature = "edit")]
     pub fn export_xfdf(&self) -> Result<String, JsValue> {
         Ok(torcular_write::xfdf::export(&self.collected_form_fields()))
     }
@@ -487,6 +493,7 @@ impl TorcularDocument {
     /// Malformed XML is a typed error.  Requires
     /// `open_for_editing`/`open_for_editing_with_password`, like
     /// `save_with_form_values`; the save is incremental.
+    #[cfg(feature = "edit")]
     pub fn import_xfdf(&self, xml: &str) -> Result<Vec<u8>, JsValue> {
         self.import_xfdf_impl(xml).map_err(js_error)
     }
@@ -497,6 +504,7 @@ impl TorcularDocument {
     /// Returns the saved PDF bytes (incremental when asked and possible).
     /// Requires `open_for_editing`/`open_for_editing_with_password`, like
     /// `save_with_form_values`; the handle itself is unchanged.
+    #[cfg(feature = "edit")]
     pub fn add_highlight(
         &self,
         page: u32,
@@ -514,6 +522,7 @@ impl TorcularDocument {
     /// applied); `color` is `[r, g, b]` in 0..1.  Returns the saved PDF bytes
     /// (incremental when asked and possible).  Requires editing mode, like
     /// `save_with_form_values`; the handle itself is unchanged.
+    #[cfg(feature = "edit")]
     pub fn add_ink(
         &self,
         page: u32,
@@ -533,6 +542,7 @@ impl TorcularDocument {
     /// origin, page `/Rotate` applied).  Returns the saved PDF bytes
     /// (incremental when asked and possible).  Requires editing mode, like
     /// `save_with_form_values`; the handle itself is unchanged.
+    #[cfg(feature = "edit")]
     pub fn add_free_text(
         &self,
         page: u32,
@@ -549,6 +559,7 @@ impl TorcularDocument {
 
     /// Adds a `/FreeText` annotation with an explicit RGB text colour.  The
     /// geometry and defaults match `add_free_text`.
+    #[cfg(feature = "edit")]
     pub fn add_free_text_styled(
         &self,
         page: u32,
@@ -567,6 +578,7 @@ impl TorcularDocument {
 
     /// Adds a `/Caret` annotation.  `rect` is a display-space
     /// `[left, top, width, height]` quad; `color` is `[r, g, b]` in 0..1.
+    #[cfg(feature = "edit")]
     pub fn add_caret(
         &self,
         page: u32,
@@ -587,6 +599,7 @@ impl TorcularDocument {
     /// (`name` is the PDF stamp name without spaces, e.g. `Draft`; `text` is
     /// the printable ASCII label).  `rect` is display-space
     /// `[left, top, width, height]`.
+    #[cfg(feature = "edit")]
     pub fn add_text_stamp(
         &self,
         page: u32,
@@ -620,6 +633,7 @@ impl TorcularDocument {
     /// `modDate`; unknown keys are ignored.  Returns the saved PDF bytes
     /// (incremental when asked and possible).  Requires editing mode, like
     /// `save_with_form_values`.
+    #[cfg(feature = "edit")]
     pub fn set_metadata(
         &self,
         edits: js_sys::Object,
@@ -636,6 +650,7 @@ impl TorcularDocument {
     /// with `from_annotations` the document's `/Redact` marks are the source
     /// instead.  Redaction is destructive: the text under a region is removed
     /// from the content stream, not hidden.
+    #[cfg(feature = "edit")]
     pub fn apply_redactions(
         &self,
         regions: js_sys::Array,
@@ -656,6 +671,7 @@ impl TorcularDocument {
         Ok(object)
     }
 
+    #[cfg(feature = "edit")]
     pub(crate) fn set_metadata_impl(
         &self,
         edits: &[(String, String)],
@@ -677,6 +693,7 @@ impl TorcularDocument {
         })
     }
 
+    #[cfg(feature = "edit")]
     pub(crate) fn apply_redactions_impl(
         &self,
         rows: &[[f64; 5]],
@@ -704,6 +721,7 @@ impl TorcularDocument {
     /// `[left, top, width, height]` quads (the same space `annotations()`
     /// reports); markup subtypes turn them into `/QuadPoints`, the rest use
     /// their bounding box.  Returns the saved PDF bytes.
+    #[cfg(feature = "edit")]
     pub fn add_markup(
         &self,
         page: u32,
@@ -731,6 +749,7 @@ impl TorcularDocument {
         .map_err(js_error)
     }
 
+    #[cfg(feature = "edit")]
     pub(crate) fn add_markup_impl(
         &self,
         page: u32,
@@ -760,6 +779,7 @@ impl TorcularDocument {
     }
     /// Applies an annotation spec (creations, edits and deletes; schema in
     /// `torcular_write::annot_spec`) and returns the saved bytes.
+    #[cfg(feature = "edit")]
     pub fn annotate_spec(&self, spec: &str, incremental: bool) -> Result<Vec<u8>, JsValue> {
         let value: serde_json::Value = serde_json::from_str(spec).map_err(js_error)?;
         self.save_with_annotation_edit(incremental, |document| {
@@ -777,6 +797,7 @@ impl TorcularDocument {
     /// rebuilds its appearance from `/DA`, `/C` and `/BS`; caret, text-stamp,
     /// highlight/shape and ink annotations regenerate their appearance
     /// automatically when geometry/style keys change.
+    #[cfg(feature = "edit")]
     pub fn edit_annotation(
         &self,
         id: js_sys::Array,
@@ -887,6 +908,7 @@ impl TorcularDocument {
 
     /// Signs the document (PAdES-Basic) with a PEM key and certificate and
     /// returns the incrementally saved bytes.
+    #[cfg(feature = "edit")]
     pub fn sign(
         &self,
         key_pem: &str,
@@ -929,6 +951,7 @@ impl TorcularDocument {
         }
         Err("document was opened read-only without its bytes".to_string())
     }
+    #[cfg(feature = "edit")]
     pub(crate) fn import_xfdf_impl(&self, xml: &str) -> Result<Vec<u8>, String> {
         let parsed = torcular_write::xfdf::parse(xml)
             .map_err(|error| format!("XFDF parse error: {error}"))?;
@@ -1051,6 +1074,7 @@ impl TorcularDocument {
         edit(source)
     }
 
+    #[cfg(feature = "edit")]
     pub(crate) fn save_with_values_impl(
         &self,
         values: &[FieldValue],
@@ -1312,6 +1336,7 @@ impl TorcularDocument {
     /// Shared "edit the document and save" path for annotation authoring: the
     /// writer clones the base, applies `edit`, and saves through its
     /// transaction (incremental when requested and possible, else full).
+    #[cfg(feature = "edit")]
     pub(crate) fn save_with_annotation_edit(
         &self,
         incremental: bool,
@@ -1323,6 +1348,7 @@ impl TorcularDocument {
         })
     }
 
+    #[cfg(feature = "edit")]
     pub(crate) fn add_highlight_impl(
         &self,
         page: u32,
@@ -1343,6 +1369,7 @@ impl TorcularDocument {
         })
     }
 
+    #[cfg(feature = "edit")]
     pub(crate) fn add_ink_impl(
         &self,
         page: u32,
@@ -1369,6 +1396,7 @@ impl TorcularDocument {
         })
     }
 
+    #[cfg(feature = "edit")]
     pub(crate) fn add_free_text_impl(
         &self,
         page: u32,
@@ -1380,6 +1408,7 @@ impl TorcularDocument {
         self.add_free_text_styled_impl(page, rect, text, font_size, [0.0, 0.0, 0.0], incremental)
     }
 
+    #[cfg(feature = "edit")]
     pub(crate) fn add_free_text_styled_impl(
         &self,
         page: u32,
@@ -1414,6 +1443,7 @@ impl TorcularDocument {
         })
     }
 
+    #[cfg(feature = "edit")]
     pub(crate) fn add_caret_impl(
         &self,
         page: u32,
@@ -1447,6 +1477,7 @@ impl TorcularDocument {
         })
     }
 
+    #[cfg(feature = "edit")]
     pub(crate) fn add_text_stamp_impl(
         &self,
         page: u32,
@@ -1485,6 +1516,7 @@ impl TorcularDocument {
         })
     }
 
+    #[cfg(feature = "edit")]
     pub(crate) fn edit_annotation_impl(
         &self,
         request: &AnnotationEditRequest,
