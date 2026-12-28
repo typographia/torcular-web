@@ -1412,6 +1412,8 @@ export class TorcularDocument {
    */
   // @requires edit
   editDocumentJavaScript(spec: string, incremental?: boolean): Uint8Array;
+  /** Set/remove structure element `/Alt` from `[{page, mcid, alt}]`; `alt: null` removes. @requires edit */
+  setStructureAltText(spec: string, incremental?: boolean): Uint8Array;
   /**
    * Serialises the current AcroForm field values and supported annotations as
    * XFDF.  Fields without a value are omitted; read-only fields are kept.

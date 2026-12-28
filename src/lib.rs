@@ -181,6 +181,7 @@ mod document_sanitize;
 mod document_box;
 mod document_form_spec;
 mod document_js_edit;
+mod document_tagging;
 mod document_read;
 mod document_render;
 mod document_text;
