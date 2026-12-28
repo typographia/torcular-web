@@ -937,11 +937,38 @@ impl TorcularDocument {
         };
         let object = js_sys::Object::new();
         set_optional_string(&object, "language", report.language.as_deref());
+        set_optional_string(&object, "title", report.title.as_deref());
+        set_property(
+            &object,
+            "score",
+            &JsValue::from_f64(f64::from(report.score)),
+        );
         set_property(
             &object,
             "figuresWithoutAlt",
             &JsValue::from_f64(report.figures_without_alt as f64),
         );
+        let issues = js_sys::Array::new();
+        for issue in &report.issues {
+            let item = js_sys::Object::new();
+            set_property(&item, "code", &JsValue::from_str(&issue.code));
+            set_property(
+                &item,
+                "severity",
+                &JsValue::from_str(issue.severity.as_str()),
+            );
+            set_property(&item, "message", &JsValue::from_str(&issue.message));
+            set_property(
+                &item,
+                "page",
+                &issue
+                    .page
+                    .map_or(JsValue::NULL, |page| JsValue::from_f64(f64::from(page))),
+            );
+            set_optional_string(&item, "role", issue.role.as_deref());
+            issues.push(&item);
+        }
+        set_property(&object, "issues", &issues);
         let nodes = js_sys::Array::new();
         for node in &report.nodes {
             nodes.push(&a11y_node_js(node));

@@ -950,6 +950,43 @@ fn sanitize_round_trips_through_the_handle() {
 
 #[cfg(feature = "edit")]
 #[test]
+fn flatten_annotations_burns_highlight_through_the_handle() {
+    let bytes = sample_pdf();
+    let editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let annotated = editing
+        .add_highlight_impl(1, &[[10.0, 10.0, 30.0, 20.0]], None, false)
+        .expect("highlight");
+    let annotated_editing = TorcularDocument::open_for_editing(&annotated).unwrap();
+    let (flattened, count) = annotated_editing
+        .flatten_annotations_impl(None, false)
+        .expect("flatten");
+    assert_eq!(count, 1);
+    let reopened = TorcularDocument::open(&flattened).unwrap();
+    let annotations = torcular_content::document_annotations(&reopened.document);
+    assert!(annotations.is_empty(), "{annotations:?}");
+    let page = reopened.document.get_pages()[&1];
+    let content = reopened.document.get_page_content(page);
+    assert!(
+        String::from_utf8_lossy(&content).contains("Do"),
+        "flattened appearance should be painted"
+    );
+    let read_only = TorcularDocument::open(&annotated).unwrap();
+    assert!(read_only.flatten_annotations_impl(None, false).is_err());
+}
+
+#[test]
+fn a11y_report_exposes_static_issue_summary() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../torcular-content/tests/fixtures/a11y_160f.pdf");
+    let bytes = std::fs::read(root).unwrap();
+    let document = TorcularDocument::open(&bytes).unwrap();
+    let report = torcular_content::a11y::accessibility_report(&document.document).unwrap();
+    assert!(report.score <= 100);
+    assert!(report.issues.len() <= 100);
+}
+
+#[cfg(feature = "edit")]
+#[test]
 fn export_xfdf_lists_both_fields_and_current_values() {
     let bytes = two_field_form_pdf();
     let document = TorcularDocument::open(&bytes).unwrap();

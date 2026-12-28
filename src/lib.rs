@@ -170,6 +170,7 @@ pub(crate) struct AnnotationInfo {
 mod cache;
 mod convert;
 mod document_edit;
+mod document_flatten;
 mod document_misc;
 mod document_open;
 mod document_pages;

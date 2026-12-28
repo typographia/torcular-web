@@ -474,10 +474,27 @@ export interface A11yNode {
   kids: A11yNode[];
 }
 
-/** Accessibility report over the structure tree. */
+/** Severity of one static accessibility finding. */
+export type A11ySeverity = 'error' | 'warning' | 'info';
+
+/** One static accessibility finding with a stable `a11y.*` code. */
+export interface A11yIssue {
+  code: string;
+  severity: A11ySeverity;
+  message: string;
+  /** Zero-based page index when page-scoped. */
+  page: number | null;
+  role: string | null;
+}
+
+/** Accessibility report over the structure tree and static checks. */
 export interface A11yReport {
   language: string | null;
+  title: string | null;
+  /** 0..=100 summary score (warnings cost 5, errors 20). */
+  score: number;
   figuresWithoutAlt: number;
+  issues: A11yIssue[];
   nodes: A11yNode[];
 }
 
@@ -498,6 +515,7 @@ export interface EditReport {
   pagesTouched: number;
   operationsRemoved: number;
   annotationsRemoved: number;
+  thumbnailsRemoved: number;
   objectsRemoved: number;
   savedIncrementally: boolean;
 }
@@ -528,6 +546,13 @@ export interface PreflightReport {
   errors: number;
   warnings: number;
   findings: PreflightFinding[];
+}
+
+/** Result of `flattenAnnotations()`. */
+export interface FlattenResult {
+  bytes: Uint8Array;
+  /** Number of annotation appearances burned into page content. */
+  flattened: number;
 }
 
 export interface OptimizeOptions {
@@ -610,6 +635,7 @@ export interface SanitizeOptions {
   xfa?: boolean;
   javascript?: boolean;
   annotations?: boolean;
+  thumbnails?: boolean;
 }
 
 export interface SanitizeReport {
@@ -620,6 +646,7 @@ export interface SanitizeReport {
   removedXfa: number;
   removedJavascript: number;
   removedAnnotations: number;
+  removedThumbnails: number;
   removedObjects: number;
 }
 
@@ -1542,6 +1569,13 @@ export class TorcularDocument {
    */
   // @requires edit
   preflight(profile?: PreflightProfile): PreflightReport;
+  /**
+   * Burns visible annotation appearances into page content and removes them.
+   * `spec` is a 1-based page spec (`1-3,7`); omitted flattens every page.
+   * Requires `open_for_editing`/`open_for_editing_with_password`.
+   */
+  // @requires edit
+  flattenAnnotations(spec?: string, incremental?: boolean): FlattenResult;
   /**
    * Rewrites and compacts the document and returns `{ bytes, report }`.
    * Options default to every optimization enabled and never return bytes

@@ -40,6 +40,9 @@ fn parse_sanitize_options(
     if let Some(value) = read("annotations")? {
         options.annotations = value;
     }
+    if let Some(value) = read("thumbnails")? {
+        options.thumbnails = value;
+    }
     Ok(options)
 }
 
@@ -57,7 +60,8 @@ impl TorcularDocument {
 
     /// Removes metadata and optional hidden data and returns `{ bytes, report }`.
     /// Options: `metadata`, `embeddedFiles`, `xfa`, `javascript` (all default
-    /// true) and `annotations` (default false).  Requires an editing open
+    /// true), `annotations` (default false) and `thumbnails` (default true).
+    /// Requires an editing open
     /// (`open_for_editing*`); the handle itself is unchanged.
     #[wasm_bindgen(js_name = sanitize)]
     pub fn sanitize(&self, options: Option<js_sys::Object>) -> Result<js_sys::Object, JsValue> {
