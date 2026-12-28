@@ -40,6 +40,10 @@ edit = ["torcular-write/edit"]
 # wasm32-unknown-unknown additionally needs the env.__rquickjs_host_now_us
 # import supplied by the embedder (see torcular-js/qjs.rs).
 js-qjs = ["torcular-js/qjs"]
+# Use the host browser's JS runtime (indirect eval through js_sys) when the
+# document is wasm32.  Off by default; requires eval allowed by CSP and an
+# isolated realm for untrusted PDFs.
+js-browser = []
 # XFA packet/dataset bindings (xfa_kind/packets/packet/values/page_count).
 xfa = []
 

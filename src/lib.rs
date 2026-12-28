@@ -98,9 +98,10 @@ pub struct TorcularDocument {
     /// recently used last.  Holds JS array handles, so it is small and
     /// bounded; cleared with the text cache.
     pub(crate) text_items_cache: std::cell::RefCell<Vec<(u32, js_sys::Array)>>,
-    /// Host-supplied JavaScript realm.  When absent, the `js-qjs` build
-    /// feature may provide an in-wasm engine; otherwise scripts are reported
-    /// as unavailable and stored field values are kept.
+    /// Host-supplied JavaScript realm.  When absent, the `js-browser` build
+    /// feature (wasm32) or the `js-qjs` feature may provide a runtime;
+    /// otherwise scripts are reported as unavailable and stored field values
+    /// are kept.
     pub(crate) js_provider: Option<HostJsProvider>,
     /// Host-registered virtual files for Acrobat file-path APIs such as
     /// `buttonImportIcon`.  Scripts only resolve these explicit entries; the

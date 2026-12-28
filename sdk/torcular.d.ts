@@ -1527,7 +1527,11 @@ export class TorcularDocument {
     selection_start: number,
     selection_end: number,
   ): boolean;
-  /** Whether a JavaScript provider is installed. */
+  /**
+   * Whether a JavaScript runtime is available: an installed host callback,
+   * the compile-time `js-browser` browser-runtime feature, or the optional
+   * `js-qjs` engine.
+   */
   has_js_provider(): boolean;
   /**
    * Installs the host JavaScript realm.  `callback(program, action,
@@ -1536,6 +1540,9 @@ export class TorcularDocument {
    * environment, so the host decides only *where* JavaScript runs, not
    * what PDF semantics mean.  Do not call `eval` in the page realm for
    * untrusted documents; use an isolated realm with resource limits.
+   * A wasm build with the `js-browser` feature uses indirect eval of the
+   * browser realm when no callback is installed; `clear_js_provider`
+   * restores that compile-time default.
    */
   set_js_provider(callback: (program: string, action: string, fieldName: string) => unknown): void;
   clear_js_provider(): void;

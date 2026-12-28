@@ -214,7 +214,18 @@ impl TorcularDocument {
             let mut provider = ProviderHost { provider: host };
             run(&form, &mut provider).map_err(|error| error.to_string())
         } else {
-            #[cfg(feature = "js-qjs")]
+            #[cfg(all(feature = "js-browser", target_arch = "wasm32"))]
+            {
+                let mut provider = BrowserJsProvider;
+                let mut host = ProviderHost {
+                    provider: &mut provider,
+                };
+                run(&form, &mut host).map_err(|error| error.to_string())
+            }
+            #[cfg(all(
+                feature = "js-qjs",
+                not(all(feature = "js-browser", target_arch = "wasm32"))
+            ))]
             {
                 if self.qjs.is_none() {
                     self.qjs =
@@ -224,7 +235,10 @@ impl TorcularDocument {
                 let mut host = ProviderHost { provider };
                 run(&form, &mut host).map_err(|error| error.to_string())
             }
-            #[cfg(not(feature = "js-qjs"))]
+            #[cfg(not(any(
+                feature = "js-qjs",
+                all(feature = "js-browser", target_arch = "wasm32")
+            )))]
             {
                 let mut host = NoJsHost;
                 run(&form, &mut host).map_err(|error| error.to_string())

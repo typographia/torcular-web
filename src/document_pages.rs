@@ -381,6 +381,8 @@ impl TorcularDocument {
 
     pub fn has_js_provider(&self) -> bool {
         self.js_provider.is_some()
+            || cfg!(all(feature = "js-browser", target_arch = "wasm32"))
+            || cfg!(feature = "js-qjs")
     }
 
     /// Registers explicit host bytes for an Acrobat host-file path.
@@ -642,7 +644,19 @@ impl TorcularDocument {
             self.js_provider = Some(host);
             return result;
         }
-        #[cfg(feature = "js-qjs")]
+        #[cfg(all(feature = "js-browser", target_arch = "wasm32"))]
+        {
+            let mut provider = BrowserJsProvider;
+            return self.run_calculation_chain_with_provider(
+                trigger,
+                selection_changed,
+                &mut provider,
+            );
+        }
+        #[cfg(all(
+            feature = "js-qjs",
+            not(all(feature = "js-browser", target_arch = "wasm32"))
+        ))]
         {
             if self.qjs.is_none() {
                 self.qjs = Some(js::qjs::QjsProvider::new().map_err(|error| error.to_string())?);
@@ -653,7 +667,10 @@ impl TorcularDocument {
             self.qjs = Some(qjs);
             return result;
         }
-        #[cfg(not(feature = "js-qjs"))]
+        #[cfg(not(any(
+            feature = "js-qjs",
+            all(feature = "js-browser", target_arch = "wasm32")
+        )))]
         {
             let _ = (trigger, selection_changed);
             Err(js::JsError::Unavailable.to_string())
@@ -1065,7 +1082,16 @@ impl TorcularDocument {
             return js::run_action(&mut provider, kind, event, script, entries)
                 .map_err(|error| error.to_string());
         }
-        #[cfg(feature = "js-qjs")]
+        #[cfg(all(feature = "js-browser", target_arch = "wasm32"))]
+        {
+            let mut provider = BrowserJsProvider;
+            return js::run_action(&mut provider, kind, event, script, entries)
+                .map_err(|error| error.to_string());
+        }
+        #[cfg(all(
+            feature = "js-qjs",
+            not(all(feature = "js-browser", target_arch = "wasm32"))
+        ))]
         {
             if self.qjs.is_none() {
                 self.qjs = Some(js::qjs::QjsProvider::new().map_err(|error| error.to_string())?);
@@ -1074,7 +1100,10 @@ impl TorcularDocument {
             js::run_action(provider, kind, event, script, entries)
                 .map_err(|error| error.to_string())
         }
-        #[cfg(not(feature = "js-qjs"))]
+        #[cfg(not(any(
+            feature = "js-qjs",
+            all(feature = "js-browser", target_arch = "wasm32")
+        )))]
         {
             Err(js::JsError::Unavailable.to_string())
         }

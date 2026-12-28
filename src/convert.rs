@@ -6,6 +6,63 @@ pub(crate) struct HostJsProvider {
     pub(crate) callback: js_sys::Function,
 }
 
+#[cfg(all(feature = "js-browser", target_arch = "wasm32"))]
+pub(crate) struct BrowserJsProvider;
+
+#[cfg(all(feature = "js-browser", target_arch = "wasm32"))]
+fn host_value(result: JsValue) -> Result<js::JsValue, js::JsError> {
+    if result.is_undefined() {
+        Ok(js::JsValue::Undefined)
+    } else if result.is_null() {
+        Ok(js::JsValue::Null)
+    } else if let Some(value) = result.as_string() {
+        Ok(js::JsValue::String(value))
+    } else if let Some(value) = result.as_bool() {
+        Ok(js::JsValue::Bool(value))
+    } else if let Some(value) = result.as_f64() {
+        Ok(js::JsValue::Number(value))
+    } else {
+        Err(js::JsError::UnsupportedValue("object"))
+    }
+}
+
+#[cfg(all(feature = "js-browser", target_arch = "wasm32"))]
+fn browser_eval() -> Result<js_sys::Function, js::JsError> {
+    std::thread_local! {
+        static EVAL: std::cell::RefCell<Option<js_sys::Function>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    EVAL.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            let eval = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("eval"))
+                .ok()
+                .and_then(|value| value.dyn_into::<js_sys::Function>().ok())
+                .ok_or_else(|| {
+                    js::JsError::Runtime("browser JavaScript runtime has no eval".to_string())
+                })?;
+            *slot = Some(eval);
+        }
+        Ok(slot.as_ref().expect("eval set above").clone())
+    })
+}
+
+#[cfg(all(feature = "js-browser", target_arch = "wasm32"))]
+impl js::JsProvider for BrowserJsProvider {
+    fn eval(&mut self, request: &js::JsRequest<'_>) -> Result<js::JsValue, js::JsError> {
+        let eval = browser_eval()?;
+        let result = eval
+            .call1(&JsValue::UNDEFINED, &JsValue::from_str(request.code))
+            .map_err(|thrown| {
+                let message = thrown
+                    .as_string()
+                    .unwrap_or_else(|| format!("browser JavaScript threw {thrown:?}"));
+                js::JsError::Runtime(message)
+            })?;
+        host_value(result)
+    }
+}
+
 impl js::JsProvider for HostJsProvider {
     fn eval(&mut self, request: &js::JsRequest<'_>) -> Result<js::JsValue, js::JsError> {
         let result = self
