@@ -5009,6 +5009,195 @@ fn quickjs_add_watermark_from_file_queues_and_saves_image_xobject() {
 }
 
 #[cfg(feature = "js-qjs")]
+fn render_saved_page_rgba(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let mut document = TorcularDocument::open(bytes).unwrap();
+    let info = document.page_info(1).unwrap().clone();
+    let display_list = document.page_display_list(&info).unwrap();
+    let viewport = Viewport::from_page_box(&info.page_box, 72.0);
+    let pixmap = render(&display_list, &viewport).unwrap();
+    (pixmap.width(), pixmap.height(), straight_alpha(pixmap.data()))
+}
+
+#[cfg(feature = "js-qjs")]
+#[test]
+fn quickjs_fixed_print_text_watermark_saves_annotation_and_renders() {
+    let bytes = single_validate_form_pdf(
+        r#"event.value = String(doc.addWatermarkFromText({
+  cText: "FIXED",
+  nFontSize: 36,
+  aColor: [1, 0, 0],
+  bFixedPrint: true,
+  bOnTop: false,
+  bOnScreen: true,
+  bOnPrint: true
+}));"#,
+    );
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let result = editing
+        .run_field_action_impl("slow", "validate", None)
+        .unwrap();
+    assert!(result.accepted);
+    assert_eq!(result.value_string().as_deref(), Some("true"));
+    assert_eq!(editing.pending_watermarks.len(), 1);
+    assert!(editing.pending_watermarks[0].fixed_print);
+    assert!(!editing.pending_watermarks[0].on_top);
+
+    let saved = editing.save_with_values_impl(&[], false, true).unwrap();
+    assert!(saved.starts_with(&bytes));
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let page_id = *reloaded.document.get_pages().get(&1).unwrap();
+    let page = reloaded.document.get_dictionary(page_id).unwrap();
+    let annots = page.get(b"Annots").unwrap().as_array().unwrap();
+    let watermark = annots
+        .iter()
+        .filter_map(|item| reloaded.document.get_dictionary(item.as_reference().ok()?).ok())
+        .find(|dict| {
+            dict.get(b"Subtype")
+                .ok()
+                .and_then(|value| value.as_name().ok())
+                == Some(b"Watermark".as_slice())
+        })
+        .expect("watermark annotation");
+    assert_eq!(
+        watermark.get(b"Type").unwrap().as_name().unwrap(),
+        b"Annot"
+    );
+    let rect = watermark.get(b"Rect").unwrap().as_array().unwrap();
+    let rect: Vec<f32> = rect.iter().map(|value| value.as_float().unwrap()).collect();
+    assert_eq!(rect, vec![0.0, 0.0, 200.0, 200.0]);
+    assert_eq!(watermark.get(b"F").unwrap().as_i64().unwrap(), 4);
+    let ocg_id = watermark.get(b"OC").unwrap().as_reference().unwrap();
+    let ocg = reloaded.document.get_dictionary(ocg_id).unwrap();
+    assert_eq!(ocg.get(b"Type").unwrap().as_name().unwrap(), b"OCG");
+    let fixed = watermark.get(b"FixedPrint").unwrap().as_dict().unwrap();
+    assert_eq!(
+        fixed.get(b"Type").unwrap().as_name().unwrap(),
+        b"FixedPrint"
+    );
+    let appearance_id = watermark
+        .get(b"AP")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"N")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let form = reloaded
+        .document
+        .get_object(appearance_id)
+        .unwrap()
+        .as_stream()
+        .unwrap();
+    assert_eq!(form.dict.get(b"Subtype").unwrap().as_name().unwrap(), b"Form");
+    let content = String::from_utf8(form.get_plain_content().unwrap()).unwrap();
+    assert!(content.contains("/TorcularWatermark 36.000000 Tf"));
+    assert!(content.contains("(FIXED) Tj"));
+    let page_content = String::from_utf8_lossy(&reloaded.document.get_page_content(page_id)).into_owned();
+    assert!(!page_content.contains("FIXED"));
+
+    let (width, height, rgba) = render_saved_page_rgba(&saved);
+    assert_eq!((width, height), (200, 200));
+    let red_pixels = rgba
+        .chunks_exact(4)
+        .filter(|pixel| pixel[0] > 150 && pixel[1] < 100 && pixel[2] < 100)
+        .count();
+    assert!(red_pixels > 0, "the saved watermark annotation should paint");
+}
+
+#[cfg(feature = "js-qjs")]
+#[test]
+fn quickjs_fixed_print_image_watermark_saves_annotation_and_renders() {
+    const PNG_4X4_RGB: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26,
+        0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x14, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x47, 0x0C, 0x28, 0x1C, 0x34, 0x2E, 0x82, 0x03, 0x00, 0x9E, 0xA3, 0x0F,
+        0xF1, 0x0C, 0x98, 0xEA, 0xE5, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42,
+        0x60, 0x82,
+    ];
+    let bytes = single_validate_form_pdf(
+        r#"event.value = String(doc.addWatermarkFromFile({
+  cDIPath: "/icons/logo.png",
+  nScale: 100,
+  nOpacity: 0.5,
+  bFixedPrint: true,
+  bOnTop: false,
+  bOnScreen: false,
+  bOnPrint: true
+}));"#,
+    );
+    let mut editing = TorcularDocument::open_for_editing(&bytes).unwrap();
+    editing
+        .register_js_file_impl("/icons/logo.png", PNG_4X4_RGB, Some("png".to_string()))
+        .unwrap();
+    let result = editing
+        .run_field_action_impl("slow", "validate", None)
+        .unwrap();
+    assert!(result.accepted);
+    assert_eq!(result.value_string().as_deref(), Some("true"));
+    assert_eq!(editing.pending_image_watermarks.len(), 1);
+    assert!(editing.pending_image_watermarks[0].fixed_print);
+
+    let saved = editing.save_with_values_impl(&[], false, true).unwrap();
+    assert!(saved.starts_with(&bytes));
+    let reloaded = TorcularDocument::open(&saved).unwrap();
+    let page_id = *reloaded.document.get_pages().get(&1).unwrap();
+    let page = reloaded.document.get_dictionary(page_id).unwrap();
+    let watermark = page
+        .get(b"Annots")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| reloaded.document.get_dictionary(item.as_reference().ok()?).ok())
+        .find(|dict| {
+            dict.get(b"Subtype")
+                .ok()
+                .and_then(|value| value.as_name().ok())
+                == Some(b"Watermark".as_slice())
+        })
+        .expect("watermark annotation");
+    assert_eq!(watermark.get(b"F").unwrap().as_i64().unwrap(), 36);
+    assert!(watermark.get(b"FixedPrint").unwrap().as_dict().is_ok());
+    let appearance_id = watermark
+        .get(b"AP")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"N")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let form = reloaded
+        .document
+        .get_object(appearance_id)
+        .unwrap()
+        .as_stream()
+        .unwrap();
+    let resources = form.dict.get(b"Resources").unwrap().as_dict().unwrap();
+    assert!(resources
+        .get(b"XObject")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .iter()
+        .any(|(name, _)| name.starts_with(b"TorcularWatermarkImage")));
+    let page_content = String::from_utf8_lossy(&reloaded.document.get_page_content(page_id)).into_owned();
+    assert!(!page_content.contains("TorcularWatermarkImage"));
+
+    let (_, _, original) = render_saved_page_rgba(&bytes);
+    let (_, _, saved_pixels) = render_saved_page_rgba(&saved);
+    assert_eq!(original.len(), saved_pixels.len());
+    let changed = original
+        .chunks_exact(4)
+        .zip(saved_pixels.chunks_exact(4))
+        .filter(|(left, right)| left != right)
+        .count();
+    assert!(changed > 0, "the saved image watermark annotation should paint");
+}
+
+#[cfg(feature = "js-qjs")]
 #[test]
 fn quickjs_event_rich_value_and_widget_geometry_pending_state_persist() {
     let bytes = single_validate_form_pdf(
