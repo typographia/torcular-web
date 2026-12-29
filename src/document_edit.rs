@@ -78,6 +78,15 @@ fn parse_optimize_options(
     if let Some(value) = read("compressImages")? {
         options.compress_images = value;
     }
+    if let Some(value) = read("removeThumbnails")? {
+        options.remove_thumbnails = value;
+    }
+    if let Some(value) = read("removeAlternateImages")? {
+        options.remove_alternate_images = value;
+    }
+    if let Some(value) = read("mergeContentStreams")? {
+        options.merge_content_streams = value;
+    }
     let number = |key: &str| -> Result<Option<f64>, JsValue> {
         match js_optional_property(object, key) {
             None => Ok(None),

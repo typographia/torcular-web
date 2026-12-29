@@ -531,6 +531,7 @@ export interface EditReport {
   vectorPathsRemoved: number;
   vectorPathsClipped: number;
   imagePixelsRedacted: number;
+  layersRemoved: number;
   objectsRemoved: number;
   savedIncrementally: boolean;
 }
@@ -603,6 +604,20 @@ export interface OptimizeOptions {
   imageQuality?: number;
   /** Longest-side pixel cap for recompressed images (optional). */
   maxImageDimension?: number;
+  /** Drop page `/Thumb` thumbnail streams (default true). */
+  removeThumbnails?: boolean;
+  /** Drop image XObject `/Alternate` references (default true). */
+  removeAlternateImages?: boolean;
+  /** Merge multi-fragment page `/Contents` arrays into one stream (default true). */
+  mergeContentStreams?: boolean;
+}
+
+/** Serialized size of one object in the optimized graph. */
+export interface ObjectSpace {
+  object: number;
+  generation: number;
+  kind: string;
+  bytes: number;
 }
 
 export interface OptimizeReport {
@@ -617,6 +632,14 @@ export interface OptimizeReport {
   linearizedOutput: boolean;
   /** Image streams re-encoded as smaller JPEGs. */
   imagesRecompressed: number;
+  /** Page `/Thumb` entries removed. */
+  removedThumbnails: number;
+  /** Image `/Alternate` references removed. */
+  removedAlternateImages: number;
+  /** Page content stream fragments folded into merged page streams. */
+  mergedContentFragments: number;
+  /** Per-object serialized space accounting for the output graph, largest first. */
+  objectSpaces: ObjectSpace[];
 }
 
 /** Advisory viewer permissions for `protect()`; all default true. */
