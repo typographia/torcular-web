@@ -3624,7 +3624,7 @@ fn field_and_document_actions_receive_page_words_ocgs_and_persist_annotation_fla
             request.code
         );
         Ok(js::JsValue::String(
-            "TJS1:{\"rc\":true,\"value\":\"2,Hello,world,1,2,Layer B,true,true\",\"updates\":[],\"alerts\":[],\"mutations\":[{\"name\":\"first\",\"annotation_flags\":36}]}"
+            "TJS1:{\"rc\":true,\"value\":\"2,Hello,world,5,2,Layer B,true,true\",\"updates\":[],\"alerts\":[],\"mutations\":[{\"name\":\"first\",\"annotation_flags\":36}]}"
                 .to_string(),
         ))
     });
@@ -3634,7 +3634,7 @@ fn field_and_document_actions_receive_page_words_ocgs_and_persist_annotation_fla
     assert!(result.accepted);
     assert_eq!(
         result.value_string().as_deref(),
-        Some("2,Hello,world,1,2,Layer B,true,true")
+        Some("2,Hello,world,5,2,Layer B,true,true")
     );
     assert_eq!(
         result

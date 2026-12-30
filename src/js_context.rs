@@ -406,6 +406,7 @@ impl TorcularDocument {
         for line in text_page.lines {
             let line_bbox = line.bbox;
             let mut current = String::new();
+            let mut char_rects: Vec<Option<torcular_layout::Rect>> = Vec::new();
             let mut bounds: Option<torcular_layout::Rect> = None;
             for (index, ch) in line.text.chars().enumerate() {
                 let glyph_box = line
@@ -415,22 +416,36 @@ impl TorcularDocument {
                     .unwrap_or(torcular_layout::Rect::ZERO);
                 if ch.is_whitespace() {
                     if !current.is_empty() {
-                        push_page_word(&mut words, &current, bounds.unwrap_or(line_bbox));
+                        push_page_word(
+                            &mut words,
+                            &current,
+                            &char_rects,
+                            bounds.unwrap_or(line_bbox),
+                        );
                         current.clear();
+                        char_rects.clear();
                         bounds = None;
                     }
                     continue;
                 }
                 current.push(ch);
                 if glyph_box.width() > 0 || glyph_box.height() > 0 {
+                    char_rects.push(Some(glyph_box));
                     bounds = Some(match bounds {
                         Some(existing) => existing.union(glyph_box),
                         None => glyph_box,
                     });
+                } else {
+                    char_rects.push(None);
                 }
             }
             if !current.is_empty() {
-                push_page_word(&mut words, &current, bounds.unwrap_or(line_bbox));
+                push_page_word(
+                    &mut words,
+                    &current,
+                    &char_rects,
+                    bounds.unwrap_or(line_bbox),
+                );
             }
         }
         Ok(words)
@@ -508,13 +523,29 @@ impl TorcularDocument {
     }
 }
 
-fn push_page_word(words: &mut Vec<js::PageWord>, text: &str, bounds: torcular_layout::Rect) {
+fn push_page_word(
+    words: &mut Vec<js::PageWord>,
+    text: &str,
+    char_rects: &[Option<torcular_layout::Rect>],
+    fallback: torcular_layout::Rect,
+) {
+    let mut quads = Vec::with_capacity(char_rects.len().max(1));
+    for rect in char_rects {
+        quads.push(rect_quad(rect.unwrap_or(fallback)));
+    }
+    if quads.is_empty() {
+        quads.push(rect_quad(fallback));
+    }
+    words.push(js::PageWord {
+        text: text.to_string(),
+        quads,
+    });
+}
+
+fn rect_quad(bounds: torcular_layout::Rect) -> [f64; 8] {
     let left = bounds.left as f64 / 1_000_000.0;
     let bottom = bounds.bottom as f64 / 1_000_000.0;
     let right = bounds.right as f64 / 1_000_000.0;
     let top = bounds.top as f64 / 1_000_000.0;
-    words.push(js::PageWord {
-        text: text.to_string(),
-        quads: vec![[left, top, right, top, left, bottom, right, bottom]],
-    });
+    [left, top, right, top, left, bottom, right, bottom]
 }
