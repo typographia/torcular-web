@@ -55,7 +55,7 @@ fn parse_permissions(
 }
 
 #[cfg(feature = "edit")]
-fn parse_protect_options(
+pub(crate) fn parse_protect_options(
     object: &js_sys::Object,
 ) -> Result<torcular_write::protect::ProtectOptions, JsValue> {
     let text = |key: &str| -> Result<Option<String>, JsValue> {
@@ -87,6 +87,30 @@ fn parse_protect_options(
         permissions: parse_permissions(permissions.as_ref())?,
         encrypt_metadata,
     })
+}
+
+#[cfg(feature = "edit")]
+pub(crate) fn parse_crypto_options(
+    object: Option<&js_sys::Object>,
+    context: &str,
+) -> Result<torcular_write::protect::CryptoOptions, JsValue> {
+    let mut crypto = torcular_write::protect::CryptoOptions::default();
+    let Some(object) = object else {
+        return Ok(crypto);
+    };
+    if let Some(value) = js_optional_property(object, "inputPassword") {
+        crypto.input_password =
+            Some(value.as_string().ok_or_else(|| {
+                js_error(format!("{context} option inputPassword must be a string"))
+            })?);
+    }
+    if let Some(value) = js_optional_property(object, "protect") {
+        let protect = value
+            .dyn_into::<js_sys::Object>()
+            .map_err(|_| js_error(format!("{context} option protect must be an object")))?;
+        crypto.protect = Some(parse_protect_options(&protect)?);
+    }
+    Ok(crypto)
 }
 
 #[cfg(feature = "edit")]

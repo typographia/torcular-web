@@ -53,20 +53,34 @@ impl TorcularDocument {
         &self,
         options: &torcular_write::sanitize::SanitizeOptions,
     ) -> Result<(Vec<u8>, torcular_write::sanitize::SanitizeReport), String> {
+        self.sanitize_with_impl(options, &torcular_write::protect::CryptoOptions::default())
+    }
+
+    pub(crate) fn sanitize_with_impl(
+        &self,
+        options: &torcular_write::sanitize::SanitizeOptions,
+        crypto: &torcular_write::protect::CryptoOptions,
+    ) -> Result<(Vec<u8>, torcular_write::sanitize::SanitizeReport), String> {
         self.with_editable_source(|source| {
-            torcular_write::sanitize::sanitize(source, options).map_err(|error| error.to_string())
+            torcular_write::sanitize::sanitize_with(source, options, crypto)
+                .map_err(|error| error.to_string())
         })
     }
 
     /// Removes metadata and optional hidden data and returns `{ bytes, report }`.
     /// Options: `metadata`, `embeddedFiles`, `xfa`, `javascript` (all default
-    /// true), `annotations` (default false) and `thumbnails` (default true).
+    /// true), `annotations` (default false), `thumbnails` (default true),
+    /// `inputPassword` (for encrypted inputs) and `protect` (Standard AES-256
+    /// re-encryption settings).
     /// Requires an editing open
     /// (`open_for_editing*`); the handle itself is unchanged.
     #[wasm_bindgen(js_name = sanitize)]
     pub fn sanitize(&self, options: Option<js_sys::Object>) -> Result<js_sys::Object, JsValue> {
+        let crypto = super::document_protect::parse_crypto_options(options.as_ref(), "sanitize")?;
         let options = parse_sanitize_options(options.as_ref())?;
-        let (bytes, report) = self.sanitize_impl(&options).map_err(js_error)?;
+        let (bytes, report) = self
+            .sanitize_with_impl(&options, &crypto)
+            .map_err(js_error)?;
         let object = js_sys::Object::new();
         set_property(
             &object,

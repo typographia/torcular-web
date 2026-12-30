@@ -87,6 +87,19 @@ fn parse_optimize_options(
     if let Some(value) = read("mergeContentStreams")? {
         options.merge_content_streams = value;
     }
+    if let Some(value) = js_optional_property(object, "inputPassword") {
+        options.input_password = Some(
+            value
+                .as_string()
+                .ok_or_else(|| js_error("optimize option inputPassword must be a string"))?,
+        );
+    }
+    if let Some(value) = js_optional_property(object, "protect") {
+        let protect = value
+            .dyn_into::<js_sys::Object>()
+            .map_err(|_| js_error("optimize option protect must be an object"))?;
+        options.protect = Some(super::document_protect::parse_protect_options(&protect)?);
+    }
     let number = |key: &str| -> Result<Option<f64>, JsValue> {
         match js_optional_property(object, key) {
             None => Ok(None),
@@ -737,17 +750,21 @@ impl TorcularDocument {
     /// array of `[page, left, bottom, right, top]` in PDF user-space points;
     /// with `from_annotations` the document's `/Redact` marks are the source
     /// instead.  Redaction is destructive: the text under a region is removed
-    /// from the content stream, not hidden.
+    /// from the content stream, not hidden.  `options` carries optional
+    /// `inputPassword` (for encrypted inputs) and `protect` (Standard AES-256
+    /// re-encryption settings).
     #[cfg(feature = "edit")]
     pub fn apply_redactions(
         &self,
         regions: js_sys::Array,
         from_annotations: bool,
         incremental: bool,
+        options: Option<js_sys::Object>,
     ) -> Result<js_sys::Object, JsValue> {
         let rows = parse_region_rows(&regions)?;
+        let crypto = super::document_protect::parse_crypto_options(options.as_ref(), "redact")?;
         let (bytes, report) = self
-            .apply_redactions_impl(&rows, from_annotations, incremental)
+            .apply_redactions_with_impl(&rows, from_annotations, incremental, &crypto)
             .map_err(js_error)?;
         let object = js_sys::Object::new();
         set_property(
@@ -788,6 +805,22 @@ impl TorcularDocument {
         from_annotations: bool,
         incremental: bool,
     ) -> Result<(Vec<u8>, RedactionReport), String> {
+        self.apply_redactions_with_impl(
+            rows,
+            from_annotations,
+            incremental,
+            &torcular_write::protect::CryptoOptions::default(),
+        )
+    }
+
+    #[cfg(feature = "edit")]
+    pub(crate) fn apply_redactions_with_impl(
+        &self,
+        rows: &[[f64; 5]],
+        from_annotations: bool,
+        incremental: bool,
+        crypto: &torcular_write::protect::CryptoOptions,
+    ) -> Result<(Vec<u8>, RedactionReport), String> {
         self.with_editable_source(|source| {
             let plan = RedactionPlan {
                 regions: region_rows(rows),
@@ -799,7 +832,7 @@ impl TorcularDocument {
             // rewrite; `incremental` is honoured whenever the writer can and
             // reported truthfully otherwise.
             let _ = incremental;
-            torcular_write::redact::apply_redactions(&source.bytes, &plan)
+            torcular_write::redact::apply_redactions_with(&source.bytes, &plan, crypto)
                 .map_err(|error| error.to_string())
         })
     }
@@ -1939,9 +1972,11 @@ impl TorcularDocument {
     /// source handle is unchanged.  Options: `garbageCollect`,
     /// `deduplicateStreams`, `compressStreams`, `objectStreams`,
     /// `keepOriginalIfLarger` (all default true), `linearize` (default false),
-    /// `compressImages` (default false), `imageQuality` (25..=95, default 75)
-    /// and `maxImageDimension` (optional longest-side cap).  Requires an
-    /// editing open (`open_for_editing*`) so the full source is available.
+    /// `compressImages` (default false), `imageQuality` (25..=95, default 75),
+    /// `maxImageDimension` (optional longest-side cap), `inputPassword` (for
+    /// encrypted inputs) and `protect` (Standard AES-256 re-encryption options).
+    /// Requires an editing open (`open_for_editing*`) so the full source is
+    /// available.
     #[cfg(feature = "edit")]
     #[wasm_bindgen(js_name = optimize)]
     pub fn optimize(&self, options: Option<js_sys::Object>) -> Result<js_sys::Object, JsValue> {

@@ -534,6 +534,10 @@ export interface EditReport {
   layersRemoved: number;
   objectsRemoved: number;
   savedIncrementally: boolean;
+  /** The input was encrypted and decrypted with `options.inputPassword`. */
+  inputEncrypted: boolean;
+  /** The output was encrypted by `options.protect`. */
+  outputEncrypted: boolean;
 }
 
 export type PreflightProfile = 'audit' | 'pdfa-1' | 'pdfa-2' | 'pdfa-3';
@@ -610,6 +614,10 @@ export interface OptimizeOptions {
   removeAlternateImages?: boolean;
   /** Merge multi-fragment page `/Contents` arrays into one stream (default true). */
   mergeContentStreams?: boolean;
+  /** Password or owner password for decrypting an encrypted input. */
+  inputPassword?: string;
+  /** Re-encrypt the output with these Standard AES-256 settings. */
+  protect?: ProtectOptions;
 }
 
 /** Serialized size of one object in the optimized graph. */
@@ -638,6 +646,10 @@ export interface OptimizeReport {
   removedAlternateImages: number;
   /** Page content stream fragments folded into merged page streams. */
   mergedContentFragments: number;
+  /** The input was encrypted and decrypted with `inputPassword`. */
+  inputEncrypted: boolean;
+  /** The output was encrypted by `protect`. */
+  outputEncrypted: boolean;
   /** Per-object serialized space accounting for the output graph, largest first. */
   objectSpaces: ObjectSpace[];
 }
@@ -688,6 +700,10 @@ export interface SanitizeOptions {
   javascript?: boolean;
   annotations?: boolean;
   thumbnails?: boolean;
+  /** Password or owner password for decrypting an encrypted input. */
+  inputPassword?: string;
+  /** Re-encrypt the output with these Standard AES-256 settings. */
+  protect?: ProtectOptions;
 }
 
 export interface SanitizeReport {
@@ -700,6 +716,8 @@ export interface SanitizeReport {
   removedAnnotations: number;
   removedThumbnails: number;
   removedObjects: number;
+  inputEncrypted: boolean;
+  outputEncrypted: boolean;
 }
 
 export interface SanitizeResult {
@@ -714,6 +732,14 @@ export interface OptimizeResult {
 
 /** A redaction region: `[page, left, bottom, right, top]` in PDF user space. */
 export type RedactionRegion = [number, number, number, number, number];
+
+/** Encrypted-input and re-encryption settings for `apply_redactions()`. */
+export interface RedactOptions {
+  /** Password or owner password for decrypting an encrypted input. */
+  inputPassword?: string;
+  /** Re-encrypt the output with these Standard AES-256 settings. */
+  protect?: ProtectOptions;
+}
 
 /** Partial `/Info` update; unknown keys are ignored. */
 export interface MetadataEdit {
@@ -1513,6 +1539,7 @@ export class TorcularDocument {
     regions: RedactionRegion[],
     from_annotations: boolean,
     incremental: boolean,
+    options?: RedactOptions,
   ): { bytes: Uint8Array; report: EditReport };
   /**
    * Serialises the current AcroForm field values and supported annotations as

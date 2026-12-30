@@ -897,6 +897,34 @@ fn preflight_and_optimize_round_trip_through_the_handle() {
             .len(),
         2
     );
+
+    let protect_options = torcular_write::protect::ProtectOptions {
+        user_password: "old".to_string(),
+        ..torcular_write::protect::ProtectOptions::default()
+    };
+    let (protected, _) = document
+        .protect_impl(&protect_options)
+        .expect("protect source");
+    let protect_handle =
+        TorcularDocument::open_for_editing_with_password(&protected, "old").unwrap();
+    let reencrypt_options = torcular_write::optimize::OptimizeOptions {
+        input_password: Some("old".to_string()),
+        protect: Some(torcular_write::protect::ProtectOptions {
+            user_password: "new".to_string(),
+            ..torcular_write::protect::ProtectOptions::default()
+        }),
+        ..torcular_write::optimize::OptimizeOptions::default()
+    };
+    let (reencrypted, report) = protect_handle
+        .optimize_impl(&reencrypt_options)
+        .expect("reencrypt");
+    assert!(report.input_encrypted);
+    assert!(report.output_encrypted);
+    assert!(PdfFile::from_bytes(reencrypted.clone())
+        .document_with_password(Some("old"))
+        .is_err());
+    let unlocked = TorcularDocument::open_with_password(&reencrypted, "new").unwrap();
+    assert_eq!(unlocked.document.get_pages().len(), 2);
 }
 
 #[cfg(feature = "edit")]
@@ -946,6 +974,51 @@ fn sanitize_round_trips_through_the_handle() {
     assert_eq!(reloaded.document.get_pages().len(), 1);
     let read_only = TorcularDocument::open(&bytes).unwrap();
     assert!(read_only.sanitize_impl(&options).is_err());
+}
+
+#[cfg(feature = "edit")]
+#[test]
+fn sanitize_and_redaction_close_the_decrypt_reencrypt_loop() {
+    let bytes = sample_pdf();
+    let document = TorcularDocument::open_for_editing(&bytes).unwrap();
+    let protected = document
+        .protect_impl(&torcular_write::protect::ProtectOptions {
+            user_password: "old".to_string(),
+            ..torcular_write::protect::ProtectOptions::default()
+        })
+        .expect("protect")
+        .0;
+    let encrypted = TorcularDocument::open_for_editing_with_password(&protected, "old").unwrap();
+    let crypto = torcular_write::protect::CryptoOptions {
+        input_password: Some("old".to_string()),
+        protect: Some(torcular_write::protect::ProtectOptions {
+            user_password: "new".to_string(),
+            ..torcular_write::protect::ProtectOptions::default()
+        }),
+    };
+    let (sanitized, report) = encrypted
+        .sanitize_with_impl(
+            &torcular_write::sanitize::SanitizeOptions::default(),
+            &crypto,
+        )
+        .expect("sanitize");
+    assert!(report.input_encrypted);
+    assert!(report.output_encrypted);
+    assert!(PdfFile::from_bytes(sanitized.clone())
+        .document_with_password(Some("old"))
+        .is_err());
+    assert!(PdfFile::from_bytes(sanitized)
+        .document_with_password(Some("new"))
+        .is_ok());
+
+    let (redacted, report) = encrypted
+        .apply_redactions_with_impl(&[[1.0, 0.0, 0.0, 612.0, 792.0]], false, false, &crypto)
+        .expect("redact");
+    assert!(report.input_encrypted);
+    assert!(report.output_encrypted);
+    assert!(PdfFile::from_bytes(redacted)
+        .document_with_password(Some("new"))
+        .is_ok());
 }
 
 #[cfg(feature = "edit")]

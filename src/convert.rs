@@ -264,6 +264,16 @@ pub(crate) fn redaction_report_js(report: &RedactionReport) -> JsValue {
         "savedIncrementally",
         &JsValue::from_bool(report.saved_incrementally),
     );
+    set_property(
+        &object,
+        "inputEncrypted",
+        &JsValue::from_bool(report.input_encrypted),
+    );
+    set_property(
+        &object,
+        "outputEncrypted",
+        &JsValue::from_bool(report.output_encrypted),
+    );
     object.into()
 }
 pub(crate) fn a11y_node_js(node: &torcular_content::a11y::A11yNode) -> JsValue {
