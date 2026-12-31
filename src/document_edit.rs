@@ -36,6 +36,49 @@ fn js_optional_property(object: &js_sys::Object, key: &str) -> Option<JsValue> {
 }
 
 #[cfg(feature = "edit")]
+fn js_binary_bytes(value: &JsValue, label: &str) -> Result<Vec<u8>, JsValue> {
+    if value.is_instance_of::<js_sys::Uint8Array>()
+        || value.is_instance_of::<js_sys::ArrayBuffer>()
+    {
+        return Ok(js_sys::Uint8Array::new(value).to_vec());
+    }
+    Err(js_error(format!(
+        "{label} must be a Uint8Array or ArrayBuffer"
+    )))
+}
+
+#[cfg(feature = "edit")]
+fn js_string_list(value: &JsValue, label: &str) -> Result<Vec<String>, JsValue> {
+    if let Some(text) = value.as_string() {
+        return Ok(vec![text]);
+    }
+    let Ok(array) = value.clone().dyn_into::<js_sys::Array>() else {
+        return Err(js_error(format!("{label} must be a string or string array")));
+    };
+    let mut entries = Vec::with_capacity(array.length() as usize);
+    for index in 0..array.length() {
+        let entry = array
+            .get(index)
+            .as_string()
+            .ok_or_else(|| js_error(format!("{label}[{index}] must be a string")))?;
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+#[cfg(feature = "edit")]
+fn chain_pems_option(
+    options: Option<&js_sys::Object>,
+    seeded: &[String],
+) -> Result<Vec<String>, JsValue> {
+    let mut chain = seeded.to_vec();
+    if let Some(value) = options.and_then(|object| js_optional_property(object, "chainPem")) {
+        chain.extend(js_string_list(&value, "chainPem")?);
+    }
+    Ok(chain)
+}
+
+#[cfg(feature = "edit")]
 fn json_parse_text(text: &str) -> Result<JsValue, JsValue> {
     js_sys::JSON::parse(text).map_err(|error| js_error(format!("JSON conversion failed: {error:?}")))
 }
@@ -1066,6 +1109,140 @@ impl TorcularDocument {
         field: Option<String>,
         options: Option<js_sys::Object>,
     ) -> Result<Vec<u8>, JsValue> {
+        let chain = chain_pems_option(options.as_ref(), &[])?;
+        self.sign_with_pems(
+            key_pem, cert_pem, chain, reason, location, field, options,
+        )
+    }
+
+    /// Signs the document with an identity parsed from a PKCS#12/PFX bundle.
+    /// The bundle's signer certificate is used and remaining certificates are
+    /// embedded as the CMS certificate chain.
+    #[cfg(feature = "edit")]
+    #[wasm_bindgen(js_name = signWithPkcs12)]
+    pub fn sign_with_pkcs12(
+        &self,
+        pkcs12: &[u8],
+        password: Option<String>,
+        reason: Option<String>,
+        location: Option<String>,
+        field: Option<String>,
+        options: Option<js_sys::Object>,
+    ) -> Result<Vec<u8>, JsValue> {
+        let recipient = torcular_content::pubsec::PubSecRecipient::from_bundle_with_password(
+            pkcs12,
+            password.as_deref(),
+        )
+        .map_err(js_error)?;
+        let identity = recipient.signing_identity_pem().map_err(js_error)?;
+        let extra_chain = chain_pems_option(options.as_ref(), &identity.chain_pem)?;
+        self.sign_with_pems(
+            &identity.key_pkcs8_pem,
+            &identity.cert_pem,
+            extra_chain,
+            reason,
+            location,
+            field,
+            options,
+        )
+    }
+
+    /// Lets the host JavaScript choose the signing identity: `provider` is
+    /// called with a request object (`reason`, `location`, `field`) and returns
+    /// either `{pkcs12, password?}` or `{keyPem, certPem, chainPem?}`.
+    #[cfg(feature = "edit")]
+    #[wasm_bindgen(js_name = signWithIdentityProvider)]
+    pub fn sign_with_identity_provider(
+        &self,
+        provider: js_sys::Function,
+        reason: Option<String>,
+        location: Option<String>,
+        field: Option<String>,
+        options: Option<js_sys::Object>,
+    ) -> Result<Vec<u8>, JsValue> {
+        let request = js_sys::Object::new();
+        let set_string = |key: &str, value: &Option<String>| {
+            if let Some(value) = value {
+                let _ = js_sys::Reflect::set(
+                    &request,
+                    &JsValue::from_str(key),
+                    &JsValue::from_str(value),
+                );
+            }
+        };
+        set_string("reason", &reason);
+        set_string("location", &location);
+        set_string("field", &field);
+        let identity = provider
+            .call1(&JsValue::UNDEFINED, &request)
+            .map_err(|error| js_error(format!("identity provider failed: {error:?}")))?;
+        let object: js_sys::Object = identity
+            .dyn_into()
+            .map_err(|_| js_error("identity provider must return an object"))?;
+        if let Some(pkcs12) = js_optional_property(&object, "pkcs12") {
+            let bytes = js_binary_bytes(&pkcs12, "identity pkcs12")?;
+            let password = match js_optional_property(&object, "password") {
+                Some(value) => Some(
+                    value
+                        .as_string()
+                        .ok_or_else(|| js_error("identity password must be a string"))?,
+                ),
+                None => None,
+            };
+            let recipient = torcular_content::pubsec::PubSecRecipient::from_bundle_with_password(
+                &bytes,
+                password.as_deref(),
+            )
+            .map_err(js_error)?;
+            let identity_pem = recipient.signing_identity_pem().map_err(js_error)?;
+            let mut chain = identity_pem.chain_pem;
+            if let Some(chain_value) = js_optional_property(&object, "chainPem") {
+                chain.extend(js_string_list(&chain_value, "identity chainPem")?);
+            }
+            chain.extend(chain_pems_option(options.as_ref(), &[])?);
+            return self.sign_with_pems(
+                &identity_pem.key_pkcs8_pem,
+                &identity_pem.cert_pem,
+                chain,
+                reason,
+                location,
+                field,
+                options,
+            );
+        }
+        let key_pem = js_optional_property(&object, "keyPem")
+            .and_then(|value| value.as_string())
+            .ok_or_else(|| js_error("identity provider must return pkcs12 or keyPem"))?;
+        let cert_pem = js_optional_property(&object, "certPem")
+            .and_then(|value| value.as_string())
+            .ok_or_else(|| js_error("identity provider must return certPem"))?;
+        let mut chain = match js_optional_property(&object, "chainPem") {
+            Some(value) => js_string_list(&value, "identity chainPem")?,
+            None => Vec::new(),
+        };
+        chain.extend(chain_pems_option(options.as_ref(), &[])?);
+        self.sign_with_pems(
+            &key_pem,
+            &cert_pem,
+            chain,
+            reason,
+            location,
+            field,
+            options,
+        )
+    }
+
+    #[cfg(feature = "edit")]
+    fn sign_with_pems(
+        &self,
+        key_pem: &str,
+        cert_pem: &str,
+        chain_pem: Vec<String>,
+        reason: Option<String>,
+        location: Option<String>,
+        field: Option<String>,
+        options: Option<js_sys::Object>,
+    ) -> Result<Vec<u8>, JsValue> {
         let key = SigningKey::from_pkcs8_pem(key_pem).map_err(js_error)?;
         let text_option = |key: &str| -> Result<Option<String>, JsValue> {
             match options
@@ -1107,6 +1284,7 @@ impl TorcularDocument {
             rect,
             name: text_option("name")?,
             cert_pem: Some(cert_pem.to_string()),
+            chain_pem,
         };
         let tsa_key = text_option("tsaKey")?;
         let tsa_cert = text_option("tsaCert")?;

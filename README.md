@@ -68,6 +68,22 @@ decoders only instantiate their vector kernels when the target feature is on.
 Raster output can differ by one 8-bit step on antialiased edges; layout and
 text extraction are unchanged.
 
+## Host signing identity (edit feature)
+
+`TorcularDocument.sign(keyPem, certPem, ..., options)` remains the PEM entry
+point; `options.chainPem` (string or list) appends chain certificates to the
+CMS `SignedData`.  For browser signing flows the host can let wasm parse the
+bundle and ask a JavaScript callback to choose the identity:
+
+- `signWithPkcs12(pkcs12, password, reason, location, field, options)`
+  parses a PKCS#12/PFX bundle (`PubSecRecipient::from_pkcs12`, RSA/P-256/P-384),
+  signs with its selected key/certificate and embeds the remaining bundle
+  certificates as the chain.
+- `signWithIdentityProvider(provider, reason, location, field, options)` calls
+  `provider({reason, location, field})` and signs with the returned
+  `{pkcs12, password?}` or `{keyPem, certPem, chainPem?}` object.  The wasm core
+  still owns no certificate-store or file-dialog access.
+
 ## Cross-thread render cancellation
 
 A worker render is synchronous wasm, so a queued `cancel` message alone cannot

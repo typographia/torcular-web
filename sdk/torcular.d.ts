@@ -1042,6 +1042,32 @@ export interface SignFieldOptions {
   tsaKey?: string;
   /** PAdES B-T local timestamp authority PEM certificate (requires `tsaKey`). */
   tsaCert?: string;
+  /**
+   * Extra certificate-chain entries embedded in the CMS (`chainPem` on the
+   * Rust side), as one PEM string or an array of PEM strings.
+   */
+  chainPem?: string | string[];
+}
+
+/** Identity returned by a host identity-provider callback. */
+export interface SigningIdentity {
+  /** PKCS#8 PEM private key (RSA, P-256 or P-384). */
+  keyPem?: string;
+  /** Signer certificate PEM. */
+  certPem?: string;
+  /** Optional chain certificates (one PEM string or an array). */
+  chainPem?: string | string[];
+  /** Or a PKCS#12/PFX bundle with its signer key and certificate chain. */
+  pkcs12?: Uint8Array | ArrayBuffer;
+  /** Password for `pkcs12` (default empty). */
+  password?: string;
+}
+
+/** Request passed to a `signWithIdentityProvider` callback. */
+export interface SigningIdentityRequest {
+  reason?: string;
+  location?: string;
+  field?: string;
 }
 
 export class TorcularDocument {
@@ -1075,6 +1101,33 @@ export class TorcularDocument {
    */
   // @requires edit
   addDocumentTimestamp(tsaKey: string, tsaCert: string): Uint8Array;
+
+  /**
+   * Signs with an identity parsed from a PKCS#12/PFX bundle (RSA, P-256 or
+   * P-384); remaining bundle certificates are embedded as the CMS chain.
+   */
+  // @requires edit
+  signWithPkcs12(
+    pkcs12: Uint8Array,
+    password: string | null,
+    reason: string | null,
+    location: string | null,
+    field: string | null,
+    options?: SignFieldOptions,
+  ): Uint8Array;
+
+  /**
+   * Asks the host JavaScript callback for the signing identity (either
+   * `{pkcs12, password?}` or `{keyPem, certPem, chainPem?}`) and signs.
+   */
+  // @requires edit
+  signWithIdentityProvider(
+    provider: (request: SigningIdentityRequest) => SigningIdentity,
+    reason: string | null,
+    location: string | null,
+    field: string | null,
+    options?: SignFieldOptions,
+  ): Uint8Array;
 
   /**
    * Parses the PDF once and keeps it for later tile renders (read-only).
