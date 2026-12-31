@@ -81,8 +81,10 @@ bundle and ask a JavaScript callback to choose the identity:
   certificates as the chain.
 - `signWithIdentityProvider(provider, reason, location, field, options)` calls
   `provider({reason, location, field})` and signs with the returned
-  `{pkcs12, password?}` or `{keyPem, certPem, chainPem?}` object.  The wasm core
-  still owns no certificate-store or file-dialog access.
+  `{pkcs12, password?}` or `{keyPem, certPem, chainPem?}` object.  The worker's
+  `sign` message accepts either the PEM fields (with `options.chainPem`) or
+  `pkcs12`/`password` to route through `signWithPkcs12`.  The wasm core still
+  owns no certificate-store or file-dialog access.
 
 ## Cross-thread render cancellation
 

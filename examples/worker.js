@@ -37,6 +37,9 @@
 //   {type: 'a11y', id}                                accessibility report (null if untagged)
 //   {type: 'xfdf-out', id}                            export current field values
 //   {type: 'xfdf-in',  id, xml}                       apply values and save
+//   {type: 'sign', id, keyPem, certPem, reason?, location?, field?, options?}
+//   {type: 'sign', id, pkcs12, password?, reason?, location?, field?, options?}
+//                                                    sign with PEM or PKCS#12
 //   Responses carrying a caller `requestId` echo it back (and mutate the
 //   editing handle after every save so chained edits build on prior bytes).
 // Messages out:
@@ -1625,13 +1628,23 @@ self.onmessage = async (event) => {
       case 'sign': {
         const document = documents.get(message.id);
         if (!document) throw new Error(`unknown document ${message.id}`);
-        const bytes = document.sign(
-          message.keyPem,
-          message.certPem,
-          message.reason ?? null,
-          message.location ?? null,
-          message.field ?? null,
-        );
+        const bytes = message.pkcs12 !== undefined
+          ? document.signWithPkcs12(
+            message.pkcs12 instanceof Uint8Array ? message.pkcs12 : new Uint8Array(message.pkcs12),
+            message.password ?? null,
+            message.reason ?? null,
+            message.location ?? null,
+            message.field ?? null,
+            message.options ?? null,
+          )
+          : document.sign(
+            message.keyPem,
+            message.certPem,
+            message.reason ?? null,
+            message.location ?? null,
+            message.field ?? null,
+            message.options ?? null,
+          );
         postSaved(message, document, bytes);
         break;
       }
